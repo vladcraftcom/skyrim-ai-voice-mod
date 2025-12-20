@@ -1,0 +1,3 @@
+[submodule "tools/CommonLibSSE-NG"]
+	path = tools/CommonLibSSE-NG
+	url = https://github.com/CharmedBaryon/CommonLibSSE-NG.git

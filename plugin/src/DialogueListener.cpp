@@ -1,0 +1,168 @@
+#include "DialogueListener.h"
+#include "SKSE/API.h"
+#include "SKSE/Logger.h"
+#include "RE/M/MenuTopicManager.h"
+#include "RE/T/TESActivateEvent.h"
+#include "RE/S/ScriptEventSourceHolder.h"
+#include <sstream>
+#include <iomanip>
+#include <fstream>
+#include <filesystem>
+
+namespace {
+    void WriteDebugFile(const std::string& message) {
+        try {
+            auto path = std::filesystem::path(std::getenv("USERPROFILE"));
+            path /= "Documents";
+            path /= "My Games";
+            path /= "Skyrim Special Edition GOG";
+            path /= "SKSE";
+            std::filesystem::create_directories(path);
+            path /= "SkyrimAIVoiceMod_debug.txt";
+            
+            std::ofstream file(path, std::ios::app);
+            if (file.is_open()) {
+                file << message << std::endl;
+                file.close();
+            }
+        } catch (...) {
+            // Игнорируем ошибки записи
+        }
+    }
+}
+
+DialogueListener* DialogueListener::GetSingleton() {
+    static DialogueListener instance;
+    return &instance;
+}
+
+RE::BSEventNotifyControl DialogueListener::ProcessEvent(
+    const RE::MenuOpenCloseEvent* event,
+    RE::BSTEventSource<RE::MenuOpenCloseEvent>*
+) {
+    if (!event || event->menuName.empty()) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+    
+    // Проверяем открытие DialogueMenu
+    if (event->menuName == RE::DialogueMenu::MENU_NAME && event->opening) {
+        WriteDebugFile("DialogueListener: DialogueMenu opened");
+        
+        auto* player = RE::PlayerCharacter::GetSingleton();
+        if (!player) {
+            WriteDebugFile("DialogueListener: WARNING - player is null");
+            return RE::BSEventNotifyControl::kContinue;
+        }
+        
+        // Получаем цель диалога через MenuTopicManager
+        auto* topicManager = RE::MenuTopicManager::GetSingleton();
+        if (!topicManager) {
+            WriteDebugFile("DialogueListener: WARNING - topicManager is null");
+            return RE::BSEventNotifyControl::kContinue;
+        }
+        
+        // Получаем speaker из MenuTopicManager
+        auto speakerHandle = topicManager->speaker;
+        if (!speakerHandle) {
+            WriteDebugFile("DialogueListener: WARNING - speaker handle is null");
+            return RE::BSEventNotifyControl::kContinue;
+        }
+        
+        auto speakerPtr = speakerHandle.get();
+        if (!speakerPtr) {
+            WriteDebugFile("DialogueListener: WARNING - speaker pointer is null");
+            return RE::BSEventNotifyControl::kContinue;
+        }
+        
+        auto* speaker = speakerPtr.get();
+        if (!speaker) {
+            WriteDebugFile("DialogueListener: WARNING - speaker is null");
+            return RE::BSEventNotifyControl::kContinue;
+        }
+        
+        auto* actor = speaker->As<RE::Actor>();
+        if (actor) {
+            HandleDialogueWithNPC(actor, "Dialogue started");
+        } else {
+            WriteDebugFile("DialogueListener: WARNING - speaker is not an Actor");
+            SKSE::log::warn("Speaker is not an Actor");
+        }
+    } else if (event->menuName == RE::DialogueMenu::MENU_NAME && !event->opening) {
+        WriteDebugFile("DialogueListener: DialogueMenu closed");
+        SKSE::log::info("DialogueMenu closed");
+    }
+    
+    return RE::BSEventNotifyControl::kContinue;
+}
+
+RE::BSEventNotifyControl DialogueListener::ProcessEvent(
+    const RE::TESActivateEvent* event,
+    RE::BSTEventSource<RE::TESActivateEvent>*
+) {
+    if (!event || !event->objectActivated || !event->actionRef) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+    
+    // Проверяем, что активирующий объект - это игрок
+    auto* player = RE::PlayerCharacter::GetSingleton();
+    if (!player) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+    
+    // Проверяем, что actionRef - это игрок (то есть игрок активирует объект)
+    auto* actionActor = event->actionRef->As<RE::Actor>();
+    if (!actionActor || actionActor != player) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+    
+    // Проверяем, что активируемый объект - это Actor (NPC)
+    auto* activatedActor = event->objectActivated->As<RE::Actor>();
+    if (!activatedActor) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+    
+    // Игнорируем активацию самого себя
+    if (activatedActor == player) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+    
+    // Обрабатываем активацию NPC
+    WriteDebugFile("DialogueListener: NPC activation detected (E key pressed)");
+    HandleDialogueWithNPC(activatedActor, "Activation");
+    
+    return RE::BSEventNotifyControl::kContinue;
+}
+
+void DialogueListener::HandleDialogueWithNPC(RE::Actor* npc, const std::string& eventType) {
+    if (!npc) {
+        return;
+    }
+    
+    std::string npcName = npc->GetName();
+    RE::FormID formID = npc->GetFormID();
+    
+    std::stringstream debugMsg;
+    debugMsg << "DialogueListener: " << eventType << " - NPC: " << npcName 
+             << " (FormID: 0x" << std::hex << std::uppercase << std::setfill('0') 
+             << std::setw(8) << formID << ")";
+    WriteDebugFile(debugMsg.str());
+    
+    // Логируем в файл
+    SKSE::log::info(
+        "{} - NPC: {} (FormID: {:X})",
+        eventType,
+        npcName,
+        formID
+    );
+    
+    // Выводим в консоль игры
+    auto* console = RE::ConsoleLog::GetSingleton();
+    if (console) {
+        std::string message = "SkyrimAIVoiceMod: " + eventType + " - " + npcName;
+        console->Print(message.c_str());
+        
+        std::stringstream ss;
+        ss << "  FormID: 0x" << std::hex << std::uppercase << std::setfill('0') << std::setw(8) << formID;
+        console->Print(ss.str().c_str());
+    }
+}
