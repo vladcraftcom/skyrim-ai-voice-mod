@@ -41,5 +41,6 @@ private:
 
     std::mutex debounceMutex_;
     std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> lastHitTime_;
+    std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> lastDeathTime_;
     std::string lastLocationId_;
 };

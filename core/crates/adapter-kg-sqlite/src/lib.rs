@@ -29,6 +29,8 @@ struct MaterializedState {
     aftermath: BTreeMap<EntityId, PendingWorldAftermath>,
     quests: BTreeMap<EntityId, DynamicQuest>,
     triggered_escalations: BTreeSet<EscalationKey>,
+    dead_actors: HashSet<EntityId>,
+    player_dead: bool,
 }
 
 impl SqliteKnowledgeGraph {
@@ -281,7 +283,10 @@ impl SqliteKnowledgeGraph {
             GraphDelta::UpsertEdge(e) => {
                 state.edges.push(e);
             }
-            GraphDelta::UpsertNpc(npc) => {
+            GraphDelta::UpsertNpc(mut npc) => {
+                if state.dead_actors.contains(&npc.id) {
+                    npc.is_dead = true;
+                }
                 let npc_node = GraphNode {
                     id: npc.id.clone(),
                     kind: NodeKind::Npc,
@@ -306,6 +311,7 @@ impl SqliteKnowledgeGraph {
                             "speech_style".to_string(),
                             serde_json::json!(npc.speech_style),
                         ),
+                        ("is_dead".to_string(), serde_json::json!(npc.is_dead)),
                     ]),
                 };
                 state.nodes.insert(npc.id.clone(), npc_node);
@@ -397,6 +403,24 @@ impl SqliteKnowledgeGraph {
             GraphDelta::RecordEscalation(key) => {
                 state.triggered_escalations.insert(key);
             }
+            GraphDelta::MarkActorDead {
+                actor_id,
+                game_time,
+            } => {
+                state.dead_actors.insert(actor_id.clone());
+                if let Some(npc) = state.npcs.get_mut(&actor_id) {
+                    npc.is_dead = true;
+                }
+                if let Some(node) = state.nodes.get_mut(&actor_id) {
+                    node.metadata
+                        .insert("is_dead".to_string(), serde_json::json!(true));
+                    node.metadata
+                        .insert("died_at_game_time".to_string(), serde_json::json!(game_time));
+                }
+            }
+            GraphDelta::MarkPlayerDead { .. } => {
+                state.player_dead = true;
+            }
         }
     }
 
@@ -413,6 +437,8 @@ impl SqliteKnowledgeGraph {
             GraphDelta::MarkAftermathMaterialized { .. } => "mark_aftermath_materialized",
             GraphDelta::UpsertQuest(_) => "upsert_quest",
             GraphDelta::RecordEscalation(_) => "record_escalation",
+            GraphDelta::MarkActorDead { .. } => "mark_actor_dead",
+            GraphDelta::MarkPlayerDead { .. } => "mark_player_dead",
         }
     }
 
@@ -944,10 +970,44 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
             .conn
             .lock()
             .map_err(|e| DomainError::GraphError(e.to_string()))?;
-        Ok(Self::materialize(&conn, commit_id)?
-            .npcs
-            .get(npc_id)
-            .cloned())
+        let state = Self::materialize(&conn, commit_id)?;
+        if let Some(npc) = state.npcs.get(npc_id) {
+            return Ok(Some(npc.clone()));
+        }
+        // INV-4 (journal#98): Dynamic NPCs killed before their first dialogue/activation
+        // are tracked in DAG-versioned `dead_actors` so AI calls are still hard-blocked.
+        if state.dead_actors.contains(npc_id) {
+            return Ok(Some(NpcProfile {
+                id: npc_id.clone(),
+                name: npc_id.clone(),
+                race: "Unknown".into(),
+                gender: "Unknown".into(),
+                current_location: "unknown".into(),
+                factions: vec![],
+                traits: vec![],
+                base_lore: "Deceased dynamic actor.".into(),
+                player_relationship: 0.0,
+                capabilities: vec![],
+                voice_profile: None,
+                backstory: String::new(),
+                motivations: vec![],
+                values_and_taboos: vec![],
+                speech_style: String::new(),
+                social_links: vec![],
+                knowledge_boundaries: vec![],
+                quest_archetypes: vec![],
+                is_dead: true,
+            }));
+        }
+        Ok(None)
+    }
+
+    async fn is_player_dead(&self, commit_id: &CommitId) -> DomainResult<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        Ok(Self::materialize(&conn, commit_id)?.player_dead)
     }
 }
 
@@ -1057,6 +1117,7 @@ mod tests {
                     social_links: vec![("riften_guard".into(), "former_comrade".into())],
                     knowledge_boundaries: vec!["Does not know Thieves Guild secrets".into()],
                     quest_archetypes: vec!["bounty".into()],
+                    is_dead: false,
                 },
                 NpcProfile {
                     id: "riften_guard".into(),
@@ -1077,6 +1138,7 @@ mod tests {
                     social_links: vec![],
                     knowledge_boundaries: vec![],
                     quest_archetypes: vec![],
+                    is_dead: false,
                 },
             ],
             global_lore: vec![GraphNode {
@@ -1630,5 +1692,67 @@ mod tests {
         assert!(labels.contains(&"kg:commit_created".to_string()));
         assert!(labels.contains(&"reputation:escalated".to_string()));
         assert!(labels.contains(&"quest:mapped_event".to_string()));
+    }
+
+    #[tokio::test]
+    async fn inv4_dynamic_npc_mark_actor_dead_persists_and_rolls_back() {
+        let wp_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("worlds")
+            .join("skyrim")
+            .join("world_pack.json");
+        let wp: WorldPack =
+            serde_json::from_str(&std::fs::read_to_string(&wp_path).unwrap()).unwrap();
+        let wp = Arc::new(wp);
+        let kg = SqliteKnowledgeGraph::in_memory()
+            .unwrap()
+            .with_world_pack(wp.clone());
+        let root = kg.init_from_world_pack(&wp, 0.0).await.unwrap();
+
+        let dyn_id: EntityId = "0xFF000D17".into();
+        assert!(kg.get_npc(&root, &dyn_id).await.unwrap().is_none());
+
+        // Kill dynamic NPC before they were ever registered in state.npcs.
+        let after_death = kg
+            .append_commit(
+                &root,
+                11.04,
+                "ActorDied: Imperial Soldier (0xFF000D17)".into(),
+                None,
+                vec![GraphDelta::MarkActorDead {
+                    actor_id: dyn_id.clone(),
+                    game_time: 11.04,
+                }],
+            )
+            .await
+            .unwrap();
+
+        let dead_npc = kg
+            .get_npc(&after_death, &dyn_id)
+            .await
+            .unwrap()
+            .expect("killed dynamic NPC must be returned as dead");
+        assert!(dead_npc.is_dead);
+
+        // Even if an UpsertNpc arrives later on the same branch, death stays sticky!
+        let mut stale_upsert = dead_npc.clone();
+        stale_upsert.is_dead = false;
+        let after_upsert = kg
+            .append_commit(
+                &after_death,
+                11.15,
+                "Stale upsert".into(),
+                None,
+                vec![GraphDelta::UpsertNpc(stale_upsert)],
+            )
+            .await
+            .unwrap();
+        assert!(kg.get_npc(&after_upsert, &dyn_id).await.unwrap().unwrap().is_dead);
+
+        // Save rollback to root (before death) cleanly revives / forgets death!
+        kg.checkout(&root).await.unwrap();
+        assert!(kg.get_npc(&root, &dyn_id).await.unwrap().is_none());
     }
 }

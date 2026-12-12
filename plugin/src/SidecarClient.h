@@ -22,8 +22,10 @@ public:
     void SendLocationEntered(const std::string& locationId, double gameTimeHours);
     void SendCombatHit(const std::string& attackerId, const std::string& targetId, const std::string& locationId, double gameTimeHours, const std::vector<std::string>& witnesses);
     void SendActorDeath(const std::string& killerId, const std::string& victimId, const std::string& victimName, const std::string& locationId, double gameTimeHours, const std::vector<std::string>& witnesses);
+    void SendPlayerDied(const std::string& killerId, const std::string& locationId, double gameTimeHours);
     void SendCrimeDetected(const std::string& actorId, const std::string& crimeKind, const std::string& locationId, double gameTimeHours, const std::vector<std::string>& witnesses, float reputationDelta);
     void SendQuestStageChanged(const std::string& questId, uint32_t stage, const std::string& locationId, double gameTimeHours, const std::string& summary, const std::vector<std::string>& witnesses);
+    void SendPerceptionSnapshotJson(const std::string& locationId, bool isInterior, double gameTimeHours, const std::string& observationsJsonArray);
 
     // Sends `session_save` and waits briefly for `save_commit_ack` (never hangs Skyrim if sidecar is offline).
     std::string RequestSaveCommit(const std::string& saveName, double gameTimeHours, uint32_t timeoutMs = 800);

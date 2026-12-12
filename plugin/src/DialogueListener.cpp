@@ -124,8 +124,8 @@ RE::BSEventNotifyControl DialogueListener::ProcessEvent(
         return RE::BSEventNotifyControl::kContinue;
     }
     
-    // Игнорируем активацию самого себя
-    if (activatedActor == player) {
+    // Игнорируем активацию самого себя и трупов (INV-4 / journal#98: лут трупа не должен греть ИИ)
+    if (activatedActor == player || activatedActor->IsDead()) {
         return RE::BSEventNotifyControl::kContinue;
     }
     
@@ -137,7 +137,7 @@ RE::BSEventNotifyControl DialogueListener::ProcessEvent(
 }
 
 void DialogueListener::HandleDialogueWithNPC(RE::Actor* npc, const std::string& eventType) {
-    if (!npc) {
+    if (!npc || npc->IsDead()) {
         return;
     }
     
@@ -169,10 +169,10 @@ void DialogueListener::HandleDialogueWithNPC(RE::Actor* npc, const std::string& 
         console->Print(ss.str().c_str());
     }
 
-    // Отправляем событие в Rust sidecar по WebSocket с ~10м свидетелями разговора (INV-1 / P-2)
+    // Отправляем событие в Rust sidecar по WebSocket с ~10м свидетелями разговора (INV-1 / P-2 / wall-attenuated Hearing)
     std::string formIdHex = WitnessResolver::FormatFormId(formID);
     std::string locationId = WitnessResolver::ResolveLocationId(npc);
-    auto nearbyWitnesses = WitnessResolver::ResolveWitnesses(npc, 10.0f, WitnessChannel::Hearing);
+    auto nearbyWitnesses = WitnessResolver::ResolveWitnesses(npc, 10.0f, WitnessChannel::Hearing, formID);
     if (std::find(nearbyWitnesses.begin(), nearbyWitnesses.end(), formIdHex) == nearbyWitnesses.end()) {
         nearbyWitnesses.push_back(formIdHex);
     }

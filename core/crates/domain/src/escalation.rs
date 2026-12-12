@@ -58,6 +58,9 @@ impl ReputationEscalationEngine {
             if ev.witnesses.is_empty() {
                 continue;
             }
+            if ev.propagation_radius == PropagationRadius::WitnessesOnly {
+                continue;
+            }
             if ev.event_kind.starts_with("reputation_escalation_") {
                 continue;
             }

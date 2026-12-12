@@ -139,11 +139,13 @@
       <button class="tab-btn" data-tab="quests">Quests (<span id="questCount">0</span>)</button>
       <button class="tab-btn" data-tab="aftermath">Aftermath (<span id="aftermathCount">0</span>)</button>
       <button class="tab-btn" data-tab="gossip">Memory (<span id="gossipCount">0</span>)</button>
+      <button class="tab-btn" data-tab="awareness">Live (<span id="awarenessCount">0</span>)</button>
     </div>
     <div class="scroll" id="journalList"></div>
     <div class="scroll" id="questList" style="display:none"></div>
     <div class="scroll" id="aftermathList" style="display:none"></div>
     <div class="scroll" id="gossipList" style="display:none"></div>
+    <div class="scroll" id="awarenessList" style="display:none"></div>
   </aside>
 </main>
 
@@ -300,6 +302,27 @@ async function loadQuestsAndAftermath() {
   });
 }
 
+async function loadAwareness() {
+  try {
+    const items = await fetchJson('/api/awareness');
+    document.getElementById('awarenessCount').textContent = (items || []).length;
+    const el = document.getElementById('awarenessList');
+    el.innerHTML = '<div style="font-size:11px;color:var(--muted);margin-bottom:6px">RAM-only • 60s TTL • 0 KG commits</div>';
+    (items || []).forEach(a => {
+      const sight = a.can_see_player ? '👁 SEES player' : '🙈 blind to player';
+      const hear = a.can_hear_player ? `👂 HEARS (det ${a.detection_level})` : '🔇 silent';
+      const seenList = (a.seen_entities || []).map(s => `${s.label}(${s.kind},${s.distance_meters.toFixed(1)}m)`).join(', ');
+      const heardList = (a.heard_signals || []).map(h => `${h.signal_kind}${h.muffled_by_wall ? '[wall]' : ''}`).join(', ');
+      el.innerHTML += `<div class="journal-entry">
+        <div class="journal-kind">${a.npc_name} (${a.npc_id}) • ${a.distance_to_player_meters.toFixed(1)}m @ ${a.location_id}</div>
+        <div style="margin-top:2px">${sight} • ${hear}${a.npc_in_combat ? ' • ⚔ COMBAT' : ''}${a.player_is_sneaking ? ' • 🥷 SNEAK' : ''}</div>
+        ${seenList ? `<div style="color:var(--muted);font-size:11px;margin-top:2px">Sight: ${seenList}</div>` : ''}
+        ${heardList ? `<div style="color:var(--muted);font-size:11px;margin-top:2px">Hearing: ${heardList}</div>` : ''}
+      </div>`;
+    });
+  } catch (_) {}
+}
+
 async function loadJournal() {
   const entries = await fetchJson('/api/journal');
   document.getElementById('journalCount').textContent = entries.length;
@@ -429,8 +452,11 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
     document.getElementById('questList').style.display = tab === 'quests' ? 'block' : 'none';
     document.getElementById('aftermathList').style.display = tab === 'aftermath' ? 'block' : 'none';
     document.getElementById('gossipList').style.display = tab === 'gossip' ? 'block' : 'none';
+    document.getElementById('awarenessList').style.display = tab === 'awareness' ? 'block' : 'none';
+    if (tab === 'awareness') loadAwareness();
   };
 });
+setInterval(loadAwareness, 2000);
 document.getElementById('btnSilentCrime').onclick = async () => {
   await fetchJson('/api/sim/world_event', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },

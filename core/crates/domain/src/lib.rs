@@ -3,6 +3,7 @@ pub mod escalation;
 pub mod memory;
 pub mod model;
 pub mod orchestrator;
+pub mod perception;
 pub mod ports;
 pub mod protocol;
 pub mod rumor;
@@ -18,6 +19,9 @@ pub use memory::{
 pub use model::*;
 pub use orchestrator::{
     AgentOrchestrator, BanterOutcome, PrewarmedContext, TurnOutcome, parse_interact_narration,
+};
+pub use perception::{
+    DEFAULT_PERCEPTION_TTL_MS, HeardSignal, LivePerceptionStore, NpcLiveAwareness, SeenEntity,
 };
 pub use ports::*;
 pub use protocol::{Envelope, GameCommand, GameEvent, InputMode};
@@ -131,6 +135,18 @@ mod tests {
                             GraphDelta::RecordEscalation(key) => {
                                 mat.escalations.insert(key.clone());
                             }
+                            GraphDelta::MarkActorDead { actor_id, .. } => {
+                                if let Some(npc) = mat.npcs.get_mut(actor_id) {
+                                    npc.is_dead = true;
+                                }
+                                if let Some(node) = mat.nodes.get_mut(actor_id) {
+                                    node.metadata
+                                        .insert("is_dead".into(), serde_json::json!(true));
+                                }
+                            }
+                            GraphDelta::MarkPlayerDead { .. } => {
+                                mat.player_dead = true;
+                            }
                         }
                     }
                 }
@@ -149,6 +165,7 @@ mod tests {
         aftermath: HashMap<EntityId, PendingWorldAftermath>,
         quests: HashMap<EntityId, DynamicQuest>,
         escalations: HashSet<EscalationKey>,
+        player_dead: bool,
     }
 
     #[async_trait]
@@ -356,6 +373,11 @@ mod tests {
             let st = self.state.lock().unwrap();
             Ok(st.materialize(commit_id)?.npcs.get(npc_id).cloned())
         }
+
+        async fn is_player_dead(&self, commit_id: &CommitId) -> DomainResult<bool> {
+            let st = self.state.lock().unwrap();
+            Ok(st.materialize(commit_id)?.player_dead)
+        }
     }
 
     struct MockLlm {
@@ -531,6 +553,7 @@ mod tests {
             social_links: vec![],
             knowledge_boundaries: vec![],
             quest_archetypes: vec![],
+            is_dead: false,
         }
     }
 
@@ -1149,5 +1172,102 @@ mod tests {
         let (grants, rep) = prop.evaluate_for_npc(&wp, riften_npc, &[ev], 60.0);
         assert!(!grants.is_empty());
         assert!(rep.global > 0.0);
+    }
+
+    #[test]
+    fn live_perception_store_ttl_sight_hearing_and_anti_hivemind() {
+        let store = LivePerceptionStore::default();
+        assert_eq!(store.ttl_ms(), 60_000);
+
+        let ralof_aw = NpcLiveAwareness {
+            npc_id: "ralof".into(),
+            npc_name: "Ralof".into(),
+            location_id: "helgen".into(),
+            is_interior: true,
+            can_see_player: true,
+            can_hear_player: true,
+            detection_level: 100,
+            distance_to_player_meters: 3.2,
+            player_is_sneaking: false,
+            player_weapon_drawn: true,
+            player_in_combat: true,
+            npc_in_combat: true,
+            npc_weapon_drawn: true,
+            npc_health_pct: 0.9,
+            npc_activity: Some("combat".into()),
+            seen_entities: vec![
+                SeenEntity {
+                    entity_id: "player".into(),
+                    label: "Player".into(),
+                    kind: "player".into(),
+                    distance_meters: 3.2,
+                    state_tags: vec!["weapon_drawn".into(), "in_combat".into()],
+                },
+                SeenEntity {
+                    entity_id: "0xFF000D24".into(),
+                    label: "Imperial Captain".into(),
+                    kind: "corpse".into(),
+                    distance_meters: 4.1,
+                    state_tags: vec!["dead".into()],
+                },
+            ],
+            heard_signals: vec![HeardSignal {
+                source_id: Some("player".into()),
+                signal_kind: "combat".into(),
+                summary: "Steel clashing nearby".into(),
+                distance_meters: 3.2,
+                muffled_by_wall: false,
+            }],
+            nearby_living_npcs: vec![],
+            nearby_dead_npcs: vec!["0xFF000D24".into()],
+            updated_game_time: 11.0,
+            updated_wall_ms: 1_000_000,
+        };
+
+        let guard_aw = NpcLiveAwareness {
+            npc_id: "riften_guard".into(),
+            npc_name: "Riften Guard".into(),
+            location_id: "riften".into(),
+            is_interior: false,
+            can_see_player: false,
+            can_hear_player: false,
+            detection_level: 0,
+            distance_to_player_meters: 999.0,
+            player_is_sneaking: false,
+            player_weapon_drawn: false,
+            player_in_combat: false,
+            npc_in_combat: false,
+            npc_weapon_drawn: false,
+            npc_health_pct: 1.0,
+            npc_activity: None,
+            seen_entities: vec![],
+            heard_signals: vec![],
+            nearby_living_npcs: vec![],
+            nearby_dead_npcs: vec![],
+            updated_game_time: 11.0,
+            updated_wall_ms: 1_000_000,
+        };
+
+        // First insert reports meaningful change.
+        assert!(store.upsert_observation(ralof_aw.clone()));
+        assert!(store.upsert_observation(guard_aw.clone()));
+        // Identical tick is suppressed (no meaningful diff).
+        assert!(!store.upsert_observation(ralof_aw.clone()));
+
+        // Fresh at +30s (within 60s TTL), anti-hivemind holds.
+        let r = store.get_fresh_at(&"ralof".into(), 1_030_000).unwrap();
+        let g = store.get_fresh_at(&"riften_guard".into(), 1_030_000).unwrap();
+        assert!(r.can_see_player);
+        assert_eq!(r.seen_entities.len(), 2);
+        assert_eq!(r.heard_signals.len(), 1);
+        assert!(!g.can_see_player);
+        assert!(g.seen_entities.is_empty());
+
+        // Expired at +61s (> 60s TTL).
+        assert!(store.get_fresh_at(&"ralof".into(), 1_061_000).is_none());
+
+        // Clear wipes all volatile awareness (SessionLoad / NewGame).
+        store.clear();
+        assert!(store.get_fresh_at(&"ralof".into(), 1_000_500).is_none());
     }
 }

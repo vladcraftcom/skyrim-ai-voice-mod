@@ -1,5 +1,5 @@
 use adapter_transport_ws::{SessionJournalEntry, SidecarRuntime};
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse};
@@ -132,6 +132,8 @@ pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
         .route("/api/quests", get(quests_handler))
         .route("/api/aftermath", get(aftermath_handler))
         .route("/api/gossip", get(gossip_handler))
+        .route("/api/awareness", get(awareness_list_handler))
+        .route("/api/awareness/{npc_id}", get(awareness_one_handler))
         .route("/api/journal", get(journal_handler))
         .route("/api/pipeline/status", get(status_handler))
         .route("/api/events/stream", get(sse_handler))
@@ -157,6 +159,25 @@ async fn commits_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResp
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn awareness_list_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
+    let entries = rt.orchestrator.live_perception().list_fresh();
+    (StatusCode::OK, Json(entries)).into_response()
+}
+
+async fn awareness_one_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Path(npc_id): Path<String>,
+) -> impl IntoResponse {
+    match rt.orchestrator.live_perception().get_fresh(&npc_id) {
+        Some(obs) => (StatusCode::OK, Json(obs)).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "no fresh awareness for npc", "npc_id": npc_id })),
         )
             .into_response(),
     }

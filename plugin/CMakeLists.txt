@@ -104,6 +104,7 @@ set(SOURCES
     src/SidecarClient.cpp
     src/WitnessResolver.cpp
     src/WorldEventListener.cpp
+    src/PerceptionPoller.cpp
 )
 
 set(HEADERS
@@ -117,6 +118,7 @@ set(HEADERS
     src/SidecarClient.h
     src/WitnessResolver.h
     src/WorldEventListener.h
+    src/PerceptionPoller.h
 )
 
 # Создаём плагин

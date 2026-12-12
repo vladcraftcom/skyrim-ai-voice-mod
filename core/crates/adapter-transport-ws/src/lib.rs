@@ -244,6 +244,7 @@ impl SidecarRuntime {
                 game_id,
                 world_pack,
             } => {
+                self.orchestrator.live_perception().clear();
                 let cid = self.kg.init_from_world_pack(&self.world_pack, 0.0).await?;
                 self.record_journal(
                     Some(cid.clone()),
@@ -285,16 +286,75 @@ impl SidecarRuntime {
                 commit_id,
                 save_name,
             } => {
-                let rec = self.kg.checkout(&commit_id).await?;
-                self.record_journal(
-                    Some(rec.commit_id.clone()),
-                    "session_load",
-                    format!("Loaded '{save_name}' -> HEAD switched to {}", rec.commit_id),
-                    serde_json::json!({ "save_name": save_name, "commit_id": rec.commit_id }),
-                );
-                Ok(vec![GameCommand::ConsoleNotice {
-                    text: format!("AI Core loaded save '{save_name}' (commit {})", rec.commit_id),
-                }])
+                self.orchestrator.live_perception().clear();
+                match self.kg.checkout(&commit_id).await {
+                    Ok(rec) => {
+                        self.record_journal(
+                            Some(rec.commit_id.clone()),
+                            "session_load",
+                            format!("Loaded '{save_name}' -> HEAD switched to {}", rec.commit_id),
+                            serde_json::json!({ "save_name": save_name, "commit_id": rec.commit_id }),
+                        );
+                        Ok(vec![GameCommand::ConsoleNotice {
+                            text: format!(
+                                "AI Core loaded save '{save_name}' (commit {})",
+                                rec.commit_id
+                            ),
+                        }])
+                    }
+                    Err(DomainError::CommitNotFound(_)) => {
+                        // Orphan .skse commit_id (from another DB or pre-mod save):
+                        // NEVER leave HEAD on a stale future timeline — fork cleanly from `new_game` root.
+                        let commits = self.kg.list_commits().await?;
+                        let root_cid = match commits.iter().find(|c| c.parent_id.is_none()) {
+                            Some(root) => {
+                                self.kg.checkout(&root.commit_id).await?;
+                                root.commit_id.clone()
+                            }
+                            None => self.kg.init_from_world_pack(&self.world_pack, 0.0).await?,
+                        };
+                        let fallback_cid = self
+                            .kg
+                            .append_commit(
+                                &root_cid,
+                                0.0,
+                                format!("FallbackLoad: {save_name} (unknown commit {commit_id})"),
+                                Some(save_name.clone()),
+                                Vec::new(),
+                            )
+                            .await?;
+                        self.debug_cb
+                            .emit(
+                                "session:load_fallback",
+                                serde_json::json!({
+                                    "requested_commit_id": commit_id,
+                                    "root_commit_id": root_cid,
+                                    "fallback_commit_id": fallback_cid,
+                                    "save_name": save_name,
+                                }),
+                            )
+                            .await;
+                        self.record_journal(
+                            Some(fallback_cid.clone()),
+                            "session_load_fallback",
+                            format!(
+                                "Unknown save commit {commit_id} for '{save_name}' -> forked clean branch {fallback_cid} from root {root_cid}"
+                            ),
+                            serde_json::json!({
+                                "requested_commit_id": commit_id,
+                                "root_commit_id": root_cid,
+                                "fallback_commit_id": fallback_cid,
+                                "save_name": save_name,
+                            }),
+                        );
+                        Ok(vec![GameCommand::ConsoleNotice {
+                            text: format!(
+                                "AI Core forked clean branch for '{save_name}' (commit {fallback_cid})"
+                            ),
+                        }])
+                    }
+                    Err(e) => Err(e),
+                }
             }
             GameEvent::DialogueStarted {
                 npc_id,
@@ -341,6 +401,7 @@ impl SidecarRuntime {
                         social_links: vec![],
                         knowledge_boundaries: vec![],
                         quest_archetypes: vec![],
+                        is_dead: false,
                     };
                     head = self
                         .kg
@@ -546,6 +607,18 @@ impl SidecarRuntime {
             } => {
                 self.bump_game_time(game_time_hours);
                 let head = self.ensure_head(game_time_hours).await?;
+                let has_bystanders = witnesses.iter().any(|w| w != &target_id);
+                let (propagation_radius, effective_witnesses) = if has_bystanders {
+                    let mut all = witnesses;
+                    if !all.contains(&target_id) {
+                        all.push(target_id.clone());
+                    }
+                    (PropagationRadius::MaxHops(0), all)
+                } else {
+                    // Victim-only hit (zero bystanders): only the living victim knows;
+                    // zero settlement blast_radius edges and zero local reputation leak (INV-1 / journal#84).
+                    (PropagationRadius::WitnessesOnly, vec![target_id.clone()])
+                };
                 let ev = WorldEvent {
                     id: format!("ev_hit_{}", Uuid::new_v4().simple()),
                     event_kind: "combat_hit".into(),
@@ -556,9 +629,9 @@ impl SidecarRuntime {
                     significance: 0.45,
                     perception_radius_meters: 25.0,
                     perception_channel: PerceptionChannel::Sight,
-                    propagation_radius: PropagationRadius::MaxHops(0),
+                    propagation_radius,
                     reputation_delta: -10.0,
-                    witnesses,
+                    witnesses: effective_witnesses,
                     involved_factions: vec![],
                 };
                 let next = self.orchestrator.record_world_event(&head, ev.clone()).await?;
@@ -579,24 +652,56 @@ impl SidecarRuntime {
                 game_time_hours,
                 witnesses,
             } => {
+                self.orchestrator.live_perception().remove_npc(&victim_id);
                 self.bump_game_time(game_time_hours);
                 let head = self.ensure_head(game_time_hours).await?;
+                let is_player_killer = killer_id == "player";
                 let ev = WorldEvent {
                     id: format!("ev_death_{}", Uuid::new_v4().simple()),
                     event_kind: "actor_death".into(),
-                    actor_id: killer_id,
+                    actor_id: killer_id.clone(),
                     location_id: location_id.clone(),
                     game_time: game_time_hours,
-                    summary: format!("{victim_name} ({victim_id}) was slain in {location_id}."),
+                    summary: format!(
+                        "{victim_name} ({victim_id}) was slain by {killer_id} in {location_id}."
+                    ),
                     significance: 0.85,
                     perception_radius_meters: 30.0,
                     perception_channel: PerceptionChannel::Sight,
                     propagation_radius: PropagationRadius::MaxHops(1),
-                    reputation_delta: -35.0,
-                    witnesses,
+                    reputation_delta: if is_player_killer { -35.0 } else { 0.0 },
+                    witnesses: witnesses.clone(),
                     involved_factions: vec![],
                 };
-                let next = self.orchestrator.record_world_event(&head, ev.clone()).await?;
+                let after_ev = self.orchestrator.record_world_event(&head, ev.clone()).await?;
+                // INV-4: Mark actor dead in DAG so all future AI/LLM/banter/gossip calls are blocked
+                // (loading an earlier save automatically revives them).
+                let next = self
+                    .kg
+                    .append_commit(
+                        &after_ev,
+                        game_time_hours,
+                        format!("ActorDied: {victim_name} ({victim_id})"),
+                        None,
+                        vec![GraphDelta::MarkActorDead {
+                            actor_id: victim_id.clone(),
+                            game_time: game_time_hours,
+                        }],
+                    )
+                    .await?;
+                self.debug_cb
+                    .emit(
+                        "actor:died",
+                        serde_json::json!({
+                            "commit_id": next,
+                            "victim_id": victim_id,
+                            "victim_name": victim_name,
+                            "killer_id": killer_id,
+                            "location_id": location_id,
+                            "witnesses": witnesses,
+                        }),
+                    )
+                    .await;
                 self.record_journal(
                     Some(next.clone()),
                     "actor_death",
@@ -605,6 +710,50 @@ impl SidecarRuntime {
                 );
                 let _ = self.check_and_commit_escalations(&next, game_time_hours).await?;
                 Ok(Vec::new())
+            }
+            GameEvent::PlayerDied {
+                killer_id,
+                location_id,
+                game_time_hours,
+            } => {
+                self.bump_game_time(game_time_hours);
+                let head = self.ensure_head(game_time_hours).await?;
+                let next = self
+                    .kg
+                    .append_commit(
+                        &head,
+                        game_time_hours,
+                        format!("PlayerDied by {killer_id} @ {location_id}"),
+                        None,
+                        vec![GraphDelta::MarkPlayerDead {
+                            game_time: game_time_hours,
+                        }],
+                    )
+                    .await?;
+                self.debug_cb
+                    .emit(
+                        "player:died",
+                        serde_json::json!({
+                            "commit_id": next,
+                            "killer_id": killer_id,
+                            "location_id": location_id,
+                            "game_time_hours": game_time_hours,
+                        }),
+                    )
+                    .await;
+                self.record_journal(
+                    Some(next),
+                    "player_died",
+                    format!("Player died (slain by {killer_id} in {location_id}) — AI calls blocked until save load."),
+                    serde_json::json!({
+                        "killer_id": killer_id,
+                        "location_id": location_id,
+                        "game_time_hours": game_time_hours,
+                    }),
+                );
+                Ok(vec![GameCommand::ConsoleNotice {
+                    text: "AI Core paused: player died (load a save to resume)".into(),
+                }])
             }
             GameEvent::CrimeDetected {
                 actor_id,
@@ -756,6 +905,33 @@ impl SidecarRuntime {
                         ),
                         serde_json::to_value(&grants).unwrap_or_default(),
                     );
+                }
+                Ok(Vec::new())
+            }
+            GameEvent::PerceptionSnapshot {
+                game_time_hours,
+                location_id,
+                is_interior,
+                observations,
+            } => {
+                // P-5 (journal#98): Ephemeral RAM-only update — strictly 0 KG commits!
+                let changed = self
+                    .orchestrator
+                    .live_perception()
+                    .upsert_snapshot(observations);
+                if !changed.is_empty() {
+                    self.debug_cb
+                        .emit(
+                            "perception:updated",
+                            serde_json::json!({
+                                "game_time": game_time_hours,
+                                "location_id": location_id,
+                                "is_interior": is_interior,
+                                "changed_count": changed.len(),
+                                "observations": changed,
+                            }),
+                        )
+                        .await;
                 }
                 Ok(Vec::new())
             }
@@ -951,6 +1127,7 @@ mod tests {
         let kg = Arc::new(
             SqliteKnowledgeGraph::in_memory()
                 .unwrap()
+                .with_world_pack(wp.clone())
                 .with_debug_callback(cb.clone()),
         );
         let mcp = Arc::new(PortableWorldMcpAdapter::new(wp.supported_tools.clone()));
@@ -1103,5 +1280,393 @@ mod tests {
         let cmds = vec![env1.body, env2.body];
         assert!(cmds.iter().any(|c| matches!(c, GameCommand::ExecuteWorldAction { tool_name, .. } if tool_name == "give_currency")));
         assert!(cmds.iter().any(|c| matches!(c, GameCommand::NpcSpeak { npc_id, .. } if npc_id == "0x0002BF9E")));
+    }
+
+    #[tokio::test]
+    async fn fix1_victim_only_combat_hit_stays_witnesses_only_while_bystander_hit_notifies_settlement() {
+        let runtime = build_runtime();
+        let _ = runtime
+            .process_game_event(GameEvent::SessionNewGame {
+                game_id: "skyrim".into(),
+                world_pack: "skyrim".into(),
+            })
+            .await
+            .unwrap();
+
+        // (a) CombatHit against Ralof (0x0002BF9E) in riverwood with ZERO bystanders (witnesses: []).
+        //     Hit 7 times to also verify it NEVER triggers settlement ReputationEscalation!
+        for i in 0..7 {
+            runtime
+                .process_game_event(GameEvent::CombatHit {
+                    attacker_id: "player".into(),
+                    target_id: "0x0002BF9E".into(),
+                    location_id: "riverwood".into(),
+                    game_time_hours: 1.0 + i as f64 * 0.1,
+                    witnesses: vec![],
+                })
+                .await
+                .unwrap();
+        }
+
+        let head_private = runtime.kg.head().await.unwrap().unwrap();
+        let full_private = runtime.kg.query_full(&head_private).await.unwrap();
+        let blast_edges_private: Vec<_> = full_private
+            .edges
+            .iter()
+            .filter(|e| e.relation == domain::EDGE_BLAST_RADIUS)
+            .collect();
+        assert!(
+            blast_edges_private.is_empty(),
+            "victim-only CombatHit must emit 0 settlement blast_radius edges"
+        );
+        assert!(
+            runtime
+                .kg
+                .list_triggered_escalations(&head_private)
+                .await
+                .unwrap()
+                .is_empty(),
+            "victim-only CombatHit must not trigger settlement reputation escalation"
+        );
+
+        // Victim Ralof DOES know he was struck, and his personal rep dropped; local rep stays 0.0.
+        let ralof_view = runtime
+            .kg
+            .query_for_npc(&head_private, &"0x0002BF9E".into(), 2.0)
+            .await
+            .unwrap();
+        assert!(ralof_view.nodes.iter().any(|n| n.label == "combat_hit"));
+        let ralof_rep = ralof_view.reputation.as_ref().unwrap();
+        assert!(ralof_rep.personal < 15.0);
+        assert_eq!(ralof_rep.local, 0.0);
+
+        // Alvor (0x00013482) in the SAME settlement (riverwood) knows NOTHING!
+        let alvor_private = runtime
+            .kg
+            .query_for_npc(&head_private, &"0x00013482".into(), 2.0)
+            .await
+            .unwrap();
+        assert!(!alvor_private.nodes.iter().any(|n| n.label == "combat_hit"));
+        assert_eq!(alvor_private.reputation.as_ref().unwrap().local, 0.0);
+
+        // (b) CombatHit against Ralof WITH a bystander witness (Hadvar 0x0002BFA2) -> MaxHops(0) notifies riverwood!
+        runtime
+            .process_game_event(GameEvent::CombatHit {
+                attacker_id: "player".into(),
+                target_id: "0x0002BF9E".into(),
+                location_id: "riverwood".into(),
+                game_time_hours: 3.0,
+                witnesses: vec!["0x0002BFA2".into()],
+            })
+            .await
+            .unwrap();
+
+        let head_public = runtime.kg.head().await.unwrap().unwrap();
+        let full_public = runtime.kg.query_full(&head_public).await.unwrap();
+        assert!(
+            full_public
+                .edges
+                .iter()
+                .any(|e| e.relation == domain::EDGE_BLAST_RADIUS && e.to == "riverwood"),
+            "bystander-witnessed CombatHit must link blast_radius edge to riverwood"
+        );
+        let alvor_public = runtime
+            .kg
+            .query_for_npc(&head_public, &"0x00013482".into(), 3.0)
+            .await
+            .unwrap();
+        assert!(alvor_public.nodes.iter().any(|n| n.label == "combat_hit"));
+        assert_eq!(alvor_public.reputation.as_ref().unwrap().local, -10.0);
+    }
+
+    #[tokio::test]
+    async fn death1_actor_and_player_death_block_ai_and_revive_on_save_load() {
+        let runtime = build_runtime();
+        let _ = runtime
+            .process_game_event(GameEvent::SessionNewGame {
+                game_id: "skyrim".into(),
+                world_pack: "skyrim".into(),
+            })
+            .await
+            .unwrap();
+
+        // Save before any deaths (so we can test DAG rollback revival).
+        let save_cmds = runtime
+            .process_game_event(GameEvent::SessionSave {
+                save_name: "Save_BeforeDeath".into(),
+                game_time_hours: 1.0,
+            })
+            .await
+            .unwrap();
+        let save_before_death = match &save_cmds[0] {
+            GameCommand::SaveCommitAck { commit_id, .. } => commit_id.clone(),
+            other => panic!("expected SaveCommitAck, got {other:?}"),
+        };
+
+        // 1. Kill Ralof (0x0002BF9E) -> marks is_dead=true in DAG, emits actor:died.
+        runtime
+            .process_game_event(GameEvent::ActorDeath {
+                killer_id: "0xFF000D17".into(),
+                victim_id: "0x0002BF9E".into(),
+                victim_name: "Ralof".into(),
+                location_id: "riverwood".into(),
+                game_time_hours: 2.0,
+                witnesses: vec!["0x00013482".into()],
+            })
+            .await
+            .unwrap();
+
+        let head_dead = runtime.kg.head().await.unwrap().unwrap();
+        assert!(
+            runtime
+                .kg
+                .get_npc(&head_dead, &"0x0002BF9E".into())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_dead
+        );
+
+        let scene = SceneContext {
+            location_id: "riverwood".into(),
+            weather: Some("Clear".into()),
+            game_time_hours: 2.5,
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec![],
+            nearby_items: vec![],
+        };
+
+        // All AI entrypoints targeting dead Ralof MUST be rejected (0 LLM calls, emits ai:blocked_dead_actor).
+        assert!(matches!(
+            runtime
+                .process_game_event(GameEvent::NpcActivated {
+                    npc_id: "0x0002BF9E".into(),
+                    npc_name: "Ralof".into(),
+                    scene: scene.clone(),
+                })
+                .await,
+            Err(DomainError::ActionRejected(_))
+        ));
+        assert!(matches!(
+            runtime
+                .process_game_event(GameEvent::PlayerUtterance {
+                    npc_id: "0x0002BF9E".into(),
+                    text: "Are you still alive?".into(),
+                    mode: InputMode::Speech,
+                    scene: scene.clone(),
+                })
+                .await,
+            Err(DomainError::ActionRejected(_))
+        ));
+        assert!(matches!(
+            runtime
+                .process_game_event(GameEvent::RadiantBanterTriggered {
+                    npc_a: "0x00013482".into(),
+                    npc_b: "0x0002BF9E".into(),
+                    location_id: "riverwood".into(),
+                    game_time_hours: 2.6,
+                    witnesses: vec![],
+                })
+                .await,
+            Err(DomainError::ActionRejected(_))
+        ));
+
+        // Gossip tick must NOT grant gossip to dead Ralof.
+        runtime
+            .process_game_event(GameEvent::PlayerUtterance {
+                npc_id: "0x00013482".into(),
+                text: "I promise to protect Riverwood!".into(),
+                mode: InputMode::Speech,
+                scene: scene.clone(),
+            })
+            .await
+            .unwrap();
+        runtime
+            .process_game_event(GameEvent::SocialGossipTick {
+                game_time_hours: 3.0,
+            })
+            .await
+            .unwrap();
+        let head_gossip = runtime.kg.head().await.unwrap().unwrap();
+        let ralof_after_gossip = runtime
+            .kg
+            .query_for_npc(&head_gossip, &"0x0002BF9E".into(), 3.0)
+            .await
+            .unwrap();
+        assert!(
+            !ralof_after_gossip
+                .nodes
+                .iter()
+                .any(|n| n.kind == NodeKind::Gossip),
+            "dead NPC must never receive gossip"
+        );
+
+        // 2. Player dies -> emits player:died and blocks AI calls even to living Alvor!
+        let p_cmds = runtime
+            .process_game_event(GameEvent::PlayerDied {
+                killer_id: "0xFF000D17".into(),
+                location_id: "riverwood".into(),
+                game_time_hours: 4.0,
+            })
+            .await
+            .unwrap();
+        assert!(p_cmds
+            .iter()
+            .any(|c| matches!(c, GameCommand::ConsoleNotice { text } if text.contains("player died"))));
+        assert!(matches!(
+            runtime
+                .process_game_event(GameEvent::PlayerUtterance {
+                    npc_id: "0x00013482".into(),
+                    text: "Hello from beyond the grave".into(),
+                    mode: InputMode::Speech,
+                    scene: scene.clone(),
+                })
+                .await,
+            Err(DomainError::ActionRejected(_))
+        ));
+
+        // 3. Load Save_BeforeDeath -> DAG checkout revives BOTH player and Ralof!
+        runtime
+            .process_game_event(GameEvent::SessionLoad {
+                commit_id: save_before_death,
+                save_name: "Save_BeforeDeath".into(),
+            })
+            .await
+            .unwrap();
+        let head_revived = runtime.kg.head().await.unwrap().unwrap();
+        assert!(!runtime.kg.is_player_dead(&head_revived).await.unwrap());
+        assert!(
+            !runtime
+                .kg
+                .get_npc(&head_revived, &"0x0002BF9E".into())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_dead
+        );
+        let revived_cmds = runtime
+            .process_game_event(GameEvent::PlayerUtterance {
+                npc_id: "0x0002BF9E".into(),
+                text: "Glad you made it!".into(),
+                mode: InputMode::Speech,
+                scene,
+            })
+            .await
+            .unwrap();
+        assert!(revived_cmds
+            .iter()
+            .any(|c| matches!(c, GameCommand::NpcSpeak { npc_id, .. } if npc_id == "0x0002BF9E")));
+    }
+
+    #[tokio::test]
+    async fn live2_perception_zero_commits_orphan_load_fallback_and_dynamic_dead_npc_gate() {
+        let runtime = build_runtime();
+
+        runtime
+            .process_game_event(GameEvent::SessionNewGame {
+                game_id: "skyrim".into(),
+                world_pack: "skyrim".into(),
+            })
+            .await
+            .unwrap();
+        let commits_before = runtime.kg.list_commits().await.unwrap().len();
+
+        // 1. PerceptionSnapshot updates LivePerceptionStore with ZERO new KG commits!
+        let obs = domain::NpcLiveAwareness {
+            npc_id: "0x0002BF9E".into(),
+            npc_name: "Ralof".into(),
+            location_id: "helgen".into(),
+            is_interior: true,
+            can_see_player: true,
+            can_hear_player: true,
+            detection_level: 100,
+            distance_to_player_meters: 2.5,
+            player_is_sneaking: false,
+            player_weapon_drawn: true,
+            player_in_combat: false,
+            npc_in_combat: false,
+            npc_weapon_drawn: false,
+            npc_health_pct: 1.0,
+            npc_activity: None,
+            seen_entities: vec![domain::SeenEntity {
+                entity_id: "player".into(),
+                label: "Player".into(),
+                kind: "player".into(),
+                distance_meters: 2.5,
+                state_tags: vec!["weapon_drawn".into()],
+            }],
+            heard_signals: vec![],
+            nearby_living_npcs: vec![],
+            nearby_dead_npcs: vec![],
+            updated_game_time: 1.0,
+            updated_wall_ms: 0,
+        };
+        runtime
+            .process_game_event(GameEvent::PerceptionSnapshot {
+                game_time_hours: 1.0,
+                location_id: "helgen".into(),
+                is_interior: true,
+                observations: vec![obs],
+            })
+            .await
+            .unwrap();
+        assert_eq!(runtime.kg.list_commits().await.unwrap().len(), commits_before);
+        assert!(runtime
+            .orchestrator
+            .live_perception()
+            .get_fresh(&"0x0002BF9E".into())
+            .is_some());
+
+        // 2. Kill an unregistered dynamic NPC (0xFF000D17), then activate their corpse -> MUST be blocked!
+        runtime
+            .process_game_event(GameEvent::ActorDeath {
+                killer_id: "0x0002BF9E".into(),
+                victim_id: "0xFF000D17".into(),
+                victim_name: "Imperial Soldier".into(),
+                location_id: "helgen".into(),
+                game_time_hours: 2.0,
+                witnesses: vec!["0x0002BF9E".into()],
+            })
+            .await
+            .unwrap();
+        let act_res = runtime
+            .process_game_event(GameEvent::NpcActivated {
+                npc_id: "0xFF000D17".into(),
+                npc_name: "Imperial Soldier".into(),
+                scene: SceneContext {
+                    location_id: "helgen".into(),
+                    weather: None,
+                    game_time_hours: 2.1,
+                    player_activity: None,
+                    npc_activity: None,
+                    nearby_npcs: vec![],
+                    nearby_items: vec![],
+                },
+            })
+            .await;
+        assert!(matches!(act_res, Err(DomainError::ActionRejected(_))));
+
+        // 3. Orphan SessionLoad with unknown commit_id -> forks cleanly from root & clears perception!
+        runtime
+            .process_game_event(GameEvent::SessionLoad {
+                commit_id: "00000000-dead-beef-0000-000000000000".into(),
+                save_name: "OldPreModSave".into(),
+            })
+            .await
+            .unwrap();
+        assert!(runtime
+            .orchestrator
+            .live_perception()
+            .list_fresh()
+            .is_empty());
+        let head_after_fallback = runtime.kg.head().await.unwrap().unwrap();
+        // On the clean fallback branch, 0xFF000D17 is NOT dead (no future-timeline leak)!
+        assert!(runtime
+            .kg
+            .get_npc(&head_after_fallback, &"0xFF000D17".into())
+            .await
+            .unwrap()
+            .is_none());
     }
 }

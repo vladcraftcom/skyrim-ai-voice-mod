@@ -311,6 +311,7 @@ mod tests {
                 social_links: vec![],
                 knowledge_boundaries: vec![],
                 quest_archetypes: vec![],
+                is_dead: false,
             },
             knowledge: SubgraphView {
                 commit_id: "c1".into(),

@@ -238,6 +238,29 @@ void SidecarClient::SendActorDeath(const std::string& killerId, const std::strin
     EnqueueJson(oss.str());
 }
 
+void SidecarClient::SendPlayerDied(const std::string& killerId, const std::string& locationId, double gameTimeHours) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":" << gameTimeHours << ",\"body\":{"
+        << "\"type\":\"player_died\",\"payload\":{"
+        << "\"killer_id\":\"" << EscapeJson(killerId) << "\","
+        << "\"location_id\":\"" << EscapeJson(locationId) << "\","
+        << "\"game_time_hours\":" << gameTimeHours << "}}}";
+    EnqueueJson(oss.str());
+}
+
+void SidecarClient::SendPerceptionSnapshotJson(const std::string& locationId, bool isInterior, double gameTimeHours, const std::string& observationsJsonArray) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":" << gameTimeHours << ",\"body\":{"
+        << "\"type\":\"perception_snapshot\",\"payload\":{"
+        << "\"game_time_hours\":" << gameTimeHours << ","
+        << "\"location_id\":\"" << EscapeJson(locationId) << "\","
+        << "\"is_interior\":" << (isInterior ? "true" : "false") << ","
+        << "\"observations\":" << observationsJsonArray << "}}}";
+    EnqueueJson(oss.str());
+}
+
 void SidecarClient::SendCrimeDetected(const std::string& actorId, const std::string& crimeKind, const std::string& locationId, double gameTimeHours, const std::vector<std::string>& witnesses, float reputationDelta) {
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(2)

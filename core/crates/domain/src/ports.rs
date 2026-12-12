@@ -118,6 +118,9 @@ pub trait KnowledgeGraphPort: Send + Sync {
         commit_id: &CommitId,
         npc_id: &EntityId,
     ) -> DomainResult<Option<NpcProfile>>;
+
+    /// INV-4 (journal#91): Returns true if the player died on this DAG branch (until an earlier save is loaded).
+    async fn is_player_dead(&self, commit_id: &CommitId) -> DomainResult<bool>;
 }
 
 /// Domain Policy Port: Calculates rumor propagation waves and read-time NPC visibility/reputation.

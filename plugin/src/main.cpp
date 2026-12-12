@@ -7,6 +7,7 @@
 #include "SettingsMenu.h"
 #include "SidecarClient.h"
 #include "WorldEventListener.h"
+#include "PerceptionPoller.h"
 #include "RE/C/Calendar.h"
 #include "RE/S/ScriptEventSourceHolder.h"
 #include <fstream>
@@ -146,7 +147,8 @@ SKSEPluginLoad(const LoadInterface* a_skse) {
                 WriteDebugFile("kDataLoaded: Game data loaded, showing welcome message");
                 auto* settingsMenu = SettingsMenu::GetSingleton();
                 settingsMenu->ShowWelcomeMessage();
-                WriteDebugFile("Welcome message shown (no delays, no loops)");
+                PerceptionPoller::GetSingleton()->Start(1500);
+                WriteDebugFile("Welcome message shown + PerceptionPoller started (1500ms)");
             } else if (a_msg->type == MessagingInterface::kNewGame) {
                 WriteDebugFile("kNewGame: notifying Rust sidecar");
                 SidecarClient::GetSingleton()->SendNewGame();

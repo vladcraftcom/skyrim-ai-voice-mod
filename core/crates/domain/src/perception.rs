@@ -1,0 +1,225 @@
+use crate::model::EntityId;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::RwLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Default TTL (60 seconds) before an unrefreshed live perception snapshot expires.
+pub const DEFAULT_PERCEPTION_TTL_MS: u64 = 60_000;
+
+/// Something an NPC currently sees in its physical line of sight (P-5, journal#98).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SeenEntity {
+    pub entity_id: EntityId,
+    pub label: String,
+    /// e.g. `"player"`, `"npc"`, `"corpse"`, `"hostile"`, `"item"`.
+    pub kind: String,
+    pub distance_meters: f32,
+    #[serde(default)]
+    pub state_tags: Vec<String>,
+}
+
+/// Something an NPC currently hears within wall-attenuated hearing range (P-5, journal#98).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HeardSignal {
+    pub source_id: Option<EntityId>,
+    /// e.g. `"footsteps"`, `"speech"`, `"combat"`, `"shout"`, `"door"`.
+    pub signal_kind: String,
+    pub summary: String,
+    pub distance_meters: f32,
+    #[serde(default)]
+    pub muffled_by_wall: bool,
+}
+
+/// Volatile, per-NPC real-time sensory awareness (P-5, journal#98).
+///
+/// Held strictly in RAM (`LivePerceptionStore`) with a fast ~60s TTL — NEVER persisted as
+/// Knowledge Graph DAG commits. Every field represents what **this specific NPC** currently
+/// sees and hears through its own eyes/ears (zero hivemind).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NpcLiveAwareness {
+    pub npc_id: EntityId,
+    pub npc_name: String,
+    pub location_id: EntityId,
+    #[serde(default)]
+    pub is_interior: bool,
+    pub can_see_player: bool,
+    pub can_hear_player: bool,
+    #[serde(default)]
+    pub detection_level: i32,
+    pub distance_to_player_meters: f32,
+    #[serde(default)]
+    pub player_is_sneaking: bool,
+    #[serde(default)]
+    pub player_weapon_drawn: bool,
+    #[serde(default)]
+    pub player_in_combat: bool,
+    #[serde(default)]
+    pub npc_in_combat: bool,
+    #[serde(default)]
+    pub npc_weapon_drawn: bool,
+    #[serde(default = "default_health_pct")]
+    pub npc_health_pct: f32,
+    #[serde(default)]
+    pub npc_activity: Option<String>,
+    /// Entities currently visible in this NPC's physical line of sight.
+    #[serde(default)]
+    pub seen_entities: Vec<SeenEntity>,
+    /// Sounds/signals currently audible to this NPC (including wall-attenuated sounds).
+    #[serde(default)]
+    pub heard_signals: Vec<HeardSignal>,
+    #[serde(default)]
+    pub nearby_living_npcs: Vec<EntityId>,
+    #[serde(default)]
+    pub nearby_dead_npcs: Vec<EntityId>,
+    #[serde(default)]
+    pub updated_game_time: f64,
+    #[serde(default)]
+    pub updated_wall_ms: u64,
+}
+
+fn default_health_pct() -> f32 {
+    1.0
+}
+
+impl NpcLiveAwareness {
+    /// Returns true if a meaningful sensory transition occurred compared to `prev`
+    /// (used to suppress redundant `perception:updated` callbacks on idle polling ticks).
+    pub fn meaningful_diff(&self, prev: &Self) -> bool {
+        self.can_see_player != prev.can_see_player
+            || self.can_hear_player != prev.can_hear_player
+            || self.player_is_sneaking != prev.player_is_sneaking
+            || self.player_weapon_drawn != prev.player_weapon_drawn
+            || self.player_in_combat != prev.player_in_combat
+            || self.npc_in_combat != prev.npc_in_combat
+            || self.npc_weapon_drawn != prev.npc_weapon_drawn
+            || self.location_id != prev.location_id
+            || self.is_interior != prev.is_interior
+            || self.npc_activity != prev.npc_activity
+            || self.nearby_dead_npcs != prev.nearby_dead_npcs
+            || self.seen_entities.len() != prev.seen_entities.len()
+            || self.heard_signals.len() != prev.heard_signals.len()
+            || (self.distance_to_player_meters - prev.distance_to_player_meters).abs() >= 5.0
+    }
+}
+
+/// Thread-safe, in-memory, TTL-expiring store for ephemeral per-NPC live awareness (P-5).
+pub struct LivePerceptionStore {
+    ttl_ms: u64,
+    entries: RwLock<HashMap<EntityId, NpcLiveAwareness>>,
+}
+
+impl Default for LivePerceptionStore {
+    fn default() -> Self {
+        Self::new(DEFAULT_PERCEPTION_TTL_MS)
+    }
+}
+
+impl LivePerceptionStore {
+    pub fn new(ttl_ms: u64) -> Self {
+        Self {
+            ttl_ms,
+            entries: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn ttl_ms(&self) -> u64 {
+        self.ttl_ms
+    }
+
+    pub fn now_wall_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    /// Inserts or updates a single NPC's live awareness.
+    /// Returns `true` if this is a new entry or has a meaningful sensory change.
+    pub fn upsert_observation(&self, mut obs: NpcLiveAwareness) -> bool {
+        if obs.updated_wall_ms == 0 {
+            obs.updated_wall_ms = Self::now_wall_ms();
+        }
+        let Ok(mut map) = self.entries.write() else {
+            return false;
+        };
+        let changed = match map.get(&obs.npc_id) {
+            Some(prev) => obs.meaningful_diff(prev),
+            None => true,
+        };
+        map.insert(obs.npc_id.clone(), obs);
+        changed
+    }
+
+    /// Applies a batch of observations and returns only those that meaningfully changed.
+    pub fn upsert_snapshot(&self, observations: Vec<NpcLiveAwareness>) -> Vec<NpcLiveAwareness> {
+        let now = Self::now_wall_ms();
+        let mut changed = Vec::new();
+        let Ok(mut map) = self.entries.write() else {
+            return changed;
+        };
+        for mut obs in observations {
+            if obs.updated_wall_ms == 0 {
+                obs.updated_wall_ms = now;
+            }
+            let is_changed = match map.get(&obs.npc_id) {
+                Some(prev) => obs.meaningful_diff(prev),
+                None => true,
+            };
+            if is_changed {
+                changed.push(obs.clone());
+            }
+            map.insert(obs.npc_id.clone(), obs);
+        }
+        changed
+    }
+
+    /// Returns the NPC's live awareness if present and within TTL.
+    pub fn get_fresh(&self, npc_id: &EntityId) -> Option<NpcLiveAwareness> {
+        self.get_fresh_at(npc_id, Self::now_wall_ms())
+    }
+
+    /// Deterministic TTL check for unit tests.
+    pub fn get_fresh_at(&self, npc_id: &EntityId, now_wall_ms: u64) -> Option<NpcLiveAwareness> {
+        let map = self.entries.read().ok()?;
+        let obs = map.get(npc_id)?;
+        if now_wall_ms.saturating_sub(obs.updated_wall_ms) <= self.ttl_ms {
+            Some(obs.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Lists all non-expired NPC awareness records (sorted by distance to player).
+    pub fn list_fresh(&self) -> Vec<NpcLiveAwareness> {
+        let now = Self::now_wall_ms();
+        let Ok(map) = self.entries.read() else {
+            return Vec::new();
+        };
+        let mut out: Vec<NpcLiveAwareness> = map
+            .values()
+            .filter(|obs| now.saturating_sub(obs.updated_wall_ms) <= self.ttl_ms)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            a.distance_to_player_meters
+                .partial_cmp(&b.distance_to_player_meters)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        out
+    }
+
+    /// Removes a specific NPC (e.g., on `ActorDeath`).
+    pub fn remove_npc(&self, npc_id: &EntityId) {
+        if let Ok(mut map) = self.entries.write() {
+            map.remove(npc_id);
+        }
+    }
+
+    /// Clears all volatile awareness (e.g., on `SessionLoad` or `SessionNewGame`).
+    pub fn clear(&self) {
+        if let Ok(mut map) = self.entries.write() {
+            map.clear();
+        }
+    }
+}

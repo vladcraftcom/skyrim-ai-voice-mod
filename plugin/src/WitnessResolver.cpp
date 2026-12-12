@@ -36,13 +36,28 @@ std::string WitnessResolver::ResolveLocationId(const RE::TESObjectREFR* ref) {
 }
 
 std::vector<std::string> WitnessResolver::ResolveWitnesses(
-    const RE::TESObjectREFR* origin,
+    RE::TESObjectREFR* origin,
     float radiusMeters,
     WitnessChannel channel,
     RE::FormID excludeFormId
 ) {
+    return ResolveWitnesses(origin, radiusMeters, radiusMeters, channel, excludeFormId);
+}
+
+std::vector<std::string> WitnessResolver::ResolveWitnesses(
+    RE::TESObjectREFR* origin,
+    float sightRadiusMeters,
+    float hearingRadiusMeters,
+    WitnessChannel channel,
+    RE::FormID excludeFormId
+) {
     std::vector<std::string> witnesses;
-    if (!origin || radiusMeters <= 0.0f) {
+    if (!origin) {
+        return witnesses;
+    }
+
+    const float maxRadiusMeters = (std::max)(sightRadiusMeters, hearingRadiusMeters);
+    if (maxRadiusMeters <= 0.0f) {
         return witnesses;
     }
 
@@ -52,9 +67,21 @@ std::vector<std::string> WitnessResolver::ResolveWitnesses(
         return witnesses;
     }
 
+    auto* originCell = origin->GetParentCell();
+    const bool originIsInterior = originCell && originCell->IsInteriorCell();
     const auto originPos = origin->GetPosition();
-    const float maxDist = radiusMeters * kUnitsPerMeter;
+
+    const float maxDist = maxRadiusMeters * kUnitsPerMeter;
     const float maxDistSq = maxDist * maxDist;
+
+    const float sightDist = sightRadiusMeters * kUnitsPerMeter;
+    const float sightDistSq = sightDist * sightDist;
+
+    const float hearClearDist = hearingRadiusMeters * kUnitsPerMeter;
+    const float hearClearDistSq = hearClearDist * hearClearDist;
+
+    const float hearWallDist = hearingRadiusMeters * kWallHearingAttenuation * kUnitsPerMeter;
+    const float hearWallDistSq = hearWallDist * hearWallDist;
 
     for (auto& handle : processLists->highActorHandles) {
         auto actorPtr = handle.get();
@@ -63,6 +90,11 @@ std::vector<std::string> WitnessResolver::ResolveWitnesses(
             continue;
         }
         if (excludeFormId != 0 && actor->GetFormID() == excludeFormId) {
+            continue;
+        }
+
+        // Interior Cell Gate: interior events never leak to actors in another cell.
+        if (originIsInterior && actor->GetParentCell() != originCell) {
             continue;
         }
 
@@ -75,13 +107,34 @@ std::vector<std::string> WitnessResolver::ResolveWitnesses(
             continue;
         }
 
+        bool perceived = false;
+
         if (channel == WitnessChannel::DetectionOnly) {
-            if (!player || actor->RequestDetectionLevel(player) <= 0) {
-                continue;
+            if (distSq <= sightDistSq && player && actor->RequestDetectionLevel(player) > 0) {
+                perceived = true;
+            }
+        } else {
+            bool losArg2 = false;
+            const bool hasLos = actor->HasLineOfSight(origin, losArg2);
+
+            if (channel == WitnessChannel::Sight || channel == WitnessChannel::SightOrHearing) {
+                if (hasLos && distSq <= sightDistSq) {
+                    perceived = true;
+                }
+            }
+
+            if (!perceived && (channel == WitnessChannel::Hearing || channel == WitnessChannel::SightOrHearing)) {
+                if (hasLos && distSq <= hearClearDistSq) {
+                    perceived = true;
+                } else if (!hasLos && distSq <= hearWallDistSq && player && actor->RequestDetectionLevel(player) > 0) {
+                    perceived = true;
+                }
             }
         }
 
-        witnesses.push_back(FormatFormId(actor->GetFormID()));
+        if (perceived) {
+            witnesses.push_back(FormatFormId(actor->GetFormID()));
+        }
     }
 
     return witnesses;

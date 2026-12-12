@@ -1,6 +1,7 @@
 use crate::model::{
     AftermathSpawnSpec, CommitId, EntityId, SceneContext, VoiceProfile, WorldEvent,
 };
+use crate::perception::NpcLiveAwareness;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -72,6 +73,11 @@ pub enum GameEvent {
         #[serde(default)]
         witnesses: Vec<EntityId>,
     },
+    PlayerDied {
+        killer_id: EntityId,
+        location_id: EntityId,
+        game_time_hours: f64,
+    },
     CrimeDetected {
         actor_id: EntityId,
         crime_kind: String,
@@ -101,6 +107,16 @@ pub enum GameEvent {
     },
     SocialGossipTick {
         game_time_hours: f64,
+    },
+    /// Ephemeral real-time per-NPC sensory snapshot (P-5, journal#98).
+    /// Updates `LivePerceptionStore` in RAM — NEVER persisted to KG DAG.
+    PerceptionSnapshot {
+        game_time_hours: f64,
+        location_id: EntityId,
+        #[serde(default)]
+        is_interior: bool,
+        #[serde(default)]
+        observations: Vec<NpcLiveAwareness>,
     },
 }
 

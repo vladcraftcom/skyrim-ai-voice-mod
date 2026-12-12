@@ -61,6 +61,7 @@ mod tests {
             social_links: vec![],
             knowledge_boundaries: vec![],
             quest_archetypes: vec![],
+            is_dead: false,
         };
         let profile = tts.resolve_voice_profile(&generic);
         assert_eq!(profile.voice_id, "archetype_nord_male");

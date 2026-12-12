@@ -61,7 +61,14 @@ RE::BSEventNotifyControl WorldEventListener::ProcessEvent(
         lastHitTime_[key] = now;
     }
 
-    auto witnesses = WitnessResolver::ResolveWitnesses(targetActor, 25.0f, WitnessChannel::Sight);
+    // Exclude targetActor so hitting an NPC alone in a room sends witnesses: [] (zero bystanders).
+    auto witnesses = WitnessResolver::ResolveWitnesses(
+        targetActor,
+        25.0f,
+        18.0f,
+        WitnessChannel::SightOrHearing,
+        targetActor->GetFormID()
+    );
     auto loc = WitnessResolver::ResolveLocationId(targetActor);
     SidecarClient::GetSingleton()->SendCombatHit(
         "player",
@@ -77,23 +84,55 @@ RE::BSEventNotifyControl WorldEventListener::ProcessEvent(
     const RE::TESDeathEvent* event,
     RE::BSTEventSource<RE::TESDeathEvent>*
 ) {
-    if (!event || !event->dead || !event->actorDying || !event->actorKiller) {
+    if (!event || !event->actorDying) {
         return RE::BSEventNotifyControl::kContinue;
     }
     auto* player = RE::PlayerCharacter::GetSingleton();
-    if (!player || event->actorKiller.get() != player) {
-        return RE::BSEventNotifyControl::kContinue;
-    }
     auto* victim = event->actorDying->As<RE::Actor>();
-    if (!victim || victim == player) {
+    if (!victim) {
         return RE::BSEventNotifyControl::kContinue;
     }
 
-    auto witnesses = WitnessResolver::ResolveWitnesses(victim, 30.0f, WitnessChannel::Sight, victim->GetFormID());
+    // Skyrim fires TESDeathEvent twice (dead=false dying, dead=true dead).
+    // Deduplicate per victim within 5 seconds so we capture the death reliably once
+    // (including player death before auto-reload and NPC-on-NPC kills per INV-4).
+    const uint64_t key = static_cast<uint64_t>(victim->GetFormID());
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lock(debounceMutex_);
+        auto it = lastDeathTime_.find(key);
+        if (it != lastDeathTime_.end() &&
+            std::chrono::duration_cast<std::chrono::seconds>(now - it->second).count() < 5) {
+            return RE::BSEventNotifyControl::kContinue;
+        }
+        lastDeathTime_[key] = now;
+    }
+
+    std::string killerId = "unknown";
+    if (event->actorKiller) {
+        if (player && event->actorKiller.get() == player) {
+            killerId = "player";
+        } else {
+            killerId = WitnessResolver::FormatFormId(event->actorKiller->GetFormID());
+        }
+    }
+
     auto loc = WitnessResolver::ResolveLocationId(victim);
+    if (player && victim == player) {
+        SidecarClient::GetSingleton()->SendPlayerDied(killerId, loc, CurrentGameHours());
+        return RE::BSEventNotifyControl::kContinue;
+    }
+
+    auto witnesses = WitnessResolver::ResolveWitnesses(
+        victim,
+        30.0f,
+        22.0f,
+        WitnessChannel::SightOrHearing,
+        victim->GetFormID()
+    );
     const char* name = victim->GetName();
     SidecarClient::GetSingleton()->SendActorDeath(
-        "player",
+        killerId,
         WitnessResolver::FormatFormId(victim->GetFormID()),
         (name && name[0] != '\0') ? name : "Unknown NPC",
         loc,
@@ -119,7 +158,13 @@ RE::BSEventNotifyControl WorldEventListener::ProcessEvent(
     }
 
     auto* other = (event->actor.get() == player) ? event->targetActor.get() : event->actor.get();
-    auto witnesses = WitnessResolver::ResolveWitnesses(player, 25.0f, WitnessChannel::Sight);
+    auto witnesses = WitnessResolver::ResolveWitnesses(
+        player,
+        25.0f,
+        18.0f,
+        WitnessChannel::SightOrHearing,
+        other->GetFormID()
+    );
     auto loc = WitnessResolver::ResolveLocationId(player);
     SidecarClient::GetSingleton()->SendCombatHit(
         "player",

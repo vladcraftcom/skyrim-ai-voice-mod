@@ -7,6 +7,7 @@ use crate::model::{
     AclGrant, AclScope, CommitId, EntityId, GraphDelta, GraphNode, MemorySummary, NodeKind,
     NpcProfile, QuestDelivery, RelationshipDelta, SceneContext, SubgraphView, WorldEvent,
 };
+use crate::perception::{LivePerceptionStore, NpcLiveAwareness};
 use crate::ports::{
     DebugCallbackPort, KnowledgeGraphPort, LLMPort, LlmRequest, NoopDebugCallback,
     PropagationPolicyPort, SimulatedOutcome, SimulationPolicyPort, TTSPort, ToolDefinition,
@@ -26,6 +27,7 @@ pub struct PrewarmedContext {
     pub npc: NpcProfile,
     pub knowledge: SubgraphView,
     pub eligible_tools: Vec<ToolDefinition>,
+    pub live_awareness: Option<NpcLiveAwareness>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -85,6 +87,7 @@ pub struct AgentOrchestrator {
     mcp: Arc<dyn WorldActionMCPPort>,
     vision: Option<Arc<dyn VisionPort>>,
     debug_cb: Arc<dyn DebugCallbackPort>,
+    live_perception: Arc<LivePerceptionStore>,
     prewarm_cache: RwLock<HashMap<EntityId, PrewarmedContext>>,
     summarize_every_turns: u32,
     turn_counters: RwLock<HashMap<EntityId, u32>>,
@@ -110,6 +113,7 @@ impl AgentOrchestrator {
             mcp,
             vision: None,
             debug_cb: Arc::new(NoopDebugCallback),
+            live_perception: Arc::new(LivePerceptionStore::default()),
             prewarm_cache: RwLock::new(HashMap::new()),
             summarize_every_turns: 4,
             turn_counters: RwLock::new(HashMap::new()),
@@ -136,9 +140,63 @@ impl AgentOrchestrator {
         self
     }
 
+    pub fn with_live_perception(mut self, store: Arc<LivePerceptionStore>) -> Self {
+        self.live_perception = store;
+        self
+    }
+
+    pub fn live_perception(&self) -> Arc<LivePerceptionStore> {
+        self.live_perception.clone()
+    }
+
     pub fn with_summarize_every_turns(mut self, turns: u32) -> Self {
         self.summarize_every_turns = turns.max(1);
         self
+    }
+
+    /// INV-4 (journal#91): Hard AI gate — rejects any LLM/dialogue/banter call if the player
+    /// or the target NPC is dead on `commit_id` (emits `ai:blocked_dead_actor` callback).
+    async fn guard_alive_for_ai(
+        &self,
+        commit_id: &CommitId,
+        npc: &NpcProfile,
+        operation: &str,
+    ) -> DomainResult<()> {
+        if self.kg.is_player_dead(commit_id).await? {
+            self.debug_cb
+                .emit(
+                    "ai:blocked_dead_actor",
+                    serde_json::json!({
+                        "commit_id": commit_id,
+                        "reason": "player_dead",
+                        "npc_id": npc.id,
+                        "operation": operation,
+                    }),
+                )
+                .await;
+            return Err(DomainError::ActionRejected(format!(
+                "AI call '{operation}' blocked: player is dead on commit {commit_id}"
+            )));
+        }
+        if npc.is_dead {
+            self.debug_cb
+                .emit(
+                    "ai:blocked_dead_actor",
+                    serde_json::json!({
+                        "commit_id": commit_id,
+                        "reason": "npc_dead",
+                        "npc_id": npc.id,
+                        "npc_name": npc.name,
+                        "operation": operation,
+                    }),
+                )
+                .await;
+            return Err(DomainError::ActionRejected(format!(
+                "AI call '{operation}' blocked: NPC {} ({}) is dead",
+                npc.name, npc.id
+            )));
+        }
+        Ok(())
     }
 
     /// Pre-fetches the NPC's ACL-filtered KG subgraph and eligible MCP tools while the player is speaking.
@@ -153,6 +211,8 @@ impl AgentOrchestrator {
             .get_npc(commit_id, npc_id)
             .await?
             .ok_or_else(|| DomainError::EntityNotFound(npc_id.clone()))?;
+        self.guard_alive_for_ai(commit_id, &npc, "prewarm_dialogue")
+            .await?;
         let knowledge = self
             .kg
             .query_for_npc(commit_id, npc_id, scene.game_time_hours)
@@ -173,11 +233,13 @@ impl AgentOrchestrator {
                 .await;
         }
 
+        let live_awareness = self.live_perception.get_fresh(npc_id);
         let ctx = PrewarmedContext {
             commit_id: commit_id.clone(),
             npc,
             knowledge,
             eligible_tools,
+            live_awareness,
         };
 
         if let Ok(mut cache) = self.prewarm_cache.write() {
@@ -619,6 +681,10 @@ impl AgentOrchestrator {
             .get_npc(commit_id, npc_b_id)
             .await?
             .ok_or_else(|| DomainError::EntityNotFound(npc_b_id.clone()))?;
+        self.guard_alive_for_ai(commit_id, &npc_a, "radiant_banter")
+            .await?;
+        self.guard_alive_for_ai(commit_id, &npc_b, "radiant_banter")
+            .await?;
 
         let view_a = self
             .kg
@@ -850,13 +916,19 @@ impl AgentOrchestrator {
             .filter(|ctx| &ctx.commit_id == commit_id);
 
         let (used_prewarm, npc, knowledge, eligible_tools) = match cached {
-            Some(ctx) => (true, ctx.npc, ctx.knowledge, ctx.eligible_tools),
+            Some(ctx) => {
+                self.guard_alive_for_ai(commit_id, &ctx.npc, "player_input")
+                    .await?;
+                (true, ctx.npc, ctx.knowledge, ctx.eligible_tools)
+            }
             None => {
                 let npc = self
                     .kg
                     .get_npc(commit_id, npc_id)
                     .await?
                     .ok_or_else(|| DomainError::EntityNotFound(npc_id.clone()))?;
+                self.guard_alive_for_ai(commit_id, &npc, "player_input")
+                    .await?;
                 let knowledge = self
                     .kg
                     .query_for_npc(commit_id, npc_id, scene.game_time_hours)
@@ -903,6 +975,10 @@ impl AgentOrchestrator {
             }
         };
 
+        // Note (P-5 / journal#98): Live sensory awareness is intentionally NOT force-injected
+        // into `system_directives` yet; it is stored in `LivePerceptionStore` and attached to
+        // `PrewarmedContext` while the AI consumption pattern (on-demand MCP tool vs. selective
+        // trigger vs. prompt block) is finalized with the user.
         let request = LlmRequest {
             npc: npc.clone(),
             knowledge,

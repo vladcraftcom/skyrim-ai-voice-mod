@@ -109,6 +109,9 @@ pub struct NpcProfile {
     pub knowledge_boundaries: Vec<String>,
     #[serde(default)]
     pub quest_archetypes: Vec<String>,
+    /// INV-4 (journal#91): DAG-versioned life state; dead NPCs are hard-blocked from AI/LLM calls.
+    #[serde(default)]
+    pub is_dead: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,6 +328,13 @@ pub enum GraphDelta {
     },
     UpsertQuest(DynamicQuest),
     RecordEscalation(EscalationKey),
+    MarkActorDead {
+        actor_id: EntityId,
+        game_time: f64,
+    },
+    MarkPlayerDead {
+        game_time: f64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

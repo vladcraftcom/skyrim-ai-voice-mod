@@ -260,6 +260,17 @@ pub fn run_gossip_tick(
         }
     }
 
+    // INV-4: Dead NPCs never spread or receive gossip.
+    let dead_npcs: HashSet<&str> = full_view
+        .nodes
+        .iter()
+        .filter(|n| {
+            n.kind == NodeKind::Npc
+                && n.metadata.get("is_dead") == Some(&serde_json::json!(true))
+        })
+        .map(|n| n.id.as_str())
+        .collect();
+
     // Build bidirectional social adjacency: npc_id -> Vec<(peer_id, relation_label)>.
     let mut social_adj: HashMap<&str, Vec<(&str, String)>> = HashMap::new();
     let npc_names: HashMap<&str, &str> = world_pack
@@ -294,12 +305,15 @@ pub fn run_gossip_tick(
         holders.sort_by(|a, b| a.0.cmp(b.0));
 
         for (holder_id, cert) in holders {
+            if dead_npcs.contains(holder_id) {
+                continue;
+            }
             let Some(peers) = social_adj.get(holder_id) else {
                 continue;
             };
             let holder_name = npc_names.get(holder_id).copied().unwrap_or(holder_id);
             for (peer_id, relation) in peers {
-                if *peer_id == holder_id {
+                if *peer_id == holder_id || dead_npcs.contains(*peer_id) {
                     continue;
                 }
                 if existing.contains_key(&(node.id.as_str(), *peer_id)) {
