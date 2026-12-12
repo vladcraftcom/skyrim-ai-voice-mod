@@ -1,0 +1,153 @@
+{
+  "game_id": "skyrim",
+  "name": "The Elder Scrolls V: Skyrim",
+  "version": "0.1.0",
+  "locations": [
+    { "id": "helgen", "name": "Helgen", "tier": "town" },
+    { "id": "riverwood", "name": "Riverwood", "tier": "town" },
+    { "id": "whiterun", "name": "Whiterun", "tier": "major_city" },
+    { "id": "rorikstead", "name": "Rorikstead", "tier": "remote_village" },
+    { "id": "falkreath", "name": "Falkreath", "tier": "town" },
+    { "id": "riften", "name": "Riften", "tier": "major_city" },
+    { "id": "windhelm", "name": "Windhelm", "tier": "major_city" },
+    { "id": "solitude", "name": "Solitude", "tier": "major_city" }
+  ],
+  "roads": [
+    { "from": "helgen", "to": "riverwood", "travel_hours": 3.0 },
+    { "from": "helgen", "to": "falkreath", "travel_hours": 6.0 },
+    { "from": "riverwood", "to": "whiterun", "travel_hours": 4.0 },
+    { "from": "whiterun", "to": "rorikstead", "travel_hours": 14.0 },
+    { "from": "whiterun", "to": "windhelm", "travel_hours": 18.0 },
+    { "from": "whiterun", "to": "riften", "travel_hours": 24.0 },
+    { "from": "rorikstead", "to": "solitude", "travel_hours": 16.0 },
+    { "from": "windhelm", "to": "riften", "travel_hours": 20.0 }
+  ],
+  "factions": [
+    { "id": "stormcloaks", "name": "Stormcloaks", "internal_spread_hours": 4.0 },
+    { "id": "imperial_legion", "name": "Imperial Legion", "internal_spread_hours": 4.0 },
+    { "id": "companions", "name": "The Companions", "internal_spread_hours": 3.0 },
+    { "id": "thieves_guild", "name": "Thieves Guild", "internal_spread_hours": 6.0 }
+  ],
+  "npcs": [
+    {
+      "id": "0x0002BF9E",
+      "name": "Ralof",
+      "race": "Nord",
+      "gender": "Male",
+      "current_location": "riverwood",
+      "factions": ["stormcloaks"],
+      "traits": ["loyal", "brave", "proud_nord"],
+      "base_lore": "Stormcloak soldier from Riverwood who escaped the dragon attack at Helgen alongside the player.",
+      "player_relationship": 15.0,
+      "capabilities": ["give_item", "give_currency", "follow_player", "unfollow", "lead_to_location", "send_async_message"],
+      "voice_profile": {
+        "voice_id": "skyrim_nord_male_ralof",
+        "race": "Nord",
+        "gender": "Male",
+        "pitch": 1.0,
+        "clone_reference_path": null
+      }
+    },
+    {
+      "id": "0x0002BFA2",
+      "name": "Hadvar",
+      "race": "Nord",
+      "gender": "Male",
+      "current_location": "riverwood",
+      "factions": ["imperial_legion"],
+      "traits": ["dutiful", "pragmatic"],
+      "base_lore": "Imperial Legion soldier from Riverwood whose uncle Alvor is the village blacksmith.",
+      "player_relationship": 10.0,
+      "capabilities": ["give_item", "follow_player", "unfollow", "lead_to_location", "send_async_message"],
+      "voice_profile": null
+    },
+    {
+      "id": "0x00013482",
+      "name": "Alvor",
+      "race": "Nord",
+      "gender": "Male",
+      "current_location": "riverwood",
+      "factions": [],
+      "traits": ["hardworking", "helpful"],
+      "base_lore": "Blacksmith of Riverwood and uncle to Hadvar.",
+      "player_relationship": 5.0,
+      "capabilities": ["open_trade", "give_item", "request_item", "give_currency", "request_currency", "drop_item", "pickup_item"],
+      "voice_profile": null
+    },
+    {
+      "id": "0x0001A677",
+      "name": "Jarl Balgruuf the Greater",
+      "race": "Nord",
+      "gender": "Male",
+      "current_location": "whiterun",
+      "factions": [],
+      "traits": ["wise", "cautious", "protective"],
+      "base_lore": "Jarl of Whiterun Hold, trying to keep Whiterun neutral during the Civil War.",
+      "player_relationship": 0.0,
+      "capabilities": ["give_item", "give_currency", "advance_quest_stage", "send_async_message"],
+      "voice_profile": null
+    },
+    {
+      "id": "riften_guard",
+      "name": "Riften Guard",
+      "race": "Nord",
+      "gender": "Male",
+      "current_location": "riften",
+      "factions": ["stormcloaks"],
+      "traits": ["corrupt", "suspicious"],
+      "base_lore": "City guard stationed at the gates of Riften in the Rift.",
+      "player_relationship": -5.0,
+      "capabilities": ["request_currency", "attack_target", "open_trade"],
+      "voice_profile": null
+    },
+    {
+      "id": "rorik_farmer",
+      "name": "Ennis",
+      "race": "Nord",
+      "gender": "Male",
+      "current_location": "rorikstead",
+      "factions": [],
+      "traits": ["quiet", "superstitious"],
+      "base_lore": "Simple farmer in the remote village of Rorikstead; rarely hears news from distant holds.",
+      "player_relationship": 0.0,
+      "capabilities": ["drop_item", "pickup_item", "sit", "flee"],
+      "voice_profile": null
+    }
+  ],
+  "global_lore": [
+    {
+      "id": "lore_civil_war",
+      "kind": "lore",
+      "label": "Skyrim Civil War",
+      "summary": "Ulfric Stormcloak slew High King Torygg; Stormcloaks and the Imperial Legion fight for Skyrim.",
+      "game_time": 0.0,
+      "metadata": {}
+    },
+    {
+      "id": "lore_white_gold",
+      "kind": "lore",
+      "label": "White-Gold Concordat",
+      "summary": "The treaty between the Empire and the Aldmeri Dominion banned the worship of Talos.",
+      "game_time": 0.0,
+      "metadata": {}
+    }
+  ],
+  "supported_tools": [
+    "drop_item",
+    "pickup_item",
+    "give_item",
+    "request_item",
+    "give_currency",
+    "request_currency",
+    "open_trade",
+    "follow_player",
+    "unfollow",
+    "lead_to_location",
+    "sit",
+    "attack_target",
+    "flee",
+    "cast_ability",
+    "advance_quest_stage",
+    "send_async_message"
+  ]
+}

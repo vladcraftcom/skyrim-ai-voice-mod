@@ -1,0 +1,375 @@
+#include "SidecarClient.h"
+#include "RE/Skyrim.h"
+#include "RE/S/SendHUDMessage.h"
+#include "SKSE/SKSE.h"
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <winhttp.h>
+#pragma comment(lib, "winhttp.lib")
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+#include <vector>
+
+namespace {
+    void WriteSidecarLog(const std::string& message) {
+        try {
+            const char* userProfile = std::getenv("USERPROFILE");
+            if (!userProfile) return;
+            auto path = std::filesystem::path(userProfile);
+            path /= "Documents";
+            path /= "My Games";
+            path /= "Skyrim Special Edition";
+            path /= "SKSE";
+            std::filesystem::create_directories(path);
+            path /= "SkyrimAIVoiceMod_debug.txt";
+
+            std::ofstream file(path, std::ios::app);
+            if (file.is_open()) {
+                file << "[SidecarClient] " << message << std::endl;
+            }
+        } catch (...) {
+        }
+    }
+
+    void PostToMainThreadConsoleAndHud(const std::string& consoleMsg, const std::string& hudMsg) {
+        if (auto* tasks = SKSE::GetTaskInterface()) {
+            tasks->AddTask([consoleMsg, hudMsg]() {
+                if (!consoleMsg.empty()) {
+                    if (auto* console = RE::ConsoleLog::GetSingleton()) {
+                        console->Print(consoleMsg.c_str());
+                    }
+                }
+                if (!hudMsg.empty()) {
+                    RE::SendHUDMessage::ShowHUDMessage(hudMsg.c_str());
+                }
+            });
+        }
+    }
+}
+
+SidecarClient* SidecarClient::GetSingleton() {
+    static SidecarClient instance;
+    return &instance;
+}
+
+void SidecarClient::Start(const std::wstring& host, uint16_t port, const std::wstring& path) {
+    if (running_.exchange(true)) {
+        return;
+    }
+    host_ = host;
+    port_ = port;
+    path_ = path;
+    worker_ = std::thread(&SidecarClient::WorkerLoop, this);
+    WriteSidecarLog("Worker thread started (target ws://127.0.0.1:" + std::to_string(port_) + "/ws/game)");
+}
+
+void SidecarClient::Stop() {
+    if (!running_.exchange(false)) {
+        return;
+    }
+    queueCv_.notify_all();
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+}
+
+std::string SidecarClient::EscapeJson(const std::string& input) {
+    std::ostringstream oss;
+    for (unsigned char c : input) {
+        switch (c) {
+            case '"': oss << "\\\""; break;
+            case '\\': oss << "\\\\"; break;
+            case '\b': oss << "\\b"; break;
+            case '\f': oss << "\\f"; break;
+            case '\n': oss << "\\n"; break;
+            case '\r': oss << "\\r"; break;
+            case '\t': oss << "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    oss << "\\u" << std::hex << std::setw(4) << std::setfill('0') << static_cast<int>(c);
+                } else {
+                    oss << static_cast<char>(c);
+                }
+        }
+    }
+    return oss.str();
+}
+
+std::string SidecarClient::ExtractJsonStringField(const std::string& json, const std::string& field) {
+    const std::string needle = "\"" + field + "\":\"";
+    auto pos = json.find(needle);
+    if (pos == std::string::npos) {
+        return {};
+    }
+    pos += needle.size();
+    std::string out;
+    bool escaped = false;
+    for (size_t i = pos; i < json.size(); ++i) {
+        char c = json[i];
+        if (escaped) {
+            out.push_back(c);
+            escaped = false;
+        } else if (c == '\\') {
+            escaped = true;
+        } else if (c == '"') {
+            break;
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+std::string SidecarClient::GenerateSimpleId() {
+    static std::atomic<uint64_t> counter{ 1 };
+    auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    return "skse-" + std::to_string(now) + "-" + std::to_string(counter.fetch_add(1));
+}
+
+void SidecarClient::EnqueueJson(const std::string& json) {
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        if (sendQueue_.size() > 256) {
+            sendQueue_.pop();
+        }
+        sendQueue_.push(json);
+    }
+    queueCv_.notify_one();
+}
+
+std::string SidecarClient::GetActiveCommitId() const {
+    std::lock_guard<std::mutex> lock(commitMutex_);
+    return activeCommitId_;
+}
+
+void SidecarClient::SetActiveCommitId(const std::string& commitId) {
+    std::lock_guard<std::mutex> lock(commitMutex_);
+    activeCommitId_ = commitId;
+}
+
+void SidecarClient::SendNewGame() {
+    std::ostringstream oss;
+    oss << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":0.0,\"body\":{"
+        << "\"type\":\"session_new_game\",\"payload\":{\"game_id\":\"skyrim\",\"world_pack\":\"skyrim\"}}}";
+    EnqueueJson(oss.str());
+}
+
+void SidecarClient::SendNpcActivated(const std::string& npcId, const std::string& npcName, const std::string& locationId, double gameTimeHours) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":" << gameTimeHours << ",\"body\":{"
+        << "\"type\":\"npc_activated\",\"payload\":{"
+        << "\"npc_id\":\"" << EscapeJson(npcId) << "\","
+        << "\"npc_name\":\"" << EscapeJson(npcName) << "\","
+        << "\"scene\":{\"location_id\":\"" << EscapeJson(locationId) << "\","
+        << "\"weather\":null,\"game_time_hours\":" << gameTimeHours
+        << ",\"player_activity\":null,\"npc_activity\":null,\"nearby_npcs\":[\"" << EscapeJson(npcId) << "\"],\"nearby_items\":[]}}}}";
+    EnqueueJson(oss.str());
+}
+
+void SidecarClient::SendDialogueStarted(const std::string& npcId, const std::string& npcName, const std::string& locationId, double gameTimeHours) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":" << gameTimeHours << ",\"body\":{"
+        << "\"type\":\"dialogue_started\",\"payload\":{"
+        << "\"npc_id\":\"" << EscapeJson(npcId) << "\","
+        << "\"npc_name\":\"" << EscapeJson(npcName) << "\","
+        << "\"scene\":{\"location_id\":\"" << EscapeJson(locationId) << "\","
+        << "\"weather\":null,\"game_time_hours\":" << gameTimeHours
+        << ",\"player_activity\":null,\"npc_activity\":null,\"nearby_npcs\":[\"" << EscapeJson(npcId) << "\"],\"nearby_items\":[]}}}}";
+    EnqueueJson(oss.str());
+}
+
+void SidecarClient::SendGameTimeAdvanced(double gameTimeHours) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":" << gameTimeHours << ",\"body\":{"
+        << "\"type\":\"game_time_advanced\",\"payload\":{\"new_game_time_hours\":" << gameTimeHours << "}}}";
+    EnqueueJson(oss.str());
+}
+
+void SidecarClient::SendSessionLoad(const std::string& commitId, const std::string& saveName) {
+    SetActiveCommitId(commitId);
+    std::ostringstream oss;
+    oss << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":0.0,\"body\":{"
+        << "\"type\":\"session_load\",\"payload\":{"
+        << "\"commit_id\":\"" << EscapeJson(commitId) << "\","
+        << "\"save_name\":\"" << EscapeJson(saveName) << "\"}}}";
+    EnqueueJson(oss.str());
+}
+
+std::string SidecarClient::RequestSaveCommit(const std::string& saveName, double gameTimeHours, uint32_t timeoutMs) {
+    uint64_t expectedSeq = 0;
+    {
+        std::lock_guard<std::mutex> lock(commitMutex_);
+        expectedSeq = saveAckSeq_ + 1;
+    }
+
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":" << gameTimeHours << ",\"body\":{"
+        << "\"type\":\"session_save\",\"payload\":{"
+        << "\"save_name\":\"" << EscapeJson(saveName) << "\","
+        << "\"game_time_hours\":" << gameTimeHours << "}}}";
+    EnqueueJson(oss.str());
+
+    std::unique_lock<std::mutex> lock(commitMutex_);
+    commitCv_.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&]() {
+        return saveAckSeq_ >= expectedSeq;
+    });
+    return activeCommitId_;
+}
+
+void SidecarClient::HandleInboundMessage(const std::string& json) {
+    if (json.find("\"save_commit_ack\"") != std::string::npos) {
+        auto cid = ExtractJsonStringField(json, "commit_id");
+        if (!cid.empty()) {
+            {
+                std::lock_guard<std::mutex> lock(commitMutex_);
+                activeCommitId_ = cid;
+                saveAckSeq_++;
+            }
+            commitCv_.notify_all();
+            WriteSidecarLog("Received save_commit_ack: " + cid);
+        }
+    } else if (json.find("\"npc_speak\"") != std::string::npos) {
+        auto text = ExtractJsonStringField(json, "text");
+        if (!text.empty()) {
+            WriteSidecarLog("NPC Speak: " + text);
+            PostToMainThreadConsoleAndHud("SkyrimAIVoiceMod [AI]: " + text, text);
+        }
+    } else if (json.find("\"console_notice\"") != std::string::npos) {
+        auto text = ExtractJsonStringField(json, "text");
+        if (!text.empty()) {
+            WriteSidecarLog("Notice: " + text);
+            PostToMainThreadConsoleAndHud("SkyrimAIVoiceMod: " + text, "");
+        }
+    }
+}
+
+void SidecarClient::WorkerLoop() {
+    while (running_.load()) {
+        HINTERNET hSession = WinHttpOpen(
+            L"SkyrimAIVoiceMod/1.0",
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
+            WINHTTP_NO_PROXY_NAME,
+            WINHTTP_NO_PROXY_BYPASS,
+            0
+        );
+        if (!hSession) {
+            std::this_thread::sleep_for(std::chrono::seconds(3));
+            continue;
+        }
+
+        HINTERNET hConnect = WinHttpConnect(hSession, host_.c_str(), port_, 0);
+        HINTERNET hRequest = hConnect
+            ? WinHttpOpenRequest(hConnect, L"GET", path_.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0)
+            : nullptr;
+
+        HINTERNET hWebSocket = nullptr;
+        if (hRequest &&
+            WinHttpSetOption(hRequest, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0) &&
+            WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+            WinHttpReceiveResponse(hRequest, nullptr)) {
+            hWebSocket = WinHttpWebSocketCompleteUpgrade(hRequest, 0);
+        }
+
+        if (hRequest) WinHttpCloseHandle(hRequest);
+
+        if (!hWebSocket) {
+            if (hConnect) WinHttpCloseHandle(hConnect);
+            WinHttpCloseHandle(hSession);
+            std::this_thread::sleep_for(std::chrono::seconds(3));
+            continue;
+        }
+
+        WriteSidecarLog("Connected to Rust sidecar WebSocket (full-duplex)!");
+
+        // Full-duplex: dedicated reader thread so WinHttpWebSocketReceive never blocks outbound sends.
+        std::atomic<bool> connAlive{ true };
+        std::thread reader([this, hWebSocket, &connAlive]() {
+            std::vector<char> recvBuf(8192);
+            std::string accum;
+            while (running_.load() && connAlive.load()) {
+                DWORD bytesRead = 0;
+                WINHTTP_WEB_SOCKET_BUFFER_TYPE bufType = WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE;
+                DWORD err = WinHttpWebSocketReceive(
+                    hWebSocket,
+                    recvBuf.data(),
+                    static_cast<DWORD>(recvBuf.size()),
+                    &bytesRead,
+                    &bufType
+                );
+                if (err != NO_ERROR) {
+                    if (connAlive.exchange(false)) {
+                        WriteSidecarLog("WebSocket receive ended (err=" + std::to_string(err) + "), reconnecting...");
+                    }
+                    queueCv_.notify_all();
+                    break;
+                }
+                if (bufType == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) {
+                    if (connAlive.exchange(false)) {
+                        WriteSidecarLog("Sidecar closed WebSocket connection.");
+                    }
+                    queueCv_.notify_all();
+                    break;
+                }
+                accum.append(recvBuf.data(), bytesRead);
+                if (bufType == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE) {
+                    HandleInboundMessage(accum);
+                    accum.clear();
+                }
+            }
+        });
+
+        // Writer loop: drains outbound queue immediately without waiting for server replies.
+        while (running_.load() && connAlive.load()) {
+            std::string toSend;
+            {
+                std::unique_lock<std::mutex> lock(queueMutex_);
+                queueCv_.wait_for(lock, std::chrono::milliseconds(100), [&]() {
+                    return !sendQueue_.empty() || !running_.load() || !connAlive.load();
+                });
+                if (!running_.load() || !connAlive.load()) {
+                    break;
+                }
+                if (!sendQueue_.empty()) {
+                    toSend = std::move(sendQueue_.front());
+                    sendQueue_.pop();
+                }
+            }
+            if (!toSend.empty()) {
+                DWORD err = WinHttpWebSocketSend(
+                    hWebSocket,
+                    WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
+                    toSend.data(),
+                    static_cast<DWORD>(toSend.size())
+                );
+                if (err != NO_ERROR) {
+                    connAlive.store(false);
+                    WriteSidecarLog("WebSocket send failed (err=" + std::to_string(err) + "), reconnecting...");
+                    break;
+                }
+            }
+        }
+
+        connAlive.store(false);
+        WinHttpWebSocketClose(hWebSocket, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
+        WinHttpCloseHandle(hWebSocket);
+        if (reader.joinable()) {
+            reader.join();
+        }
+        if (hConnect) WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+
+        if (running_.load()) {
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+        }
+    }
+}

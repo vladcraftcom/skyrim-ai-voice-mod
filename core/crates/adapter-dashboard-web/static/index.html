@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Skyrim AI World — Knowledge Graph Dashboard</title>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --panel: #121826;
+    --panel2: #182134;
+    --border: #26324d;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --npc: #f59e0b;
+    --loc: #22d3ee;
+    --faction: #a855f7;
+    --event: #f43f5e;
+    --lore: #60a5fa;
+    --mem: #10b981;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    background: var(--bg); color: var(--text);
+    height: 100vh; display: flex; flex-direction: column; overflow: hidden;
+  }
+  header {
+    height: 52px; padding: 0 16px; border-bottom: 1px solid var(--border);
+    background: var(--panel); display: flex; align-items: center; gap: 14px;
+  }
+  header h1 { font-size: 15px; font-weight: 600; letter-spacing: 0.3px; }
+  .badge {
+    font-size: 11px; padding: 2px 8px; border-radius: 999px;
+    background: #1e293b; border: 1px solid var(--border); color: var(--accent);
+  }
+  .controls { margin-left: auto; display: flex; align-items: center; gap: 10px; }
+  select, input, button {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 5px 10px; font-size: 12px;
+  }
+  button { cursor: pointer; font-weight: 500; }
+  button:hover { border-color: var(--accent); }
+  main { flex: 1; display: grid; grid-template-columns: 280px 1fr 340px; min-height: 0; }
+  aside {
+    background: var(--panel); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; min-height: 0;
+  }
+  aside.right { border-right: none; border-left: 1px solid var(--border); }
+  .pane-title {
+    padding: 10px 12px; font-size: 12px; font-weight: 600; text-transform: uppercase;
+    letter-spacing: 0.6px; color: var(--muted); border-bottom: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .scroll { flex: 1; overflow-y: auto; padding: 8px; }
+  .commit-item {
+    padding: 8px 10px; border-radius: 6px; border: 1px solid transparent;
+    margin-bottom: 6px; cursor: pointer; background: rgba(255,255,255,0.02);
+  }
+  .commit-item:hover { border-color: var(--border); }
+  .commit-item.active { border-color: var(--accent); background: rgba(56,189,248,0.08); }
+  .commit-top { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; }
+  .commit-sub { font-size: 11px; color: var(--muted); margin-top: 3px; }
+  .canvas-wrap { position: relative; background: radial-gradient(circle at center, #111827 0%, #0b0f17 80%); }
+  canvas { width: 100%; height: 100%; display: block; }
+  .legend {
+    position: absolute; top: 10px; left: 10px; display: flex; gap: 10px; flex-wrap: wrap;
+    background: rgba(18,24,38,0.88); padding: 6px 10px; border-radius: 8px;
+    border: 1px solid var(--border); font-size: 11px;
+  }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; }
+  .inspector {
+    position: absolute; bottom: 12px; left: 12px; right: 12px; max-height: 150px;
+    overflow-y: auto; background: rgba(18,24,38,0.94); border: 1px solid var(--border);
+    border-radius: 8px; padding: 10px 12px; font-size: 12px; display: none;
+  }
+  .journal-entry {
+    padding: 8px; border-radius: 6px; border: 1px solid var(--border);
+    margin-bottom: 6px; background: var(--panel2); font-size: 12px;
+  }
+  .journal-kind { font-size: 10px; color: var(--accent); text-transform: uppercase; font-weight: 600; }
+  .sim-bar {
+    padding: 8px 12px; border-top: 1px solid var(--border); background: var(--panel);
+    display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Skyrim AI World — Knowledge Graph</h1>
+  <span class="badge" id="statusBadge">Connecting...</span>
+  <div class="controls">
+    <label style="font-size:12px;color:var(--muted)">View as NPC (ACL):</label>
+    <select id="npcFilter"><option value="">Full World (Omniscient)</option></select>
+    <button id="btnRefresh">Refresh</button>
+  </div>
+</header>
+
+<main>
+  <aside>
+    <div class="pane-title"><span>Save / DAG Versions</span><span id="commitCount">0</span></div>
+    <div class="scroll" id="commitList"></div>
+  </aside>
+
+  <section class="canvas-wrap">
+    <div class="legend">
+      <span><i class="dot" style="background:var(--loc)"></i>Location</span>
+      <span><i class="dot" style="background:var(--npc)"></i>NPC</span>
+      <span><i class="dot" style="background:var(--faction)"></i>Faction</span>
+      <span><i class="dot" style="background:var(--event)"></i>Event</span>
+      <span><i class="dot" style="background:var(--lore)"></i>Lore</span>
+      <span><i class="dot" style="background:var(--mem)"></i>Memory</span>
+    </div>
+    <canvas id="graphCanvas"></canvas>
+    <div class="inspector" id="inspector"></div>
+  </section>
+
+  <aside class="right">
+    <div class="pane-title"><span>Session Event Journal</span><span id="journalCount">0</span></div>
+    <div class="scroll" id="journalList"></div>
+  </aside>
+</main>
+
+<div class="sim-bar">
+  <select id="simNpc"></select>
+  <select id="simMode">
+    <option value="speech">Speech</option>
+    <option value="interact">Interact</option>
+  </select>
+  <input id="simText" style="flex:1;min-width:180px" placeholder="Say something or narrate an action (e.g. 'Can you spare some gold?')" />
+  <button id="btnSend">Send</button>
+  <button id="btnDragon">+ Dragon Event</button>
+  <button id="btnTime">+6h Time</button>
+  <button id="btnSave">Save Snapshot</button>
+</div>
+
+<script>
+const COLORS = {
+  location: '#22d3ee', npc: '#f59e0b', faction: '#a855f7',
+  event: '#f43f5e', lore: '#60a5fa', memory_summary: '#10b981',
+  player: '#ffffff', quest: '#eab308', item: '#94a3b8'
+};
+let state = { commits: [], head: null, selectedCommit: null, viewNpc: '', graph: null, positions: {}, gameTime: 1.0 };
+
+const canvas = document.getElementById('graphCanvas');
+const ctx = canvas.getContext('2d');
+
+function resize() {
+  const r = canvas.parentElement.getBoundingClientRect();
+  canvas.width = r.width * devicePixelRatio;
+  canvas.height = r.height * devicePixelRatio;
+  ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+  drawGraph();
+}
+window.addEventListener('resize', resize);
+
+async function fetchJson(url, opts) {
+  const res = await fetch(url, opts);
+  return res.json();
+}
+
+async function loadAll() {
+  const st = await fetchJson('/api/pipeline/status');
+  state.head = st.head_commit_id;
+  document.getElementById('statusBadge').textContent = `HEAD: ${(st.head_commit_id || 'none').slice(0, 8)} • ${st.game_id}`;
+
+  state.commits = await fetchJson('/api/commits');
+  if (!state.selectedCommit || !state.commits.some(c => c.commit_id === state.selectedCommit)) {
+    state.selectedCommit = state.head || (state.commits.at(-1)?.commit_id ?? null);
+  }
+  renderCommits();
+  await loadGraph();
+  await loadJournal();
+}
+
+function renderCommits() {
+  document.getElementById('commitCount').textContent = state.commits.length;
+  const el = document.getElementById('commitList');
+  el.innerHTML = '';
+  [...state.commits].reverse().forEach(c => {
+    const div = document.createElement('div');
+    div.className = 'commit-item' + (c.commit_id === state.selectedCommit ? ' active' : '');
+    const isHead = c.commit_id === state.head;
+    div.innerHTML = `
+      <div class="commit-top">
+        <span>${c.save_label ? '💾 ' + c.save_label : c.commit_id.slice(0, 8)}</span>
+        <span style="color:var(--accent)">${isHead ? 'HEAD' : 't=' + c.game_time.toFixed(1) + 'h'}</span>
+      </div>
+      <div class="commit-sub">${c.summary}</div>
+      <div class="commit-sub">parent: ${c.parent_id ? c.parent_id.slice(0, 8) : 'root'}</div>
+    `;
+    div.onclick = async () => {
+      state.selectedCommit = c.commit_id;
+      renderCommits();
+      await loadGraph();
+      await loadJournal();
+    };
+    el.appendChild(div);
+  });
+}
+
+async function loadGraph() {
+  if (!state.selectedCommit) return;
+  const q = new URLSearchParams({ commit_id: state.selectedCommit });
+  if (state.viewNpc) q.set('view_as_npc', state.viewNpc);
+  state.graph = await fetchJson('/api/graph?' + q.toString());
+
+  // Populate NPC dropdowns from full graph when not filtered
+  if (!state.viewNpc && state.graph.nodes) {
+    const npcs = state.graph.nodes.filter(n => n.kind === 'npc');
+    const filterEl = document.getElementById('npcFilter');
+    const simEl = document.getElementById('simNpc');
+    const prevFilter = filterEl.value;
+    const prevSim = simEl.value;
+    filterEl.innerHTML = '<option value="">Full World (Omniscient)</option>';
+    simEl.innerHTML = '';
+    npcs.forEach(n => {
+      filterEl.innerHTML += `<option value="${n.id}">${n.label} (${n.id})</option>`;
+      simEl.innerHTML += `<option value="${n.id}">${n.label}</option>`;
+    });
+    filterEl.value = prevFilter;
+    if (prevSim) simEl.value = prevSim;
+  }
+  layoutNodes();
+  drawGraph();
+}
+
+async function loadJournal() {
+  const entries = await fetchJson('/api/journal');
+  document.getElementById('journalCount').textContent = entries.length;
+  const el = document.getElementById('journalList');
+  el.innerHTML = '';
+  [...entries].reverse().forEach(e => {
+    const div = document.createElement('div');
+    div.className = 'journal-entry';
+    div.innerHTML = `
+      <div class="journal-kind">${e.kind} • ${e.commit_id ? e.commit_id.slice(0,8) : ''}</div>
+      <div style="margin-top:3px">${e.summary}</div>
+    `;
+    el.appendChild(div);
+  });
+}
+
+function layoutNodes() {
+  if (!state.graph) return;
+  const w = canvas.clientWidth || 800;
+  const h = canvas.clientHeight || 500;
+  const cx = w / 2, cy = h / 2;
+  const groups = { location: 120, npc: 210, faction: 280, event: 165, lore: 320, memory_summary: 245 };
+  const byKind = {};
+  state.graph.nodes.forEach(n => { (byKind[n.kind] ||= []).push(n); });
+  Object.entries(byKind).sort(([a], [b]) => a.localeCompare(b)).forEach(([kind, list]) => {
+    list.sort((a, b) => a.id.localeCompare(b.id));
+    const r = Math.min(w, h) * 0.42 * ((groups[kind] || 200) / 320);
+    list.forEach((n, i) => {
+      const a = (i / Math.max(list.length, 1)) * Math.PI * 2 + (kind.length * 0.4);
+      state.positions[n.id] = { x: cx + Math.cos(a) * r, y: cy + Math.sin(a) * r };
+    });
+  });
+}
+
+function drawGraph() {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  ctx.clearRect(0, 0, w, h);
+  if (!state.graph) return;
+
+  // Draw edges
+  ctx.lineWidth = 1.2;
+  state.graph.edges.forEach(e => {
+    const a = state.positions[e.from], b = state.positions[e.to];
+    if (!a || !b) return;
+    ctx.strokeStyle = e.relation === 'road' ? 'rgba(34,211,238,0.35)' : 'rgba(148,163,184,0.28)';
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+  });
+
+  // Draw nodes
+  state.graph.nodes.forEach(n => {
+    const p = state.positions[n.id];
+    if (!p) return;
+    const color = COLORS[n.kind] || '#cbd5e1';
+    ctx.fillStyle = color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, n.kind === 'event' ? 10 : 8, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#0b0f17'; ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = '#e2e8f0'; ctx.font = '11px system-ui'; ctx.textAlign = 'center';
+    ctx.fillText(n.label, p.x, p.y + 20);
+  });
+}
+
+canvas.addEventListener('click', ev => {
+  if (!state.graph) return;
+  const rect = canvas.getBoundingClientRect();
+  const x = ev.clientX - rect.left, y = ev.clientY - rect.top;
+  const hit = state.graph.nodes.find(n => {
+    const p = state.positions[n.id];
+    return p && Math.hypot(p.x - x, p.y - y) < 14;
+  });
+  const insp = document.getElementById('inspector');
+  if (!hit) { insp.style.display = 'none'; return; }
+  const grants = state.graph.grants.filter(g => g.node_id === hit.id);
+  insp.style.display = 'block';
+  insp.innerHTML = `<strong>${hit.label}</strong> <span class="badge">${hit.kind}</span>
+    <p style="margin:4px 0;color:var(--muted)">${hit.summary}</p>
+    <div style="font-size:11px">ACL Grants (${grants.length}): ${grants.map(g => JSON.stringify(g.scope) + ' (' + Math.round(g.certainty*100) + '%)').join(', ')}</div>`;
+});
+
+document.getElementById('npcFilter').onchange = async e => { state.viewNpc = e.target.value; await loadGraph(); };
+document.getElementById('btnRefresh').onclick = loadAll;
+document.getElementById('btnSend').onclick = async () => {
+  const npc_id = document.getElementById('simNpc').value;
+  const mode = document.getElementById('simMode').value;
+  const text = document.getElementById('simText').value.trim();
+  if (!npc_id || !text) return;
+  await fetchJson('/api/sim/utterance', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ npc_id, mode, text, game_time_hours: state.gameTime })
+  });
+  document.getElementById('simText').value = '';
+  state.selectedCommit = null;
+  await loadAll();
+};
+document.getElementById('btnDragon').onclick = async () => {
+  await fetchJson('/api/sim/world_event', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      event_kind: 'dragon_slain', location_id: 'whiterun', game_time: state.gameTime,
+      summary: 'Player slew a dragon outside Whiterun!', significance: 1.0, witnesses: ['0x0001A677']
+    })
+  });
+  state.selectedCommit = null;
+  await loadAll();
+};
+document.getElementById('btnTime').onclick = async () => {
+  state.gameTime += 6.0;
+  await fetchJson('/api/sim/advance_time', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ new_game_time_hours: state.gameTime })
+  });
+  state.selectedCommit = null;
+  await loadAll();
+};
+document.getElementById('btnSave').onclick = async () => {
+  const save_name = 'Save_' + Math.floor(state.gameTime) + 'h';
+  await fetchJson('/api/sim/save', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ save_name, game_time_hours: state.gameTime })
+  });
+  state.selectedCommit = null;
+  await loadAll();
+};
+
+const es = new EventSource('/api/events/stream');
+es.onmessage = () => { state.selectedCommit = null; loadAll(); };
+
+resize();
+loadAll();
+</script>
+</body>
+</html>

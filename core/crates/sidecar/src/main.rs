@@ -1,0 +1,111 @@
+use adapter_dashboard_web::dashboard_router;
+use adapter_kg_sqlite::SqliteKnowledgeGraph;
+use adapter_llm::{MockLlmAdapter, OpenAiCompatibleLlm};
+use adapter_mcp_world::PortableWorldMcpAdapter;
+use adapter_transport_ws::{
+    maybe_debug_router, ws_router, EnvHttpDebugCallback, SidecarRuntime,
+};
+use adapter_tts::ProfileStubTtsAdapter;
+use domain::{
+    AgentOrchestrator, DebugCallbackPort, GraphDistancePropagator, KnowledgeGraphPort, LLMPort,
+    WorldPack,
+};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+
+fn resolve_world_pack_path() -> PathBuf {
+    if let Ok(p) = std::env::var("WORLD_PACK_PATH") {
+        return PathBuf::from(p);
+    }
+    let candidates = [
+        PathBuf::from("worlds/skyrim/world_pack.json"),
+        PathBuf::from("../worlds/skyrim/world_pack.json"),
+        PathBuf::from("../../worlds/skyrim/world_pack.json"),
+    ];
+    for c in candidates {
+        if c.exists() {
+            return c;
+        }
+    }
+    PathBuf::from("worlds/skyrim/world_pack.json")
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,sidecar=debug,adapter_transport_ws=debug".into()),
+        )
+        .init();
+
+    let wp_path = resolve_world_pack_path();
+    let wp_raw = std::fs::read_to_string(&wp_path)?;
+    let world_pack: WorldPack = serde_json::from_str(&wp_raw)?;
+    world_pack.validate()?;
+    let world_pack = Arc::new(world_pack);
+
+    let debug_enabled = std::env::var("MULTITOOL_DEBUG_MODE").ok().as_deref() == Some("1");
+    let debug_cb: Arc<dyn DebugCallbackPort> = Arc::new(EnvHttpDebugCallback::from_env());
+
+    let kg: Arc<dyn KnowledgeGraphPort> = match std::env::var("KG_DB_PATH") {
+        Ok(path) if path != ":memory:" => Arc::new(
+            SqliteKnowledgeGraph::open(&path)?.with_debug_callback(debug_cb.clone()),
+        ),
+        _ => Arc::new(SqliteKnowledgeGraph::in_memory()?.with_debug_callback(debug_cb.clone())),
+    };
+
+    if kg.head().await?.is_none() {
+        let root = kg.init_from_world_pack(&world_pack, 0.0).await?;
+        tracing::info!(commit_id = %root, "Initialized Knowledge Graph from WorldPack");
+    }
+
+    let llm: Arc<dyn LLMPort> = match std::env::var("LLM_BASE_URL") {
+        Ok(base_url) if !base_url.trim().is_empty() => {
+            let model = std::env::var("LLM_MODEL").unwrap_or_else(|_| "local-model".into());
+            let api_key = std::env::var("LLM_API_KEY").ok();
+            tracing::info!(%base_url, %model, "Using OpenAiCompatibleLlm adapter");
+            Arc::new(OpenAiCompatibleLlm::new(base_url, model, api_key))
+        }
+        _ => {
+            tracing::info!("Using MockLlmAdapter (set LLM_BASE_URL to connect llama.cpp/Ollama/OpenAI)");
+            Arc::new(MockLlmAdapter)
+        }
+    };
+
+    let mcp = Arc::new(PortableWorldMcpAdapter::new(
+        world_pack.supported_tools.clone(),
+    ));
+    let orchestrator = Arc::new(
+        AgentOrchestrator::new(
+            world_pack.clone(),
+            kg.clone(),
+            Arc::new(GraphDistancePropagator),
+            llm,
+            Arc::new(ProfileStubTtsAdapter),
+            mcp,
+        )
+        .with_debug_callback(debug_cb.clone()),
+    );
+
+    let runtime = Arc::new(SidecarRuntime::new(world_pack, kg, orchestrator, debug_cb));
+
+    let ws_app = ws_router(runtime.clone())
+        .merge(maybe_debug_router(runtime.debug_gate.clone(), debug_enabled));
+    let dash_app = dashboard_router(runtime.clone());
+
+    let ws_addr = std::env::var("SIDECAR_ADDR").unwrap_or_else(|_| "127.0.0.1:17420".into());
+    let dash_addr = std::env::var("DASHBOARD_ADDR").unwrap_or_else(|_| "127.0.0.1:17421".into());
+
+    let ws_listener = TcpListener::bind(&ws_addr).await?;
+    let dash_listener = TcpListener::bind(&dash_addr).await?;
+    tracing::info!(%ws_addr, debug_enabled, "Skyrim AI Sidecar WS listening on ws://{ws_addr}/ws/game");
+    tracing::info!(%dash_addr, "Multitool-style Dashboard listening on http://{dash_addr}/");
+
+    tokio::try_join!(
+        axum::serve(ws_listener, ws_app),
+        axum::serve(dash_listener, dash_app),
+    )?;
+    Ok(())
+}

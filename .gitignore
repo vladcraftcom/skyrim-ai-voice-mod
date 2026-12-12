@@ -39,3 +39,17 @@
 
 # debug information files
 *.dwo
+
+# Rust build artifacts
+core/target/
+
+# Local runtime SQLite Knowledge Graph DB
+*.db
+*.db-shm
+*.db-wal
+
+# Local extracted third-party mod tools
+tools/AddressLibrary_v13/
+tools/skse64_2_03_01/
+tools/extraced/
+plugin/build/

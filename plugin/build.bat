@@ -6,26 +6,23 @@ echo Skyrim AI Voice Mod - Build Script
 echo ========================================
 echo.
 
-:: Находим Visual Studio
+:: Находим Visual Studio через vswhere (поддерживает VS 2022, VS 2026 и Build Tools)
 set "VS_PATH="
 set "VS_FOUND=0"
+set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
 
-if exist "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" (
-    set "VS_PATH=C:\Program Files\Microsoft Visual Studio\2022\Community"
-    set "VS_FOUND=1"
-)
-if exist "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat" (
-    set "VS_PATH=C:\Program Files\Microsoft Visual Studio\2022\Professional"
-    set "VS_FOUND=1"
-)
-if exist "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" (
-    set "VS_PATH=C:\Program Files\Microsoft Visual Studio\2022\Enterprise"
-    set "VS_FOUND=1"
+if exist "!VSWHERE!" (
+    for /f "usebackq tokens=*" %%i in (`"!VSWHERE!" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do (
+        if exist "%%i\VC\Auxiliary\Build\vcvars64.bat" (
+            set "VS_PATH=%%i"
+            set "VS_FOUND=1"
+        )
+    )
 )
 
 if !VS_FOUND! EQU 0 (
-    echo ERROR: Visual Studio 2022 not found!
-    echo Please install Visual Studio 2022 with "Desktop development with C++" workload.
+    echo ERROR: Visual Studio with C++ x64 build tools not found!
+    echo Please install Visual Studio with "Desktop development with C++" workload.
     pause
     exit /b 1
 )
@@ -87,7 +84,7 @@ echo.
 echo ========================================
 echo Configuring project with CMake...
 echo ========================================
-cmake .. -DCommonLibSSE_PATH="../../tools/CommonLibSSE-NG" -A x64 -DBUILD_TESTS=OFF -DENABLE_SKYRIM_VR=OFF
+cmake .. -A x64 -DBUILD_TESTS=OFF -DENABLE_SKYRIM_VR=OFF -DCOMMONLIB_ENABLE_IPO=OFF
 if %ERRORLEVEL% NEQ 0 (
     echo.
     echo ERROR: CMake configuration failed!

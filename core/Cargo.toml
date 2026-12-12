@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/domain",
+    "crates/adapter-kg-sqlite",
+    "crates/adapter-llm",
+    "crates/adapter-asr",
+    "crates/adapter-tts",
+    "crates/adapter-mcp-world",
+    "crates/adapter-sim-headless",
+    "crates/adapter-transport-ws",
+    "crates/adapter-dashboard-web",
+    "crates/sidecar",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["madwh"]
+
+[workspace.dependencies]
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+chrono = { version = "0.4", features = ["serde"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+tokio-tungstenite = "0.26"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }

@@ -1,6 +1,8 @@
 #include "DialogueListener.h"
+#include "SidecarClient.h"
 #include "SKSE/API.h"
 #include "SKSE/Logger.h"
+#include "RE/C/Calendar.h"
 #include "RE/M/MenuTopicManager.h"
 #include "RE/T/TESActivateEvent.h"
 #include "RE/S/ScriptEventSourceHolder.h"
@@ -15,7 +17,7 @@ namespace {
             auto path = std::filesystem::path(std::getenv("USERPROFILE"));
             path /= "Documents";
             path /= "My Games";
-            path /= "Skyrim Special Edition GOG";
+            path /= "Skyrim Special Edition";
             path /= "SKSE";
             std::filesystem::create_directories(path);
             path /= "SkyrimAIVoiceMod_debug.txt";
@@ -164,5 +166,28 @@ void DialogueListener::HandleDialogueWithNPC(RE::Actor* npc, const std::string& 
         std::stringstream ss;
         ss << "  FormID: 0x" << std::hex << std::uppercase << std::setfill('0') << std::setw(8) << formID;
         console->Print(ss.str().c_str());
+    }
+
+    // Отправляем событие в Rust sidecar по WebSocket (асинхронно, не блокируя игру)
+    std::stringstream formIdHex;
+    formIdHex << "0x" << std::hex << std::uppercase << std::setfill('0') << std::setw(8) << formID;
+
+    std::string locationId = "whiterun";
+    if (auto* cell = npc->GetParentCell()) {
+        if (const char* cellName = cell->GetName(); cellName && cellName[0] != '\0') {
+            locationId = cellName;
+        }
+    }
+    double gameHours = 0.0;
+    if (auto* cal = RE::Calendar::GetSingleton()) {
+        gameHours = static_cast<double>(cal->GetHoursPassed());
+    }
+
+    auto* sidecar = SidecarClient::GetSingleton();
+    sidecar->SendGameTimeAdvanced(gameHours);
+    if (eventType == "Dialogue started") {
+        sidecar->SendDialogueStarted(formIdHex.str(), npcName, locationId, gameHours);
+    } else {
+        sidecar->SendNpcActivated(formIdHex.str(), npcName, locationId, gameHours);
     }
 }
