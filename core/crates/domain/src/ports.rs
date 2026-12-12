@@ -1,12 +1,14 @@
 use crate::error::DomainResult;
 use crate::model::{
-    AclGrant, CommitId, CommitRecord, EntityId, GraphDelta, NpcProfile, SceneContext,
-    SubgraphView, VoiceProfile, WorldEvent,
+    AclGrant, CommitId, CommitRecord, DynamicQuest, EntityId, EscalationKey, GraphDelta, GraphEdge,
+    NpcProfile, PendingWorldAftermath, ReputationSnapshot, SceneContext, SubgraphView,
+    VoiceProfile, WorldEvent,
 };
 use crate::protocol::{GameCommand, GameEvent};
 use crate::world_pack::WorldPack;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolDefinition {
@@ -88,14 +90,28 @@ pub trait KnowledgeGraphPort: Send + Sync {
 
     async fn query_full(&self, commit_id: &CommitId) -> DomainResult<SubgraphView>;
 
-    /// Returns ONLY nodes visible to `npc_id` (Npc + Location + Faction + Global ACL scopes).
+    /// Returns ONLY nodes visible to `npc_id` at `current_game_time` (P-3 read-time blast-radius
+    /// evaluation + INV-1 zero-witness silence + INV-2 4-layer `ReputationSnapshot`).
     async fn query_for_npc(
         &self,
         commit_id: &CommitId,
         npc_id: &EntityId,
+        current_game_time: f64,
     ) -> DomainResult<SubgraphView>;
 
     async fn list_world_events(&self, commit_id: &CommitId) -> DomainResult<Vec<WorldEvent>>;
+
+    async fn list_pending_aftermath(
+        &self,
+        commit_id: &CommitId,
+    ) -> DomainResult<Vec<PendingWorldAftermath>>;
+
+    async fn list_quests(&self, commit_id: &CommitId) -> DomainResult<Vec<DynamicQuest>>;
+
+    async fn list_triggered_escalations(
+        &self,
+        commit_id: &CommitId,
+    ) -> DomainResult<HashSet<EscalationKey>>;
 
     async fn get_npc(
         &self,
@@ -104,7 +120,7 @@ pub trait KnowledgeGraphPort: Send + Sync {
     ) -> DomainResult<Option<NpcProfile>>;
 }
 
-/// Domain Policy Port: Calculates rumor propagation waves across world topology.
+/// Domain Policy Port: Calculates rumor propagation waves and read-time NPC visibility/reputation.
 pub trait PropagationPolicyPort: Send + Sync {
     fn compute_new_grants(
         &self,
@@ -113,6 +129,45 @@ pub trait PropagationPolicyPort: Send + Sync {
         existing_grants: &[AclGrant],
         current_game_time: f64,
     ) -> Vec<AclGrant>;
+
+    /// P-3 + INV-1 + INV-2: Evaluates which `WorldEvent`s have reached `npc` by `current_game_time`
+    /// and derives the 4-layer `ReputationSnapshot`.
+    fn evaluate_for_npc(
+        &self,
+        world_pack: &WorldPack,
+        npc: &NpcProfile,
+        events: &[WorldEvent],
+        current_game_time: f64,
+    ) -> (Vec<AclGrant>, ReputationSnapshot);
+
+    /// City-Centric KG (journal#51): Computes explicit `blast_radius` edges (`Event -> City hub`)
+    /// and `witnessed_by` edges (`Event -> Witness NPC`) active at `current_game_time`.
+    /// Unwitnessed events (INV-1) produce zero edges.
+    fn compute_blast_radius_edges(
+        &self,
+        world_pack: &WorldPack,
+        events: &[WorldEvent],
+        current_game_time: f64,
+    ) -> Vec<GraphEdge>;
+}
+
+/// Output of a single offline world simulation tick (journal#42, journal#43).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimulatedOutcome {
+    pub event: WorldEvent,
+    pub aftermath: PendingWorldAftermath,
+    pub quest: Option<DynamicQuest>,
+}
+
+/// Domain Policy Port: Offline World Simulation ("Offline Life Simulation" / "A-Life 3.0").
+pub trait SimulationPolicyPort: Send + Sync {
+    fn simulate_tick(
+        &self,
+        world_pack: &WorldPack,
+        player_location: &str,
+        current_game_time: f64,
+        seed: u64,
+    ) -> Option<SimulatedOutcome>;
 }
 
 /// Outbound Port: Speech-to-text (stubbed in M1 text-first, Whisper in M2).

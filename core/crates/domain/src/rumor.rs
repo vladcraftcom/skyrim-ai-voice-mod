@@ -1,4 +1,7 @@
-use crate::model::{AclGrant, AclScope, EntityId, SettlementTier, WorldEvent};
+use crate::model::{
+    AclGrant, AclScope, EDGE_BLAST_RADIUS, EDGE_WITNESSED_BY, EntityId, GraphEdge, NpcProfile,
+    PropagationRadius, ReputationSnapshot, SettlementTier, WorldEvent,
+};
 use crate::ports::PropagationPolicyPort;
 use crate::world_pack::WorldPack;
 use std::cmp::Ordering;
@@ -145,6 +148,11 @@ impl PropagationPolicyPort for GraphDistancePropagator {
         let mut new_grants = Vec::new();
 
         for event in events {
+            // INV-1 (Zero-Witness Silence): unwitnessed events NEVER propagate or become known.
+            if event.witnesses.is_empty() {
+                continue;
+            }
+
             let elapsed = current_game_time - event.game_time;
             if elapsed < 0.0 {
                 continue;
@@ -164,14 +172,21 @@ impl PropagationPolicyPort for GraphDistancePropagator {
                 }
             }
 
-            // Low-significance private events (< 0.25) do not spread as public rumors.
-            if event.significance < 0.25 {
-                continue;
-            }
+            // P-2: WitnessesOnly events never spread beyond direct witnesses.
+            let max_hops = match event.propagation_radius {
+                PropagationRadius::WitnessesOnly => continue,
+                PropagationRadius::MaxHops(h) => Some(h),
+                PropagationRadius::Unbounded => None,
+            };
 
-            // 2. Geographic rumor wave across roads & settlement tiers.
+            // 2. Geographic rumor wave across roads & settlement tiers within PropagationRadius.
             let paths = Self::shortest_paths(world_pack, &event.location_id, event.significance);
             for (loc_id, (travel_hours, hops)) in paths {
+                if let Some(limit) = max_hops
+                    && hops > limit
+                {
+                    continue;
+                }
                 if elapsed >= travel_hours {
                     let scope = AclScope::Location(loc_id.clone());
                     if !existing_keys.contains(&(event.id.as_str(), &scope)) {
@@ -195,7 +210,7 @@ impl PropagationPolicyPort for GraphDistancePropagator {
                 }
             }
 
-            // 3. Faction channels spread internally to members.
+            // 3. Faction channels spread internally to members (when radius allows beyond witnesses).
             for faction_id in &event.involved_factions {
                 let spread_hours = factions_by_id
                     .get(faction_id.as_str())
@@ -217,5 +232,190 @@ impl PropagationPolicyPort for GraphDistancePropagator {
         }
 
         new_grants
+    }
+
+    fn evaluate_for_npc(
+        &self,
+        world_pack: &WorldPack,
+        npc: &NpcProfile,
+        events: &[WorldEvent],
+        current_game_time: f64,
+    ) -> (Vec<AclGrant>, ReputationSnapshot) {
+        let factions_by_id: HashMap<&str, f64> = world_pack
+            .factions
+            .iter()
+            .map(|f| (f.id.as_str(), f.internal_spread_hours))
+            .collect();
+        let npc_factions: HashSet<&str> = npc.factions.iter().map(|s| s.as_str()).collect();
+
+        let mut grants = Vec::new();
+        let mut personal = npc.player_relationship;
+        let mut local = 0.0_f32;
+        let mut faction_rep: HashMap<EntityId, f32> =
+            npc.factions.iter().map(|f| (f.clone(), 0.0)).collect();
+        let mut global = 0.0_f32;
+
+        for event in events {
+            // INV-1: Zero-Witness Silence — unwitnessed events grant 0 visibility and 0 reputation.
+            if event.witnesses.is_empty() {
+                continue;
+            }
+
+            let elapsed = current_game_time - event.game_time;
+            if elapsed < 0.0 {
+                continue;
+            }
+
+            let is_witness = event.witnesses.iter().any(|w| w == &npc.id);
+            if is_witness {
+                grants.push(AclGrant {
+                    node_id: event.id.clone(),
+                    scope: AclScope::Npc(npc.id.clone()),
+                    known_since_game_time: event.game_time,
+                    certainty: 1.0,
+                    distortion_note: None,
+                });
+            }
+
+            let mut location_reached: Option<(f32, u32)> = None;
+            let mut reached_factions: Vec<EntityId> = Vec::new();
+
+            if event.propagation_radius != PropagationRadius::WitnessesOnly {
+                let max_hops = match event.propagation_radius {
+                    PropagationRadius::MaxHops(h) => Some(h),
+                    PropagationRadius::Unbounded => None,
+                    PropagationRadius::WitnessesOnly => unreachable!(),
+                };
+
+                let paths =
+                    Self::shortest_paths(world_pack, &event.location_id, event.significance);
+                if let Some(&(travel_hours, hops)) = paths.get(&npc.current_location) {
+                    let within_hops = max_hops.is_none_or(|limit| hops <= limit);
+                    if within_hops && elapsed >= travel_hours {
+                        let certainty = (1.0 - (hops as f32 * 0.12)).clamp(0.35, 1.0);
+                        let distortion_note = if hops >= 2 {
+                            Some(format!(
+                                "Heard secondhand ({hops} hops from {}): details may be embellished.",
+                                event.location_id
+                            ))
+                        } else {
+                            None
+                        };
+                        grants.push(AclGrant {
+                            node_id: event.id.clone(),
+                            scope: AclScope::Location(npc.current_location.clone()),
+                            known_since_game_time: event.game_time + travel_hours,
+                            certainty,
+                            distortion_note,
+                        });
+                        location_reached = Some((certainty, hops));
+                    }
+                }
+
+                for fid in &event.involved_factions {
+                    if !npc_factions.contains(fid.as_str()) {
+                        continue;
+                    }
+                    let spread_hours = factions_by_id.get(fid.as_str()).copied().unwrap_or(6.0);
+                    if elapsed >= spread_hours {
+                        grants.push(AclGrant {
+                            node_id: event.id.clone(),
+                            scope: AclScope::Faction(fid.clone()),
+                            known_since_game_time: event.game_time + spread_hours,
+                            certainty: 0.9,
+                            distortion_note: None,
+                        });
+                        reached_factions.push(fid.clone());
+                    }
+                }
+            }
+
+            // INV-2: Derive 4-layer reputation ONLY for layers this event actually reached.
+            if event.reputation_delta.abs() > f32::EPSILON {
+                if is_witness {
+                    personal = (personal + event.reputation_delta).clamp(-100.0, 100.0);
+                }
+                if let Some((certainty, _)) = location_reached {
+                    local = (local + event.reputation_delta * certainty).clamp(-100.0, 100.0);
+                }
+                for fid in &reached_factions {
+                    let entry = faction_rep.entry(fid.clone()).or_insert(0.0);
+                    *entry = (*entry + event.reputation_delta * 0.9).clamp(-100.0, 100.0);
+                }
+                if event.propagation_radius == PropagationRadius::Unbounded
+                    && (is_witness || location_reached.is_some() || !reached_factions.is_empty())
+                {
+                    let atten = if is_witness {
+                        1.0
+                    } else if let Some((c, _)) = location_reached {
+                        c
+                    } else {
+                        0.9
+                    };
+                    global = (global + event.reputation_delta * atten).clamp(-100.0, 100.0);
+                }
+            }
+        }
+
+        let reputation = ReputationSnapshot {
+            personal,
+            local,
+            factions: faction_rep,
+            global,
+        };
+        (grants, reputation)
+    }
+
+    fn compute_blast_radius_edges(
+        &self,
+        world_pack: &WorldPack,
+        events: &[WorldEvent],
+        current_game_time: f64,
+    ) -> Vec<GraphEdge> {
+        let mut edges = Vec::new();
+        for event in events {
+            // INV-1: Zero-Witness Silence — unwitnessed events attach to ZERO cities or NPCs.
+            if event.witnesses.is_empty() {
+                continue;
+            }
+            let elapsed = current_game_time - event.game_time;
+            if elapsed < 0.0 {
+                continue;
+            }
+
+            for witness in &event.witnesses {
+                edges.push(GraphEdge {
+                    from: event.id.clone(),
+                    to: witness.clone(),
+                    relation: EDGE_WITNESSED_BY.to_string(),
+                    weight: 1.0,
+                });
+            }
+
+            let max_hops = match event.propagation_radius {
+                PropagationRadius::WitnessesOnly => continue,
+                PropagationRadius::MaxHops(h) => Some(h),
+                PropagationRadius::Unbounded => None,
+            };
+
+            let paths = Self::shortest_paths(world_pack, &event.location_id, event.significance);
+            for (loc_id, (travel_hours, hops)) in paths {
+                if let Some(limit) = max_hops
+                    && hops > limit
+                {
+                    continue;
+                }
+                if elapsed >= travel_hours {
+                    let certainty = (1.0 - (hops as f32 * 0.12)).clamp(0.35, 1.0);
+                    edges.push(GraphEdge {
+                        from: event.id.clone(),
+                        to: loc_id,
+                        relation: EDGE_BLAST_RADIUS.to_string(),
+                        weight: certainty,
+                    });
+                }
+            }
+        }
+        edges
     }
 }

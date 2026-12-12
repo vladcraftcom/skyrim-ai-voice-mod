@@ -1,0 +1,220 @@
+#include "WorldEventListener.h"
+#include "SidecarClient.h"
+#include "WitnessResolver.h"
+#include "RE/C/Calendar.h"
+#include "RE/S/ScriptEventSourceHolder.h"
+#include "SKSE/Logger.h"
+
+WorldEventListener* WorldEventListener::GetSingleton() {
+    static WorldEventListener instance;
+    return &instance;
+}
+
+double WorldEventListener::CurrentGameHours() {
+    if (auto* cal = RE::Calendar::GetSingleton()) {
+        return static_cast<double>(cal->GetHoursPassed());
+    }
+    return 0.0;
+}
+
+void WorldEventListener::RegisterAll() {
+    auto* holder = RE::ScriptEventSourceHolder::GetSingleton();
+    if (!holder) {
+        SKSE::log::warn("WorldEventListener: ScriptEventSourceHolder unavailable");
+        return;
+    }
+    holder->GetEventSource<RE::TESHitEvent>()->AddEventSink(this);
+    holder->GetEventSource<RE::TESDeathEvent>()->AddEventSink(this);
+    holder->GetEventSource<RE::TESCombatEvent>()->AddEventSink(this);
+    holder->GetEventSource<RE::TESQuestStageEvent>()->AddEventSink(this);
+    holder->GetEventSource<RE::TESContainerChangedEvent>()->AddEventSink(this);
+    holder->GetEventSource<RE::TESCellFullyLoadedEvent>()->AddEventSink(this);
+    SKSE::log::info("WorldEventListener: registered 6 Skyrim world event sinks");
+}
+
+RE::BSEventNotifyControl WorldEventListener::ProcessEvent(
+    const RE::TESHitEvent* event,
+    RE::BSTEventSource<RE::TESHitEvent>*
+) {
+    if (!event || !event->target || !event->cause) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+    auto* player = RE::PlayerCharacter::GetSingleton();
+    if (!player || event->cause.get() != player) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+    auto* targetActor = event->target->As<RE::Actor>();
+    if (!targetActor || targetActor == player) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+
+    // 2-second anti-spam debounce per (player, target) pair
+    const uint64_t key = static_cast<uint64_t>(targetActor->GetFormID());
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lock(debounceMutex_);
+        auto it = lastHitTime_.find(key);
+        if (it != lastHitTime_.end() &&
+            std::chrono::duration_cast<std::chrono::seconds>(now - it->second).count() < 2) {
+            return RE::BSEventNotifyControl::kContinue;
+        }
+        lastHitTime_[key] = now;
+    }
+
+    auto witnesses = WitnessResolver::ResolveWitnesses(targetActor, 25.0f, WitnessChannel::Sight);
+    auto loc = WitnessResolver::ResolveLocationId(targetActor);
+    SidecarClient::GetSingleton()->SendCombatHit(
+        "player",
+        WitnessResolver::FormatFormId(targetActor->GetFormID()),
+        loc,
+        CurrentGameHours(),
+        witnesses
+    );
+    return RE::BSEventNotifyControl::kContinue;
+}
+
+RE::BSEventNotifyControl WorldEventListener::ProcessEvent(
+    const RE::TESDeathEvent* event,
+    RE::BSTEventSource<RE::TESDeathEvent>*
+) {
+    if (!event || !event->dead || !event->actorDying || !event->actorKiller) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+    auto* player = RE::PlayerCharacter::GetSingleton();
+    if (!player || event->actorKiller.get() != player) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+    auto* victim = event->actorDying->As<RE::Actor>();
+    if (!victim || victim == player) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+
+    auto witnesses = WitnessResolver::ResolveWitnesses(victim, 30.0f, WitnessChannel::Sight, victim->GetFormID());
+    auto loc = WitnessResolver::ResolveLocationId(victim);
+    const char* name = victim->GetName();
+    SidecarClient::GetSingleton()->SendActorDeath(
+        "player",
+        WitnessResolver::FormatFormId(victim->GetFormID()),
+        (name && name[0] != '\0') ? name : "Unknown NPC",
+        loc,
+        CurrentGameHours(),
+        witnesses
+    );
+    return RE::BSEventNotifyControl::kContinue;
+}
+
+RE::BSEventNotifyControl WorldEventListener::ProcessEvent(
+    const RE::TESCombatEvent* event,
+    RE::BSTEventSource<RE::TESCombatEvent>*
+) {
+    if (!event || !event->actor || !event->targetActor) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+    if (event->newState != RE::ACTOR_COMBAT_STATE::kCombat) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+    auto* player = RE::PlayerCharacter::GetSingleton();
+    if (!player || (event->actor.get() != player && event->targetActor.get() != player)) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+
+    auto* other = (event->actor.get() == player) ? event->targetActor.get() : event->actor.get();
+    auto witnesses = WitnessResolver::ResolveWitnesses(player, 25.0f, WitnessChannel::Sight);
+    auto loc = WitnessResolver::ResolveLocationId(player);
+    SidecarClient::GetSingleton()->SendCombatHit(
+        "player",
+        WitnessResolver::FormatFormId(other->GetFormID()),
+        loc,
+        CurrentGameHours(),
+        witnesses
+    );
+    return RE::BSEventNotifyControl::kContinue;
+}
+
+RE::BSEventNotifyControl WorldEventListener::ProcessEvent(
+    const RE::TESQuestStageEvent* event,
+    RE::BSTEventSource<RE::TESQuestStageEvent>*
+) {
+    if (!event || event->formID == 0) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+    auto* player = RE::PlayerCharacter::GetSingleton();
+    if (!player) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+
+    std::string questId = WitnessResolver::FormatFormId(event->formID);
+    std::string summary = "Quest " + questId + " advanced to stage " + std::to_string(event->stage);
+    auto witnesses = WitnessResolver::ResolveWitnesses(player, 40.0f, WitnessChannel::Sight);
+    auto loc = WitnessResolver::ResolveLocationId(player);
+    SidecarClient::GetSingleton()->SendQuestStageChanged(
+        questId,
+        event->stage,
+        loc,
+        CurrentGameHours(),
+        summary,
+        witnesses
+    );
+    return RE::BSEventNotifyControl::kContinue;
+}
+
+RE::BSEventNotifyControl WorldEventListener::ProcessEvent(
+    const RE::TESContainerChangedEvent* event,
+    RE::BSTEventSource<RE::TESContainerChangedEvent>*
+) {
+    if (!event || event->itemCount <= 0) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+    auto* player = RE::PlayerCharacter::GetSingleton();
+    if (!player || event->newContainer != player->GetFormID() || event->oldContainer == 0) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+
+    // Check if the source container is owned by another NPC/faction (potential theft)
+    auto* oldRef = RE::TESForm::LookupByID<RE::TESObjectREFR>(event->oldContainer);
+    if (!oldRef) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+    auto* owner = oldRef->GetOwner();
+    if (!owner || owner == player->GetActorBase()) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+
+    // INV-1: DetectionOnly witnesses — if nobody detected the player, witnesses is empty!
+    auto witnesses = WitnessResolver::ResolveWitnesses(player, 15.0f, WitnessChannel::DetectionOnly);
+    auto loc = WitnessResolver::ResolveLocationId(player);
+    SidecarClient::GetSingleton()->SendCrimeDetected(
+        "player",
+        "theft",
+        loc,
+        CurrentGameHours(),
+        witnesses,
+        -25.0f
+    );
+    return RE::BSEventNotifyControl::kContinue;
+}
+
+RE::BSEventNotifyControl WorldEventListener::ProcessEvent(
+    const RE::TESCellFullyLoadedEvent* event,
+    RE::BSTEventSource<RE::TESCellFullyLoadedEvent>*
+) {
+    if (!event || !event->cell) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+    auto* player = RE::PlayerCharacter::GetSingleton();
+    if (!player) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+
+    auto loc = WitnessResolver::ResolveLocationId(player);
+    {
+        std::lock_guard<std::mutex> lock(debounceMutex_);
+        if (loc == lastLocationId_) {
+            return RE::BSEventNotifyControl::kContinue;
+        }
+        lastLocationId_ = loc;
+    }
+
+    SidecarClient::GetSingleton()->SendLocationEntered(loc, CurrentGameHours());
+    return RE::BSEventNotifyControl::kContinue;
+}

@@ -1,4 +1,6 @@
-use crate::model::{CommitId, EntityId, SceneContext, VoiceProfile, WorldEvent};
+use crate::model::{
+    AftermathSpawnSpec, CommitId, EntityId, SceneContext, VoiceProfile, WorldEvent,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -44,6 +46,62 @@ pub enum GameEvent {
         mode: InputMode,
         scene: SceneContext,
     },
+    LocationEntered {
+        location_id: EntityId,
+        game_time_hours: f64,
+    },
+    SimulationTick {
+        player_location: EntityId,
+        game_time_hours: f64,
+        seed: u64,
+    },
+    CombatHit {
+        attacker_id: EntityId,
+        target_id: EntityId,
+        location_id: EntityId,
+        game_time_hours: f64,
+        #[serde(default)]
+        witnesses: Vec<EntityId>,
+    },
+    ActorDeath {
+        killer_id: EntityId,
+        victim_id: EntityId,
+        victim_name: String,
+        location_id: EntityId,
+        game_time_hours: f64,
+        #[serde(default)]
+        witnesses: Vec<EntityId>,
+    },
+    CrimeDetected {
+        actor_id: EntityId,
+        crime_kind: String,
+        location_id: EntityId,
+        game_time_hours: f64,
+        #[serde(default)]
+        witnesses: Vec<EntityId>,
+        #[serde(default)]
+        reputation_delta: f32,
+    },
+    QuestStageChanged {
+        quest_id: String,
+        stage: u32,
+        location_id: EntityId,
+        game_time_hours: f64,
+        summary: String,
+        #[serde(default)]
+        witnesses: Vec<EntityId>,
+    },
+    RadiantBanterTriggered {
+        npc_a: EntityId,
+        npc_b: EntityId,
+        location_id: EntityId,
+        game_time_hours: f64,
+        #[serde(default)]
+        witnesses: Vec<EntityId>,
+    },
+    SocialGossipTick {
+        game_time_hours: f64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -65,6 +123,20 @@ pub enum GameCommand {
         npc_id: EntityId,
         tool_name: String,
         args: serde_json::Value,
+    },
+    MaterializeAftermath {
+        aftermath_id: EntityId,
+        location_id: EntityId,
+        template: String,
+        description: String,
+        spawn_specs: Vec<AftermathSpawnSpec>,
+    },
+    SpawnCourierNote {
+        quest_id: EntityId,
+        sender: String,
+        title: String,
+        body: String,
+        target_location_id: EntityId,
     },
     ConsoleNotice {
         text: String,

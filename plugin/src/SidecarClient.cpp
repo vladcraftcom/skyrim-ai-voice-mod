@@ -101,6 +101,17 @@ std::string SidecarClient::EscapeJson(const std::string& input) {
     return oss.str();
 }
 
+std::string SidecarClient::FormatStringArrayJson(const std::vector<std::string>& items) {
+    std::ostringstream oss;
+    oss << "[";
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) oss << ",";
+        oss << "\"" << EscapeJson(items[i]) << "\"";
+    }
+    oss << "]";
+    return oss.str();
+}
+
 std::string SidecarClient::ExtractJsonStringField(const std::string& json, const std::string& field) {
     const std::string needle = "\"" + field + "\":\"";
     auto pos = json.find(needle);
@@ -160,7 +171,9 @@ void SidecarClient::SendNewGame() {
     EnqueueJson(oss.str());
 }
 
-void SidecarClient::SendNpcActivated(const std::string& npcId, const std::string& npcName, const std::string& locationId, double gameTimeHours) {
+void SidecarClient::SendNpcActivated(const std::string& npcId, const std::string& npcName, const std::string& locationId, double gameTimeHours, const std::vector<std::string>& nearbyNpcs) {
+    std::vector<std::string> nearby = nearbyNpcs;
+    if (nearby.empty()) nearby.push_back(npcId);
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(2)
         << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":" << gameTimeHours << ",\"body\":{"
@@ -169,11 +182,13 @@ void SidecarClient::SendNpcActivated(const std::string& npcId, const std::string
         << "\"npc_name\":\"" << EscapeJson(npcName) << "\","
         << "\"scene\":{\"location_id\":\"" << EscapeJson(locationId) << "\","
         << "\"weather\":null,\"game_time_hours\":" << gameTimeHours
-        << ",\"player_activity\":null,\"npc_activity\":null,\"nearby_npcs\":[\"" << EscapeJson(npcId) << "\"],\"nearby_items\":[]}}}}";
+        << ",\"player_activity\":null,\"npc_activity\":null,\"nearby_npcs\":" << FormatStringArrayJson(nearby) << ",\"nearby_items\":[]}}}}";
     EnqueueJson(oss.str());
 }
 
-void SidecarClient::SendDialogueStarted(const std::string& npcId, const std::string& npcName, const std::string& locationId, double gameTimeHours) {
+void SidecarClient::SendDialogueStarted(const std::string& npcId, const std::string& npcName, const std::string& locationId, double gameTimeHours, const std::vector<std::string>& nearbyNpcs) {
+    std::vector<std::string> nearby = nearbyNpcs;
+    if (nearby.empty()) nearby.push_back(npcId);
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(2)
         << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":" << gameTimeHours << ",\"body\":{"
@@ -182,7 +197,72 @@ void SidecarClient::SendDialogueStarted(const std::string& npcId, const std::str
         << "\"npc_name\":\"" << EscapeJson(npcName) << "\","
         << "\"scene\":{\"location_id\":\"" << EscapeJson(locationId) << "\","
         << "\"weather\":null,\"game_time_hours\":" << gameTimeHours
-        << ",\"player_activity\":null,\"npc_activity\":null,\"nearby_npcs\":[\"" << EscapeJson(npcId) << "\"],\"nearby_items\":[]}}}}";
+        << ",\"player_activity\":null,\"npc_activity\":null,\"nearby_npcs\":" << FormatStringArrayJson(nearby) << ",\"nearby_items\":[]}}}}";
+    EnqueueJson(oss.str());
+}
+
+void SidecarClient::SendLocationEntered(const std::string& locationId, double gameTimeHours) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":" << gameTimeHours << ",\"body\":{"
+        << "\"type\":\"location_entered\",\"payload\":{"
+        << "\"location_id\":\"" << EscapeJson(locationId) << "\","
+        << "\"game_time_hours\":" << gameTimeHours << "}}}";
+    EnqueueJson(oss.str());
+}
+
+void SidecarClient::SendCombatHit(const std::string& attackerId, const std::string& targetId, const std::string& locationId, double gameTimeHours, const std::vector<std::string>& witnesses) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":" << gameTimeHours << ",\"body\":{"
+        << "\"type\":\"combat_hit\",\"payload\":{"
+        << "\"attacker_id\":\"" << EscapeJson(attackerId) << "\","
+        << "\"target_id\":\"" << EscapeJson(targetId) << "\","
+        << "\"location_id\":\"" << EscapeJson(locationId) << "\","
+        << "\"game_time_hours\":" << gameTimeHours << ","
+        << "\"witnesses\":" << FormatStringArrayJson(witnesses) << "}}}";
+    EnqueueJson(oss.str());
+}
+
+void SidecarClient::SendActorDeath(const std::string& killerId, const std::string& victimId, const std::string& victimName, const std::string& locationId, double gameTimeHours, const std::vector<std::string>& witnesses) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":" << gameTimeHours << ",\"body\":{"
+        << "\"type\":\"actor_death\",\"payload\":{"
+        << "\"killer_id\":\"" << EscapeJson(killerId) << "\","
+        << "\"victim_id\":\"" << EscapeJson(victimId) << "\","
+        << "\"victim_name\":\"" << EscapeJson(victimName) << "\","
+        << "\"location_id\":\"" << EscapeJson(locationId) << "\","
+        << "\"game_time_hours\":" << gameTimeHours << ","
+        << "\"witnesses\":" << FormatStringArrayJson(witnesses) << "}}}";
+    EnqueueJson(oss.str());
+}
+
+void SidecarClient::SendCrimeDetected(const std::string& actorId, const std::string& crimeKind, const std::string& locationId, double gameTimeHours, const std::vector<std::string>& witnesses, float reputationDelta) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":" << gameTimeHours << ",\"body\":{"
+        << "\"type\":\"crime_detected\",\"payload\":{"
+        << "\"actor_id\":\"" << EscapeJson(actorId) << "\","
+        << "\"crime_kind\":\"" << EscapeJson(crimeKind) << "\","
+        << "\"location_id\":\"" << EscapeJson(locationId) << "\","
+        << "\"game_time_hours\":" << gameTimeHours << ","
+        << "\"witnesses\":" << FormatStringArrayJson(witnesses) << ","
+        << "\"reputation_delta\":" << reputationDelta << "}}}";
+    EnqueueJson(oss.str());
+}
+
+void SidecarClient::SendQuestStageChanged(const std::string& questId, uint32_t stage, const std::string& locationId, double gameTimeHours, const std::string& summary, const std::vector<std::string>& witnesses) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":" << gameTimeHours << ",\"body\":{"
+        << "\"type\":\"quest_stage_changed\",\"payload\":{"
+        << "\"quest_id\":\"" << EscapeJson(questId) << "\","
+        << "\"stage\":" << stage << ","
+        << "\"location_id\":\"" << EscapeJson(locationId) << "\","
+        << "\"game_time_hours\":" << gameTimeHours << ","
+        << "\"summary\":\"" << EscapeJson(summary) << "\","
+        << "\"witnesses\":" << FormatStringArrayJson(witnesses) << "}}}";
     EnqueueJson(oss.str());
 }
 
@@ -244,6 +324,21 @@ void SidecarClient::HandleInboundMessage(const std::string& json) {
             WriteSidecarLog("NPC Speak: " + text);
             PostToMainThreadConsoleAndHud("SkyrimAIVoiceMod [AI]: " + text, text);
         }
+    } else if (json.find("\"materialize_aftermath\"") != std::string::npos) {
+        auto desc = ExtractJsonStringField(json, "description");
+        auto loc = ExtractJsonStringField(json, "location_id");
+        auto tmpl = ExtractJsonStringField(json, "template");
+        std::string msg = "World Aftermath [" + tmpl + " @ " + loc + "]: " + desc;
+        WriteSidecarLog(msg);
+        PostToMainThreadConsoleAndHud("SkyrimAIVoiceMod [WorldSim]: " + msg, "World Event: " + desc);
+    } else if (json.find("\"spawn_courier_note\"") != std::string::npos) {
+        auto title = ExtractJsonStringField(json, "title");
+        auto sender = ExtractJsonStringField(json, "sender");
+        auto body = ExtractJsonStringField(json, "body");
+        std::string hud = "Courier Note: " + title;
+        std::string consoleMsg = "SkyrimAIVoiceMod [Courier from " + sender + "]: " + title + " — " + body;
+        WriteSidecarLog(consoleMsg);
+        PostToMainThreadConsoleAndHud(consoleMsg, hud);
     } else if (json.find("\"console_notice\"") != std::string::npos) {
         auto text = ExtractJsonStringField(json, "text");
         if (!text.empty()) {

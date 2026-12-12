@@ -2,16 +2,20 @@ use async_trait::async_trait;
 use chrono::Utc;
 use domain::{
     AclGrant, AclScope, CommitId, CommitRecord, DebugCallbackPort, DomainError, DomainResult,
-    EntityId, GraphDelta, GraphEdge, GraphNode, KnowledgeGraphPort, NodeKind, NoopDebugCallback,
-    NpcProfile, SubgraphView, WorldEvent, WorldPack, new_commit_id,
+    DynamicQuest, EDGE_LOCATED_IN, EDGE_ROAD, EntityId, EscalationKey, GraphDelta,
+    GraphDistancePropagator, GraphEdge, GraphNode, KnowledgeGraphPort, NodeKind, NoopDebugCallback,
+    NpcProfile, PendingWorldAftermath, PropagationPolicyPort, ReputationSnapshot, SubgraphView,
+    WorldEvent, WorldPack, new_commit_id,
 };
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 pub struct SqliteKnowledgeGraph {
     conn: Mutex<Connection>,
+    world_pack: RwLock<Option<Arc<WorldPack>>>,
+    propagator: Arc<dyn PropagationPolicyPort>,
     debug_cb: Arc<dyn DebugCallbackPort>,
 }
 
@@ -22,6 +26,9 @@ struct MaterializedState {
     npcs: BTreeMap<EntityId, NpcProfile>,
     grants: Vec<AclGrant>,
     events: Vec<WorldEvent>,
+    aftermath: BTreeMap<EntityId, PendingWorldAftermath>,
+    quests: BTreeMap<EntityId, DynamicQuest>,
+    triggered_escalations: BTreeSet<EscalationKey>,
 }
 
 impl SqliteKnowledgeGraph {
@@ -29,6 +36,8 @@ impl SqliteKnowledgeGraph {
         let conn = Connection::open(path).map_err(|e| DomainError::GraphError(e.to_string()))?;
         let graph = Self {
             conn: Mutex::new(conn),
+            world_pack: RwLock::new(None),
+            propagator: Arc::new(GraphDistancePropagator),
             debug_cb: Arc::new(NoopDebugCallback),
         };
         graph.init_schema()?;
@@ -40,10 +49,24 @@ impl SqliteKnowledgeGraph {
             Connection::open_in_memory().map_err(|e| DomainError::GraphError(e.to_string()))?;
         let graph = Self {
             conn: Mutex::new(conn),
+            world_pack: RwLock::new(None),
+            propagator: Arc::new(GraphDistancePropagator),
             debug_cb: Arc::new(NoopDebugCallback),
         };
         graph.init_schema()?;
         Ok(graph)
+    }
+
+    pub fn with_world_pack(self, world_pack: Arc<WorldPack>) -> Self {
+        if let Ok(mut wp) = self.world_pack.write() {
+            *wp = Some(world_pack);
+        }
+        self
+    }
+
+    pub fn with_propagator(mut self, propagator: Arc<dyn PropagationPolicyPort>) -> Self {
+        self.propagator = propagator;
+        self
     }
 
     pub fn with_debug_callback(mut self, debug_cb: Arc<dyn DebugCallbackPort>) -> Self {
@@ -116,14 +139,17 @@ impl SqliteKnowledgeGraph {
         .await
     }
 
-    /// FTS5 search strictly filtered by the NPC's ACL-visible nodes at `commit_id`.
+    /// FTS5 search strictly filtered by the NPC's ACL-visible nodes at `commit_id` and `current_game_time`.
     pub async fn search_for_npc(
         &self,
         commit_id: &CommitId,
         npc_id: &EntityId,
+        current_game_time: f64,
         query: &str,
     ) -> DomainResult<Vec<GraphNode>> {
-        let visible = self.query_for_npc(commit_id, npc_id).await?;
+        let visible = self
+            .query_for_npc(commit_id, npc_id, current_game_time)
+            .await?;
         let visible_map: HashMap<EntityId, GraphNode> = visible
             .nodes
             .into_iter()
@@ -160,6 +186,35 @@ impl SqliteKnowledgeGraph {
             }
         }
         Ok(results)
+    }
+
+    /// Returns unmaterialized, non-expired `PendingWorldAftermath` items for `location_id` at `current_game_time`.
+    pub async fn list_pending_aftermath_at(
+        &self,
+        commit_id: &CommitId,
+        location_id: &EntityId,
+        current_game_time: f64,
+    ) -> DomainResult<Vec<PendingWorldAftermath>> {
+        let all = self.list_pending_aftermath(commit_id).await?;
+        Ok(all
+            .into_iter()
+            .filter(|a| {
+                !a.materialized
+                    && &a.location_id == location_id
+                    && current_game_time <= a.expires_at_game_time
+            })
+            .collect())
+    }
+
+    fn commit_game_time(conn: &Connection, commit_id: &CommitId) -> DomainResult<f64> {
+        conn.query_row(
+            "SELECT game_time FROM commits WHERE commit_id = ?1",
+            params![commit_id],
+            |row| row.get::<_, f64>(0),
+        )
+        .optional()
+        .map_err(|e| DomainError::GraphError(e.to_string()))?
+        .ok_or_else(|| DomainError::CommitNotFound(commit_id.clone()))
     }
 
     fn ancestor_chain(conn: &Connection, commit_id: &CommitId) -> DomainResult<Vec<CommitId>> {
@@ -243,9 +298,29 @@ impl SqliteKnowledgeGraph {
                             serde_json::json!(npc.player_relationship),
                         ),
                         ("traits".to_string(), serde_json::json!(npc.traits)),
+                        (
+                            "motivations".to_string(),
+                            serde_json::json!(npc.motivations),
+                        ),
+                        (
+                            "speech_style".to_string(),
+                            serde_json::json!(npc.speech_style),
+                        ),
                     ]),
                 };
                 state.nodes.insert(npc.id.clone(), npc_node);
+                // Materialize Deep NPC Lore social_links as graph edges (journal#44).
+                for (target_id, relation) in &npc.social_links {
+                    let edge = GraphEdge {
+                        from: npc.id.clone(),
+                        to: target_id.clone(),
+                        relation: relation.clone(),
+                        weight: 1.0,
+                    };
+                    if !state.edges.contains(&edge) {
+                        state.edges.push(edge);
+                    }
+                }
                 state.npcs.insert(npc.id.clone(), npc);
             }
             GraphDelta::GrantAcl(g) => {
@@ -289,6 +364,39 @@ impl SqliteKnowledgeGraph {
                     }
                 }
             }
+            GraphDelta::AddPendingAftermath(a) => {
+                state.aftermath.insert(a.id.clone(), a);
+            }
+            GraphDelta::MarkAftermathMaterialized { aftermath_id, .. } => {
+                if let Some(a) = state.aftermath.get_mut(&aftermath_id) {
+                    a.materialized = true;
+                }
+            }
+            GraphDelta::UpsertQuest(q) => {
+                state.nodes.insert(
+                    q.id.clone(),
+                    GraphNode {
+                        id: q.id.clone(),
+                        kind: NodeKind::Quest,
+                        label: q.title.clone(),
+                        summary: q.micro_story.clone(),
+                        game_time: q.created_at_game_time,
+                        metadata: HashMap::from([
+                            (
+                                "target_location_id".to_string(),
+                                serde_json::json!(q.target_location_id),
+                            ),
+                            ("delivery".to_string(), serde_json::json!(q.delivery)),
+                            ("status".to_string(), serde_json::json!(q.status)),
+                            ("reward_gold".to_string(), serde_json::json!(q.reward_gold)),
+                        ]),
+                    },
+                );
+                state.quests.insert(q.id.clone(), q);
+            }
+            GraphDelta::RecordEscalation(key) => {
+                state.triggered_escalations.insert(key);
+            }
         }
     }
 
@@ -301,6 +409,10 @@ impl SqliteKnowledgeGraph {
             GraphDelta::RecordWorldEvent(_) => "record_world_event",
             GraphDelta::AddMemorySummary(_) => "add_memory_summary",
             GraphDelta::UpdateRelationship(_) => "update_relationship",
+            GraphDelta::AddPendingAftermath(_) => "add_pending_aftermath",
+            GraphDelta::MarkAftermathMaterialized { .. } => "mark_aftermath_materialized",
+            GraphDelta::UpsertQuest(_) => "upsert_quest",
+            GraphDelta::RecordEscalation(_) => "record_escalation",
         }
     }
 
@@ -390,6 +502,9 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
         game_time: f64,
     ) -> DomainResult<CommitId> {
         world_pack.validate()?;
+        if let Ok(mut wp) = self.world_pack.write() {
+            *wp = Some(Arc::new(world_pack.clone()));
+        }
         let mut deltas = Vec::new();
 
         for loc in &world_pack.locations {
@@ -414,7 +529,7 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
             deltas.push(GraphDelta::UpsertEdge(GraphEdge {
                 from: road.from.clone(),
                 to: road.to.clone(),
-                relation: "road".into(),
+                relation: EDGE_ROAD.into(),
                 weight: road.travel_hours as f32,
             }));
         }
@@ -442,7 +557,7 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
             deltas.push(GraphDelta::UpsertEdge(GraphEdge {
                 from: npc.id.clone(),
                 to: npc.current_location.clone(),
-                relation: "located_in".into(),
+                relation: EDGE_LOCATED_IN.into(),
                 weight: 1.0,
             }));
             for f in &npc.factions {
@@ -622,18 +737,36 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
     }
 
     async fn query_full(&self, commit_id: &CommitId) -> DomainResult<SubgraphView> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| DomainError::GraphError(e.to_string()))?;
-        let state = Self::materialize(&conn, commit_id)?;
+        let (state, commit_time) = {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| DomainError::GraphError(e.to_string()))?;
+            let ct = Self::commit_game_time(&conn, commit_id)?;
+            let st = Self::materialize(&conn, commit_id)?;
+            (st, ct)
+        };
+
+        let mut edges = state.edges;
+        if let Some(wp) = self.world_pack.read().ok().and_then(|g| g.clone()) {
+            let blast_edges =
+                self.propagator
+                    .compute_blast_radius_edges(&wp, &state.events, commit_time);
+            for e in blast_edges {
+                if !edges.contains(&e) {
+                    edges.push(e);
+                }
+            }
+        }
+
         Ok(SubgraphView {
             commit_id: commit_id.clone(),
             viewed_as_npc: None,
             npc_profile: None,
             nodes: state.nodes.into_values().collect(),
-            edges: state.edges,
+            edges,
             grants: state.grants,
+            reputation: None,
         })
     }
 
@@ -641,12 +774,15 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
         &self,
         commit_id: &CommitId,
         npc_id: &EntityId,
+        current_game_time: f64,
     ) -> DomainResult<SubgraphView> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| DomainError::GraphError(e.to_string()))?;
-        let state = Self::materialize(&conn, commit_id)?;
+        let state = {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| DomainError::GraphError(e.to_string()))?;
+            Self::materialize(&conn, commit_id)?
+        };
         let npc = state
             .npcs
             .get(npc_id)
@@ -654,16 +790,52 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
             .ok_or_else(|| DomainError::EntityNotFound(npc_id.clone()))?;
 
         let factions: HashSet<&str> = npc.factions.iter().map(|s| s.as_str()).collect();
-        let visible_grants: Vec<AclGrant> = state
-            .grants
-            .into_iter()
-            .filter(|g| match &g.scope {
-                AclScope::Global => true,
-                AclScope::Npc(id) => id == &npc.id,
-                AclScope::Location(loc) => loc == &npc.current_location,
-                AclScope::Faction(f) => factions.contains(f.as_str()),
-            })
-            .collect();
+        let wp_opt = self.world_pack.read().ok().and_then(|g| g.clone());
+
+        let (visible_grants, reputation, blast_edges) = if let Some(wp) = wp_opt {
+            // P-3 + INV-1 + INV-2: read-time evaluation over all WorldEvents in this commit.
+            let (dynamic_grants, rep) = self.propagator.evaluate_for_npc(
+                &wp,
+                &npc,
+                &state.events,
+                current_game_time,
+            );
+            let event_ids: HashSet<&str> = state.events.iter().map(|e| e.id.as_str()).collect();
+            let mut combined: Vec<AclGrant> = state
+                .grants
+                .into_iter()
+                .filter(|g| !event_ids.contains(g.node_id.as_str()))
+                .filter(|g| match &g.scope {
+                    AclScope::Global => true,
+                    AclScope::Npc(id) => id == &npc.id,
+                    AclScope::Location(loc) => loc == &npc.current_location,
+                    AclScope::Faction(f) => factions.contains(f.as_str()),
+                })
+                .collect();
+            combined.extend(dynamic_grants);
+            let br_edges =
+                self.propagator
+                    .compute_blast_radius_edges(&wp, &state.events, current_game_time);
+            (combined, rep, br_edges)
+        } else {
+            let static_grants: Vec<AclGrant> = state
+                .grants
+                .into_iter()
+                .filter(|g| match &g.scope {
+                    AclScope::Global => true,
+                    AclScope::Npc(id) => id == &npc.id,
+                    AclScope::Location(loc) => loc == &npc.current_location,
+                    AclScope::Faction(f) => factions.contains(f.as_str()),
+                })
+                .collect();
+            let fallback_rep = ReputationSnapshot {
+                personal: npc.player_relationship,
+                local: 0.0,
+                factions: npc.factions.iter().map(|f| (f.clone(), 0.0)).collect(),
+                global: 0.0,
+            };
+            (static_grants, fallback_rep, Vec::new())
+        };
 
         let visible_ids: HashSet<&str> = visible_grants
             .iter()
@@ -676,7 +848,7 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
             .filter(|n| visible_ids.contains(n.id.as_str()) || n.id == npc.id)
             .collect();
 
-        let edges: Vec<GraphEdge> = state
+        let mut edges: Vec<GraphEdge> = state
             .edges
             .into_iter()
             .filter(|e| {
@@ -684,6 +856,26 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
                     && (visible_ids.contains(e.to.as_str()) || e.to == npc.id)
             })
             .collect();
+        for e in blast_edges {
+            if (visible_ids.contains(e.from.as_str()) || e.from == npc.id)
+                && (visible_ids.contains(e.to.as_str()) || e.to == npc.id)
+                && !edges.contains(&e)
+            {
+                edges.push(e);
+            }
+        }
+
+        self.debug_cb
+            .emit(
+                "reputation:evaluated",
+                serde_json::json!({
+                    "commit_id": commit_id,
+                    "npc_id": npc.id,
+                    "game_time": current_game_time,
+                    "reputation": reputation,
+                }),
+            )
+            .await;
 
         Ok(SubgraphView {
             commit_id: commit_id.clone(),
@@ -692,6 +884,7 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
             nodes,
             edges,
             grants: visible_grants,
+            reputation: Some(reputation),
         })
     }
 
@@ -701,6 +894,45 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
             .lock()
             .map_err(|e| DomainError::GraphError(e.to_string()))?;
         Ok(Self::materialize(&conn, commit_id)?.events)
+    }
+
+    async fn list_pending_aftermath(
+        &self,
+        commit_id: &CommitId,
+    ) -> DomainResult<Vec<PendingWorldAftermath>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        Ok(Self::materialize(&conn, commit_id)?
+            .aftermath
+            .into_values()
+            .collect())
+    }
+
+    async fn list_quests(&self, commit_id: &CommitId) -> DomainResult<Vec<DynamicQuest>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        Ok(Self::materialize(&conn, commit_id)?
+            .quests
+            .into_values()
+            .collect())
+    }
+
+    async fn list_triggered_escalations(
+        &self,
+        commit_id: &CommitId,
+    ) -> DomainResult<HashSet<EscalationKey>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        Ok(Self::materialize(&conn, commit_id)?
+            .triggered_escalations
+            .into_iter()
+            .collect())
     }
 
     async fn get_npc(
@@ -723,8 +955,9 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
 mod tests {
     use super::*;
     use domain::{
-        Faction, GraphDistancePropagator, Location, MemorySummary, PropagationPolicyPort,
-        RelationshipDelta, RoadEdge, SettlementTier,
+        AftermathSpawnSpec, EDGE_BLAST_RADIUS, Faction, Location, MemorySummary,
+        PerceptionChannel, PropagationRadius, QuestDelivery, QuestStatus, RelationshipDelta,
+        RoadEdge, SettlementTier,
     };
     use std::io::{Read, Write};
     use std::net::TcpStream;
@@ -817,6 +1050,13 @@ mod tests {
                     player_relationship: 0.0,
                     capabilities: vec![],
                     voice_profile: None,
+                    backstory: "Veteran of the Whiterun watch.".into(),
+                    motivations: vec!["Keep Whiterun safe".into()],
+                    values_and_taboos: vec!["No stealing".into()],
+                    speech_style: "Gruff".into(),
+                    social_links: vec![("riften_guard".into(), "former_comrade".into())],
+                    knowledge_boundaries: vec!["Does not know Thieves Guild secrets".into()],
+                    quest_archetypes: vec!["bounty".into()],
                 },
                 NpcProfile {
                     id: "riften_guard".into(),
@@ -830,6 +1070,13 @@ mod tests {
                     player_relationship: 0.0,
                     capabilities: vec![],
                     voice_profile: None,
+                    backstory: String::new(),
+                    motivations: vec![],
+                    values_and_taboos: vec![],
+                    speech_style: String::new(),
+                    social_links: vec![],
+                    knowledge_boundaries: vec![],
+                    quest_archetypes: vec![],
                 },
             ],
             global_lore: vec![GraphNode {
@@ -841,6 +1088,7 @@ mod tests {
                 metadata: HashMap::new(),
             }],
             supported_tools: vec![],
+            quest_mappings: vec![],
         }
     }
 
@@ -940,7 +1188,7 @@ mod tests {
 
         // Verify Branch B state: knows dragon + mem_b, does NOT know theft, relationship = +25
         let sub_b = kg
-            .query_for_npc(&branch_b, &"whiterun_guard".into())
+            .query_for_npc(&branch_b, &"whiterun_guard".into(), 5.0)
             .await
             .unwrap();
         let ids_b: HashSet<_> = sub_b.nodes.iter().map(|n| n.id.as_str()).collect();
@@ -951,7 +1199,7 @@ mod tests {
 
         // Verify Branch C state: knows theft, does NOT know dragon or mem_b, relationship = -15
         let sub_c = kg
-            .query_for_npc(&branch_c, &"whiterun_guard".into())
+            .query_for_npc(&branch_c, &"whiterun_guard".into(), 6.0)
             .await
             .unwrap();
         let ids_c: HashSet<_> = sub_c.nodes.iter().map(|n| n.id.as_str()).collect();
@@ -960,6 +1208,14 @@ mod tests {
         assert!(!ids_c.contains("mem_b"));
         assert_eq!(sub_c.npc_profile.unwrap().player_relationship, -15.0);
 
+        // Verify social_links materialized as graph edges on init_from_world_pack.
+        let full = kg.query_full(&save_a).await.unwrap();
+        assert!(full.edges.iter().any(|e| {
+            e.from == "whiterun_guard"
+                && e.to == "riften_guard"
+                && e.relation == "former_comrade"
+        }));
+
         // Verify DAG has 3 commits total and both branches share parent save_a
         let commits = kg.list_commits().await.unwrap();
         assert_eq!(commits.len(), 3);
@@ -967,13 +1223,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn per_npc_acl_and_fts5_isolate_riften_until_rumor_arrives() {
+    async fn p3_read_time_augmentation_no_tick_commits_and_fts5_isolation() {
         let cb = Arc::new(TestDebugCallback::new());
         let kg = SqliteKnowledgeGraph::in_memory()
             .unwrap()
             .with_debug_callback(cb.clone());
         let wp = skyrim_world();
-        let prop = GraphDistancePropagator;
 
         let root = kg.init_from_world_pack(&wp, 0.0).await.unwrap();
         let ev = WorldEvent {
@@ -984,6 +1239,10 @@ mod tests {
             game_time: 10.0,
             summary: "Dragon Mirmulnir destroyed at Western Watchtower.".into(),
             significance: 1.0,
+            perception_radius_meters: 100.0,
+            perception_channel: PerceptionChannel::Sight,
+            propagation_radius: PropagationRadius::Unbounded,
+            reputation_delta: 40.0,
             witnesses: vec!["whiterun_guard".into()],
             involved_factions: vec![],
         };
@@ -1003,59 +1262,373 @@ mod tests {
                         game_time: ev.game_time,
                         metadata: HashMap::new(),
                     }),
-                    GraphDelta::RecordWorldEvent(ev.clone()),
-                    GraphDelta::GrantAcl(AclGrant {
-                        node_id: ev.id.clone(),
-                        scope: AclScope::Npc("whiterun_guard".into()),
-                        known_since_game_time: 10.0,
-                        certainty: 1.0,
-                        distortion_note: None,
-                    }),
+                    GraphDelta::RecordWorldEvent(ev),
                 ],
             )
             .await
             .unwrap();
 
-        // At t=10h: Whiterun guard finds "Mirmulnir" via FTS5, Riften guard gets 0 hits!
+        let commit_count_before = kg.list_commits().await.unwrap().len();
+
+        // At t=12h (elapsed=2h < 12.6h): Whiterun guard knows & finds via FTS5; Riften guard knows NOTHING!
         let whiterun_hits = kg
-            .search_for_npc(&c1, &"whiterun_guard".into(), "Mirmulnir")
+            .search_for_npc(&c1, &"whiterun_guard".into(), 12.0, "Mirmulnir")
+            .await
+            .unwrap();
+        let riften_early = kg
+            .query_for_npc(&c1, &"riften_guard".into(), 12.0)
             .await
             .unwrap();
         let riften_hits_early = kg
-            .search_for_npc(&c1, &"riften_guard".into(), "Mirmulnir")
+            .search_for_npc(&c1, &"riften_guard".into(), 12.0, "Mirmulnir")
             .await
             .unwrap();
         assert_eq!(whiterun_hits.len(), 1);
         assert_eq!(riften_hits_early.len(), 0);
+        assert_eq!(riften_early.reputation.as_ref().unwrap().local, 0.0);
+        assert_eq!(riften_early.reputation.as_ref().unwrap().global, 0.0);
 
-        // Advance time to t=30h (travel_hours=24 * 0.75 * 0.7 = 12.6h -> rumor reaches Riften!)
-        let full = kg.query_full(&c1).await.unwrap();
-        let new_grants = prop.compute_new_grants(&wp, &[ev], &full.grants, 30.0);
-        assert!(new_grants
-            .iter()
-            .any(|g| g.scope == AclScope::Location("riften".into())));
+        // At t=30h (elapsed=20h > 12.6h) on the SAME commit c1 (ZERO tick commits added!):
+        // Riften guard now sees Mirmulnir, has blast_radius edge to riften, and local/global rep > 0!
+        let riften_late = kg
+            .query_for_npc(&c1, &"riften_guard".into(), 30.0)
+            .await
+            .unwrap();
+        let riften_hits_after = kg
+            .search_for_npc(&c1, &"riften_guard".into(), 30.0, "Mirmulnir")
+            .await
+            .unwrap();
+        assert_eq!(riften_hits_after.len(), 1);
+        assert!(riften_late.reputation.as_ref().unwrap().local > 0.0);
+        assert!(riften_late.reputation.as_ref().unwrap().global > 0.0);
+        assert!(riften_late.edges.iter().any(|e| {
+            e.from == "ev_watchtower" && e.to == "riften" && e.relation == EDGE_BLAST_RADIUS
+        }));
+        assert_eq!(kg.list_commits().await.unwrap().len(), commit_count_before);
 
-        let c2 = kg
+        let labels = cb.labels.lock().unwrap().clone();
+        assert!(labels.contains(&"kg:commit_created".to_string()));
+        assert!(labels.contains(&"reputation:evaluated".to_string()));
+    }
+
+    #[tokio::test]
+    async fn inv1_zero_witness_crime_leaves_whiterun_and_riften_blind() {
+        let kg = SqliteKnowledgeGraph::in_memory().unwrap();
+        let wp = skyrim_world();
+        let root = kg.init_from_world_pack(&wp, 0.0).await.unwrap();
+
+        let crime = WorldEvent {
+            id: "ev_silent_whiterun_crime".into(),
+            event_kind: "theft".into(),
+            actor_id: "player".into(),
+            location_id: "whiterun".into(),
+            game_time: 10.0,
+            summary: "Unseen heist in Whiterun.".into(),
+            significance: 1.0,
+            perception_radius_meters: 15.0,
+            perception_channel: PerceptionChannel::DetectionOnly,
+            propagation_radius: PropagationRadius::Unbounded,
+            reputation_delta: -60.0,
+            witnesses: vec![], // INV-1: zero witnesses
+            involved_factions: vec![],
+        };
+
+        let c1 = kg
             .append_commit(
-                &c1,
-                30.0,
-                "Rumor reached Riften".into(),
+                &root,
+                10.0,
+                "Silent crime".into(),
                 None,
-                new_grants.into_iter().map(GraphDelta::GrantAcl).collect(),
+                vec![
+                    GraphDelta::UpsertNode(GraphNode {
+                        id: crime.id.clone(),
+                        kind: NodeKind::Event,
+                        label: crime.event_kind.clone(),
+                        summary: crime.summary.clone(),
+                        game_time: crime.game_time,
+                        metadata: HashMap::new(),
+                    }),
+                    GraphDelta::RecordWorldEvent(crime),
+                ],
             )
             .await
             .unwrap();
 
-        cb.emit(
-            "rumor:propagated",
-            serde_json::json!({ "commit_id": c2, "reached": "riften" }),
-        )
-        .await;
+        for npc_id in ["whiterun_guard", "riften_guard"] {
+            let view = kg
+                .query_for_npc(&c1, &npc_id.into(), 100.0)
+                .await
+                .unwrap();
+            assert!(
+                !view.nodes.iter().any(|n| n.id == "ev_silent_whiterun_crime"),
+                "{npc_id} must not see unwitnessed crime"
+            );
+            let rep = view.reputation.unwrap();
+            assert_eq!(rep.local, 0.0);
+            assert_eq!(rep.global, 0.0);
+            assert_eq!(rep.personal, 0.0);
+        }
+    }
 
-        let riften_hits_after = kg
-            .search_for_npc(&c2, &"riften_guard".into(), "Mirmulnir")
+    #[tokio::test]
+    async fn pending_aftermath_and_dynamic_quests_rollback_on_save_checkout() {
+        let kg = SqliteKnowledgeGraph::in_memory().unwrap();
+        let wp = skyrim_world();
+        let save_a = kg.init_from_world_pack(&wp, 0.0).await.unwrap();
+
+        let aftermath = PendingWorldAftermath {
+            id: "aft_ambush_1".into(),
+            origin_event_id: "ev_ambush_1".into(),
+            location_id: "whiterun".into(),
+            template: "bandit_ambush".into(),
+            description: "Fallen merchants along Whiterun road.".into(),
+            spawn_specs: vec![AftermathSpawnSpec {
+                archetype: "merchant_corpse".into(),
+                count: 2,
+                state: "dead".into(),
+            }],
+            created_at_game_time: 10.0,
+            expires_at_game_time: 50.0,
+            materialized: false,
+        };
+        let quest = DynamicQuest {
+            id: "q_ambush_1".into(),
+            title: "Avenge the Whiterun Caravan".into(),
+            micro_story: "Bandits struck outside Whiterun.".into(),
+            lore_hook: "Merchant guild seeks help.".into(),
+            origin_event_id: "ev_ambush_1".into(),
+            target_location_id: "whiterun".into(),
+            objective: "Investigate ambush site".into(),
+            reward_gold: 250,
+            giver_npc_id: None,
+            delivery: QuestDelivery::CourierNote,
+            status: QuestStatus::Offered,
+            created_at_game_time: 10.0,
+        };
+
+        let branch_b = kg
+            .append_commit(
+                &save_a,
+                10.0,
+                "Offline bandit ambush".into(),
+                Some("SaveB_Ambush".into()),
+                vec![
+                    GraphDelta::AddPendingAftermath(aftermath),
+                    GraphDelta::UpsertQuest(quest),
+                ],
+            )
             .await
             .unwrap();
-        assert_eq!(riften_hits_after.len(), 1);
+
+        assert_eq!(
+            kg.list_pending_aftermath_at(&branch_b, &"whiterun".into(), 12.0)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(kg.list_quests(&branch_b).await.unwrap().len(), 1);
+
+        // Materialize on branch B -> no longer pending at whiterun.
+        let branch_b2 = kg
+            .append_commit(
+                &branch_b,
+                15.0,
+                "Aftermath materialized".into(),
+                None,
+                vec![GraphDelta::MarkAftermathMaterialized {
+                    aftermath_id: "aft_ambush_1".into(),
+                    game_time: 15.0,
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(kg
+            .list_pending_aftermath_at(&branch_b2, &"whiterun".into(), 16.0)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Checkout Save A (rollback!): 0 aftermath and 0 dynamic quests!
+        kg.checkout(&save_a).await.unwrap();
+        assert!(kg.list_pending_aftermath(&save_a).await.unwrap().is_empty());
+        assert!(kg.list_quests(&save_a).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn m3_dag_rollback_of_gossip_escalations_and_skyrim_v030_quest_mappings() {
+        // 1. Load & validate canonical Skyrim WorldPack v0.3.0 with all 7 quest_mappings.
+        let wp_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("worlds")
+            .join("skyrim")
+            .join("world_pack.json");
+        let wp: WorldPack =
+            serde_json::from_str(&std::fs::read_to_string(&wp_path).unwrap()).unwrap();
+        wp.validate().unwrap();
+        assert_eq!(wp.version, "0.3.0");
+        assert!(wp.quest_mappings.len() >= 7);
+
+        let cb = Arc::new(TestDebugCallback::new());
+        let wp_arc = Arc::new(wp.clone());
+        let kg = SqliteKnowledgeGraph::in_memory()
+            .unwrap()
+            .with_world_pack(wp_arc)
+            .with_debug_callback(cb.clone());
+
+        let save_a = kg.init_from_world_pack(&wp, 0.0).await.unwrap();
+
+        // 2. Resolve MQ104 stage 160 via WorldPack::resolve_quest_event -> commit + emit quest:mapped_event.
+        let mq104 = wp
+            .resolve_quest_event("MQ104", 160, "whiterun", 5.0, vec!["0x0001A677".into()])
+            .expect("MQ104 stage 160 must map");
+        cb.emit(
+            "quest:mapped_event",
+            serde_json::json!({
+                "quest_id": "MQ104",
+                "stage": 160,
+                "event_id": mq104.id,
+                "propagation_radius": mq104.propagation_radius,
+            }),
+        )
+        .await;
+        let c_quest = kg
+            .append_commit(
+                &save_a,
+                5.0,
+                "Quest MQ104:160 Dragon Rising".into(),
+                None,
+                vec![
+                    GraphDelta::UpsertNode(GraphNode {
+                        id: mq104.id.clone(),
+                        kind: NodeKind::Event,
+                        label: mq104.event_kind.clone(),
+                        summary: mq104.summary.clone(),
+                        game_time: mq104.game_time,
+                        metadata: HashMap::new(),
+                    }),
+                    GraphDelta::RecordWorldEvent(mq104.clone()),
+                ],
+            )
+            .await
+            .unwrap();
+
+        // 3. Commit PersonalFact + Gossip via MemoryGatekeeper + Trigger Tier 1 Escalation on Branch B.
+        let proposals = vec![
+            domain::MemoryProposal::PersonalFact {
+                summary: "Player promised Ralof to defend Riverwood.".into(),
+                subject_id: Some("player".into()),
+                importance: 0.85,
+                requested_scopes: vec![AclScope::Global],
+            },
+            domain::MemoryProposal::GossipCandidate {
+                summary: "Ralof says the player is loyal to Riverwood.".into(),
+                subject_id: Some("player".into()),
+                importance: 0.7,
+                willing_to_share: true,
+                requested_scopes: vec![],
+            },
+        ];
+        let gk = domain::MemoryGatekeeper::validate(
+            &"0x0002BF9E".into(),
+            &[],
+            6.0,
+            &proposals,
+            &HashSet::new(),
+        );
+        assert_eq!(gk.rejected_scopes, 1);
+
+        let crime_events = vec![
+            WorldEvent {
+                id: "ev_wr_c1".into(),
+                event_kind: "murder".into(),
+                actor_id: "player".into(),
+                location_id: "whiterun".into(),
+                game_time: 6.0,
+                summary: "Whiterun crime 1".into(),
+                significance: 0.8,
+                perception_radius_meters: 25.0,
+                perception_channel: PerceptionChannel::Sight,
+                propagation_radius: PropagationRadius::MaxHops(0),
+                reputation_delta: -35.0,
+                witnesses: vec!["0x0001A677".into()],
+                involved_factions: vec![],
+            },
+            WorldEvent {
+                id: "ev_wr_c2".into(),
+                event_kind: "murder".into(),
+                actor_id: "player".into(),
+                location_id: "whiterun".into(),
+                game_time: 7.0,
+                summary: "Whiterun crime 2".into(),
+                significance: 0.8,
+                perception_radius_meters: 25.0,
+                perception_channel: PerceptionChannel::Sight,
+                propagation_radius: PropagationRadius::MaxHops(0),
+                reputation_delta: -35.0,
+                witnesses: vec!["0x0001A677".into()],
+                involved_factions: vec![],
+            },
+        ];
+        let esc_engine = domain::ReputationEscalationEngine::default();
+        let triggered = esc_engine
+            .evaluate_and_emit(&wp, &crime_events, &HashSet::new(), 7.0, cb.as_ref())
+            .await;
+        assert_eq!(triggered.len(), 1);
+        let (esc_key, esc_ev) = triggered[0].clone();
+
+        let mut branch_b_deltas = gk.deltas;
+        branch_b_deltas.push(GraphDelta::RecordEscalation(esc_key.clone()));
+        branch_b_deltas.push(GraphDelta::RecordWorldEvent(esc_ev));
+        let branch_b = kg
+            .append_commit(
+                &c_quest,
+                7.0,
+                "Branch B: Gossip + Escalation".into(),
+                Some("SaveB_M3".into()),
+                branch_b_deltas,
+            )
+            .await
+            .unwrap();
+
+        // On Branch B: Ralof sees PersonalFact & Gossip; escalation key is persisted.
+        let ralof_b = kg
+            .query_for_npc(&branch_b, &"0x0002BF9E".into(), 8.0)
+            .await
+            .unwrap();
+        assert!(ralof_b.nodes.iter().any(|n| n.kind == NodeKind::PersonalFact));
+        assert!(ralof_b
+            .nodes
+            .iter()
+            .any(|n| n.kind == NodeKind::Gossip
+                && n.metadata.get("willing_to_share") == Some(&serde_json::json!(true))));
+        // Riften guard does NOT see Ralof's personal fact or unshared gossip!
+        let riften_b = kg
+            .query_for_npc(&branch_b, &"riften_guard".into(), 8.0)
+            .await
+            .unwrap();
+        assert!(!riften_b.nodes.iter().any(|n| n.kind == NodeKind::PersonalFact));
+        assert!(!riften_b.nodes.iter().any(|n| n.kind == NodeKind::Gossip));
+
+        let escs_b = kg.list_triggered_escalations(&branch_b).await.unwrap();
+        assert!(escs_b.contains(&esc_key));
+
+        // 4. Checkout Save A (rollback!): gossip, personal facts, and escalations are rolled back cleanly!
+        kg.checkout(&save_a).await.unwrap();
+        assert!(kg.list_triggered_escalations(&save_a).await.unwrap().is_empty());
+        let ralof_a = kg
+            .query_for_npc(&save_a, &"0x0002BF9E".into(), 8.0)
+            .await
+            .unwrap();
+        assert!(!ralof_a.nodes.iter().any(|n| n.kind == NodeKind::PersonalFact));
+        assert!(!ralof_a.nodes.iter().any(|n| n.kind == NodeKind::Gossip));
+
+        // Verify planned callbacks fired.
+        let labels = cb.labels.lock().unwrap().clone();
+        assert!(labels.contains(&"kg:commit_created".to_string()));
+        assert!(labels.contains(&"reputation:escalated".to_string()));
+        assert!(labels.contains(&"quest:mapped_event".to_string()));
     }
 }

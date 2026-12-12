@@ -172,6 +172,13 @@ mod tests {
             player_relationship: 10.0,
             capabilities: vec!["give_currency".into(), "send_async_message".into()],
             voice_profile: None,
+            backstory: String::new(),
+            motivations: vec![],
+            values_and_taboos: vec![],
+            speech_style: String::new(),
+            social_links: vec![],
+            knowledge_boundaries: vec![],
+            quest_archetypes: vec![],
         }
     }
 

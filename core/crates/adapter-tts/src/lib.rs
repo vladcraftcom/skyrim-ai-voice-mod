@@ -54,6 +54,13 @@ mod tests {
             player_relationship: 0.0,
             capabilities: vec![],
             voice_profile: None,
+            backstory: String::new(),
+            motivations: vec![],
+            values_and_taboos: vec![],
+            speech_style: String::new(),
+            social_links: vec![],
+            knowledge_boundaries: vec![],
+            quest_archetypes: vec![],
         };
         let profile = tts.resolve_voice_profile(&generic);
         assert_eq!(profile.voice_id, "archetype_nord_male");

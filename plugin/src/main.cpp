@@ -6,6 +6,7 @@
 #include "AudioDeviceManager.h"
 #include "SettingsMenu.h"
 #include "SidecarClient.h"
+#include "WorldEventListener.h"
 #include "RE/C/Calendar.h"
 #include "RE/S/ScriptEventSourceHolder.h"
 #include <fstream>
@@ -99,11 +100,13 @@ SKSEPluginLoad(const LoadInterface* a_skse) {
         return false;
     }
     
-    // Регистрируемся на события активации NPC
+    // Регистрируемся на события активации NPC и полные мировые события (M2-5)
     auto* scriptEventSource = RE::ScriptEventSourceHolder::GetSingleton();
     if (scriptEventSource) {
         scriptEventSource->GetEventSource<RE::TESActivateEvent>()->AddEventSink(DialogueListener::GetSingleton());
         WriteDebugFile("DialogueListener registered for TESActivateEvent");
+        WorldEventListener::GetSingleton()->RegisterAll();
+        WriteDebugFile("WorldEventListener registered (Hit, Death, Combat, Quest, Container, CellLoaded)");
     } else {
         WriteDebugFile("WARNING: Failed to get ScriptEventSourceHolder");
     }

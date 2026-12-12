@@ -304,6 +304,13 @@ mod tests {
                 player_relationship: 10.0,
                 capabilities: vec!["give_currency".into()],
                 voice_profile: None,
+                backstory: String::new(),
+                motivations: vec![],
+                values_and_taboos: vec![],
+                speech_style: String::new(),
+                social_links: vec![],
+                knowledge_boundaries: vec![],
+                quest_archetypes: vec![],
             },
             knowledge: SubgraphView {
                 commit_id: "c1".into(),
@@ -312,6 +319,7 @@ mod tests {
                 nodes: vec![],
                 edges: vec![],
                 grants: vec![],
+                reputation: None,
             },
             scene: SceneContext {
                 location_id: "riverwood".into(),

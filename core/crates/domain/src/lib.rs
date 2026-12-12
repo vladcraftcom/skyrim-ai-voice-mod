@@ -1,18 +1,29 @@
 pub mod error;
+pub mod escalation;
+pub mod memory;
 pub mod model;
 pub mod orchestrator;
 pub mod ports;
 pub mod protocol;
 pub mod rumor;
+pub mod simulation;
 pub mod world_pack;
 
 pub use error::{DomainError, DomainResult};
+pub use escalation::{ReputationEscalationConfig, ReputationEscalationEngine};
+pub use memory::{
+    GatekeeperOutcome, MAX_TURN_RELATIONSHIP_DELTA, MemoryExtractionInput, MemoryExtractorPort,
+    MemoryGatekeeper, MemoryProposal, RuleBasedMemoryExtractor,
+};
 pub use model::*;
-pub use orchestrator::{AgentOrchestrator, PrewarmedContext, TurnOutcome, parse_interact_narration};
+pub use orchestrator::{
+    AgentOrchestrator, BanterOutcome, PrewarmedContext, TurnOutcome, parse_interact_narration,
+};
 pub use ports::*;
 pub use protocol::{Envelope, GameCommand, GameEvent, InputMode};
 pub use rumor::GraphDistancePropagator;
-pub use world_pack::WorldPack;
+pub use simulation::{DefaultWorldSimulationEngine, OFFLINE_EVENT_ARCHETYPES, run_gossip_tick};
+pub use world_pack::{QuestBlastRadiusMapping, WorldPack};
 
 #[cfg(test)]
 mod tests {
@@ -25,9 +36,20 @@ mod tests {
     use uuid::Uuid;
 
     // --- In-memory test double for KnowledgeGraphPort ---
-    #[derive(Default)]
     struct InMemoryKg {
+        world_pack: Arc<WorldPack>,
+        propagator: Arc<dyn PropagationPolicyPort>,
         state: Mutex<KgState>,
+    }
+
+    impl InMemoryKg {
+        fn new(world_pack: Arc<WorldPack>) -> Self {
+            Self {
+                world_pack,
+                propagator: Arc::new(GraphDistancePropagator),
+                state: Mutex::new(KgState::default()),
+            }
+        }
     }
 
     #[derive(Default)]
@@ -95,6 +117,20 @@ mod tests {
                                     }
                                 }
                             }
+                            GraphDelta::AddPendingAftermath(a) => {
+                                mat.aftermath.insert(a.id.clone(), a.clone());
+                            }
+                            GraphDelta::MarkAftermathMaterialized { aftermath_id, .. } => {
+                                if let Some(a) = mat.aftermath.get_mut(aftermath_id) {
+                                    a.materialized = true;
+                                }
+                            }
+                            GraphDelta::UpsertQuest(q) => {
+                                mat.quests.insert(q.id.clone(), q.clone());
+                            }
+                            GraphDelta::RecordEscalation(key) => {
+                                mat.escalations.insert(key.clone());
+                            }
                         }
                     }
                 }
@@ -110,6 +146,9 @@ mod tests {
         npcs: HashMap<EntityId, NpcProfile>,
         grants: Vec<AclGrant>,
         events: Vec<WorldEvent>,
+        aftermath: HashMap<EntityId, PendingWorldAftermath>,
+        quests: HashMap<EntityId, DynamicQuest>,
+        escalations: HashSet<EscalationKey>,
     }
 
     #[async_trait]
@@ -207,6 +246,7 @@ mod tests {
                 nodes: mat.nodes.into_values().collect(),
                 edges: mat.edges,
                 grants: mat.grants,
+                reputation: None,
             })
         }
 
@@ -214,6 +254,7 @@ mod tests {
             &self,
             commit_id: &CommitId,
             npc_id: &EntityId,
+            current_game_time: f64,
         ) -> DomainResult<SubgraphView> {
             let st = self.state.lock().unwrap();
             let mat = st.materialize(commit_id)?;
@@ -224,9 +265,20 @@ mod tests {
                 .ok_or_else(|| DomainError::EntityNotFound(npc_id.clone()))?;
             let factions: HashSet<&str> = npc.factions.iter().map(|s| s.as_str()).collect();
 
-            let visible_grants: Vec<AclGrant> = mat
+            // P-3 + INV-1 + INV-2: read-time evaluation of WorldEvents + 4-layer reputation.
+            let (dynamic_grants, reputation) = self.propagator.evaluate_for_npc(
+                &self.world_pack,
+                &npc,
+                &mat.events,
+                current_game_time,
+            );
+
+            // Exclude WorldEvent IDs from static grants so read-time evaluation is authoritative.
+            let event_ids: HashSet<&str> = mat.events.iter().map(|e| e.id.as_str()).collect();
+            let mut visible_grants: Vec<AclGrant> = mat
                 .grants
                 .into_iter()
+                .filter(|g| !event_ids.contains(g.node_id.as_str()))
                 .filter(|g| match &g.scope {
                     AclScope::Global => true,
                     AclScope::Npc(id) => id == &npc.id,
@@ -234,6 +286,7 @@ mod tests {
                     AclScope::Faction(f) => factions.contains(f.as_str()),
                 })
                 .collect();
+            visible_grants.extend(dynamic_grants);
 
             let visible_ids: HashSet<&str> = visible_grants
                 .iter()
@@ -246,19 +299,53 @@ mod tests {
                 .filter(|n| visible_ids.contains(n.id.as_str()))
                 .collect();
 
+            let mut edges = mat.edges;
+            let blast_edges = self.propagator.compute_blast_radius_edges(
+                &self.world_pack,
+                &mat.events,
+                current_game_time,
+            );
+            edges.extend(
+                blast_edges
+                    .into_iter()
+                    .filter(|e| visible_ids.contains(e.from.as_str())),
+            );
+
             Ok(SubgraphView {
                 commit_id: commit_id.clone(),
                 viewed_as_npc: Some(npc.id.clone()),
                 npc_profile: Some(npc),
                 nodes,
-                edges: mat.edges,
+                edges,
                 grants: visible_grants,
+                reputation: Some(reputation),
             })
         }
 
         async fn list_world_events(&self, commit_id: &CommitId) -> DomainResult<Vec<WorldEvent>> {
             let st = self.state.lock().unwrap();
             Ok(st.materialize(commit_id)?.events)
+        }
+
+        async fn list_pending_aftermath(
+            &self,
+            commit_id: &CommitId,
+        ) -> DomainResult<Vec<PendingWorldAftermath>> {
+            let st = self.state.lock().unwrap();
+            Ok(st.materialize(commit_id)?.aftermath.into_values().collect())
+        }
+
+        async fn list_quests(&self, commit_id: &CommitId) -> DomainResult<Vec<DynamicQuest>> {
+            let st = self.state.lock().unwrap();
+            Ok(st.materialize(commit_id)?.quests.into_values().collect())
+        }
+
+        async fn list_triggered_escalations(
+            &self,
+            commit_id: &CommitId,
+        ) -> DomainResult<HashSet<EscalationKey>> {
+            let st = self.state.lock().unwrap();
+            Ok(st.materialize(commit_id)?.escalations)
         }
 
         async fn get_npc(
@@ -417,11 +504,41 @@ mod tests {
         }
     }
 
+    fn make_npc(
+        id: &str,
+        name: &str,
+        loc: &str,
+        factions: Vec<&str>,
+        rel: f32,
+        caps: Vec<&str>,
+    ) -> NpcProfile {
+        NpcProfile {
+            id: id.into(),
+            name: name.into(),
+            race: "Nord".into(),
+            gender: "Male".into(),
+            current_location: loc.into(),
+            factions: factions.into_iter().map(Into::into).collect(),
+            traits: vec!["loyal".into()],
+            base_lore: format!("{name} from {loc}."),
+            player_relationship: rel,
+            capabilities: caps.into_iter().map(Into::into).collect(),
+            voice_profile: None,
+            backstory: String::new(),
+            motivations: vec![],
+            values_and_taboos: vec![],
+            speech_style: String::new(),
+            social_links: vec![],
+            knowledge_boundaries: vec![],
+            quest_archetypes: vec![],
+        }
+    }
+
     fn sample_skyrim_world() -> WorldPack {
         WorldPack {
             game_id: "skyrim".into(),
             name: "Skyrim Starter".into(),
-            version: "0.1.0".into(),
+            version: "0.2.0".into(),
             locations: vec![
                 Location {
                     id: "whiterun".into(),
@@ -434,9 +551,19 @@ mod tests {
                     tier: SettlementTier::Town,
                 },
                 Location {
+                    id: "helgen".into(),
+                    name: "Helgen".into(),
+                    tier: SettlementTier::Town,
+                },
+                Location {
                     id: "rorikstead".into(),
                     name: "Rorikstead".into(),
                     tier: SettlementTier::RemoteVillage,
+                },
+                Location {
+                    id: "riften".into(),
+                    name: "Riften".into(),
+                    tier: SettlementTier::MajorCity,
                 },
             ],
             roads: vec![
@@ -446,9 +573,19 @@ mod tests {
                     travel_hours: 4.0,
                 },
                 RoadEdge {
+                    from: "riverwood".into(),
+                    to: "helgen".into(),
+                    travel_hours: 3.0,
+                },
+                RoadEdge {
                     from: "whiterun".into(),
                     to: "rorikstead".into(),
                     travel_hours: 12.0,
+                },
+                RoadEdge {
+                    from: "helgen".into(),
+                    to: "riften".into(),
+                    travel_hours: 16.0,
                 },
             ],
             factions: vec![Faction {
@@ -457,32 +594,19 @@ mod tests {
                 internal_spread_hours: 3.0,
             }],
             npcs: vec![
-                NpcProfile {
-                    id: "ralof".into(),
-                    name: "Ralof".into(),
-                    race: "Nord".into(),
-                    gender: "Male".into(),
-                    current_location: "riverwood".into(),
-                    factions: vec!["stormcloaks".into()],
-                    traits: vec!["loyal".into()],
-                    base_lore: "Stormcloak soldier from Riverwood.".into(),
-                    player_relationship: 10.0,
-                    capabilities: vec!["give_currency".into(), "follow_player".into()],
-                    voice_profile: None,
-                },
-                NpcProfile {
-                    id: "rorik_farmer".into(),
-                    name: "Ennis".into(),
-                    race: "Nord".into(),
-                    gender: "Male".into(),
-                    current_location: "rorikstead".into(),
-                    factions: vec![],
-                    traits: vec!["cautious".into()],
-                    base_lore: "Farmer in remote Rorikstead.".into(),
-                    player_relationship: 0.0,
-                    capabilities: vec![],
-                    voice_profile: None,
-                },
+                make_npc(
+                    "ralof",
+                    "Ralof",
+                    "riverwood",
+                    vec!["stormcloaks"],
+                    10.0,
+                    vec!["give_currency", "follow_player"],
+                ),
+                make_npc("gerdur", "Gerdur", "riverwood", vec![], 5.0, vec![]),
+                make_npc("whiterun_guard", "Whiterun Guard", "whiterun", vec![], 0.0, vec![]),
+                make_npc("helgen_guard", "Helgen Guard", "helgen", vec![], 0.0, vec![]),
+                make_npc("rorik_farmer", "Ennis", "rorikstead", vec![], 0.0, vec![]),
+                make_npc("brynjolf", "Brynjolf", "riften", vec![], 0.0, vec![]),
             ],
             global_lore: vec![GraphNode {
                 id: "lore_civil_war".into(),
@@ -493,6 +617,7 @@ mod tests {
                 metadata: HashMap::new(),
             }],
             supported_tools: vec!["give_currency".into(), "follow_player".into()],
+            quest_mappings: vec![],
         }
     }
 
@@ -508,7 +633,11 @@ mod tests {
             game_time: 10.0,
             summary: "Player slew Mirmulnir outside Whiterun.".into(),
             significance: 1.0,
-            witnesses: vec![],
+            perception_radius_meters: 100.0,
+            perception_channel: PerceptionChannel::Sight,
+            propagation_radius: PropagationRadius::Unbounded,
+            reputation_delta: 40.0,
+            witnesses: vec!["whiterun_guard".into()],
             involved_factions: vec![],
         };
 
@@ -533,6 +662,190 @@ mod tests {
     }
 
     #[test]
+    fn inv1_zero_witness_silence_grants_nothing_and_shifts_zero_reputation() {
+        let wp = sample_skyrim_world();
+        let prop = GraphDistancePropagator;
+        let silent_crime = WorldEvent {
+            id: "ev_silent_theft".into(),
+            event_kind: "theft".into(),
+            actor_id: "player".into(),
+            location_id: "whiterun".into(),
+            game_time: 10.0,
+            summary: "Player stole a diamond unseen in Whiterun.".into(),
+            significance: 0.9,
+            perception_radius_meters: 15.0,
+            perception_channel: PerceptionChannel::DetectionOnly,
+            propagation_radius: PropagationRadius::Unbounded,
+            reputation_delta: -50.0,
+            witnesses: vec![], // INV-1: zero witnesses!
+            involved_factions: vec!["stormcloaks".into()],
+        };
+
+        // Even 200 hours later, ZERO grants, ZERO blast_radius edges, ZERO reputation change for ALL NPCs.
+        assert!(prop
+            .compute_new_grants(&wp, &[silent_crime.clone()], &[], 210.0)
+            .is_empty());
+        assert!(prop
+            .compute_blast_radius_edges(&wp, &[silent_crime.clone()], 210.0)
+            .is_empty());
+
+        for npc in &wp.npcs {
+            let (grants, rep) = prop.evaluate_for_npc(&wp, npc, &[silent_crime.clone()], 210.0);
+            assert!(grants.is_empty(), "NPC {} must not know silent crime", npc.id);
+            assert_eq!(rep.personal, npc.player_relationship);
+            assert_eq!(rep.local, 0.0);
+            assert_eq!(rep.global, 0.0);
+            assert!(rep.factions.values().all(|&v| v == 0.0));
+        }
+    }
+
+    #[test]
+    fn p2_max_hops_zero_impacts_whiterun_only_never_leaks_to_helgen_or_riften() {
+        let wp = sample_skyrim_world();
+        let prop = GraphDistancePropagator;
+        let guard_kill = WorldEvent {
+            id: "ev_guard_kill".into(),
+            event_kind: "murder".into(),
+            actor_id: "player".into(),
+            location_id: "whiterun".into(),
+            game_time: 5.0,
+            summary: "Player killed a Whiterun guard in the market.".into(),
+            significance: 0.9,
+            perception_radius_meters: 30.0,
+            perception_channel: PerceptionChannel::Sight,
+            propagation_radius: PropagationRadius::MaxHops(0),
+            reputation_delta: -35.0,
+            witnesses: vec!["whiterun_guard".into()],
+            involved_factions: vec![],
+        };
+
+        let whiterun_npc = wp.npcs.iter().find(|n| n.id == "whiterun_guard").unwrap();
+        let helgen_npc = wp.npcs.iter().find(|n| n.id == "helgen_guard").unwrap();
+        let riften_npc = wp.npcs.iter().find(|n| n.id == "brynjolf").unwrap();
+
+        // Immediately at t=5.0: Whiterun local reputation drops.
+        let (w_grants, w_rep) = prop.evaluate_for_npc(&wp, whiterun_npc, &[guard_kill.clone()], 5.0);
+        assert!(!w_grants.is_empty());
+        assert_eq!(w_rep.local, -35.0);
+        assert_eq!(w_rep.global, 0.0); // Not Unbounded!
+
+        // Even 100 hours later (t=105.0): Helgen and Riften know NOTHING.
+        let (h_grants, h_rep) = prop.evaluate_for_npc(&wp, helgen_npc, &[guard_kill.clone()], 105.0);
+        assert!(h_grants.is_empty());
+        assert_eq!(h_rep.local, 0.0);
+        assert_eq!(h_rep.global, 0.0);
+
+        let (r_grants, r_rep) = prop.evaluate_for_npc(&wp, riften_npc, &[guard_kill.clone()], 105.0);
+        assert!(r_grants.is_empty());
+        assert_eq!(r_rep.local, 0.0);
+        assert_eq!(r_rep.global, 0.0);
+
+        // City-centric blast_radius edge connects ONLY to whiterun!
+        let br_edges: Vec<_> = prop
+            .compute_blast_radius_edges(&wp, &[guard_kill], 105.0)
+            .into_iter()
+            .filter(|e| e.relation == EDGE_BLAST_RADIUS)
+            .collect();
+        assert_eq!(br_edges.len(), 1);
+        assert_eq!(br_edges[0].to, "whiterun");
+    }
+
+    #[test]
+    fn inv2_unbounded_empire_invasion_propagates_and_updates_global_rep_when_heard() {
+        let wp = sample_skyrim_world();
+        let prop = GraphDistancePropagator;
+        let invasion = WorldEvent {
+            id: "ev_empire_invasion".into(),
+            event_kind: "empire_invasion".into(),
+            actor_id: "empire".into(),
+            location_id: "helgen".into(),
+            game_time: 10.0,
+            summary: "Imperial Legion marched through Helgen!".into(),
+            significance: 1.0,
+            perception_radius_meters: 150.0,
+            perception_channel: PerceptionChannel::Sight,
+            propagation_radius: PropagationRadius::Unbounded,
+            reputation_delta: -50.0,
+            witnesses: vec!["helgen_guard".into()],
+            involved_factions: vec![],
+        };
+
+        let helgen_npc = wp.npcs.iter().find(|n| n.id == "helgen_guard").unwrap();
+        let riften_npc = wp.npcs.iter().find(|n| n.id == "brynjolf").unwrap();
+
+        // At t=10.0: Helgen knows immediately; Riften has NOT heard yet (global == 0.0).
+        let (_, h_rep_0) = prop.evaluate_for_npc(&wp, helgen_npc, &[invasion.clone()], 10.0);
+        assert_eq!(h_rep_0.global, -50.0);
+
+        let (r_grants_0, r_rep_0) = prop.evaluate_for_npc(&wp, riften_npc, &[invasion.clone()], 10.0);
+        assert!(r_grants_0.is_empty());
+        assert_eq!(r_rep_0.global, 0.0);
+
+        // At t=40.0 (+30h): wave has reached Riften (16 * 0.75 * 0.7 = 8.4h) -> global rep updates!
+        let (r_grants_30, r_rep_30) = prop.evaluate_for_npc(&wp, riften_npc, &[invasion.clone()], 40.0);
+        assert!(!r_grants_30.is_empty());
+        assert!(r_rep_30.global < 0.0);
+
+        // Settlement-centric blast_radius edges link invasion to ALL 5 settlements (cities + towns + villages).
+        let br_targets: HashSet<_> = prop
+            .compute_blast_radius_edges(&wp, &[invasion], 40.0)
+            .into_iter()
+            .filter(|e| e.relation == EDGE_BLAST_RADIUS)
+            .map(|e| e.to)
+            .collect();
+        assert_eq!(br_targets.len(), 5);
+        assert!(br_targets.contains("helgen"));
+        assert!(br_targets.contains("riverwood"));
+        assert!(br_targets.contains("whiterun"));
+        assert!(br_targets.contains("rorikstead"));
+        assert!(br_targets.contains("riften"));
+    }
+
+    #[test]
+    fn p2_private_dialogue_witnesses_only_visible_exclusively_to_witnesses() {
+        let wp = sample_skyrim_world();
+        let prop = GraphDistancePropagator;
+        let private_talk = WorldEvent {
+            id: "ev_private_chat".into(),
+            event_kind: "dialogue".into(),
+            actor_id: "player".into(),
+            location_id: "riverwood".into(),
+            game_time: 12.0,
+            summary: "Player whispered a secret plan to Ralof.".into(),
+            significance: 0.4,
+            perception_radius_meters: 10.0,
+            perception_channel: PerceptionChannel::Hearing,
+            propagation_radius: PropagationRadius::WitnessesOnly,
+            reputation_delta: 15.0,
+            witnesses: vec!["ralof".into()],
+            involved_factions: vec![],
+        };
+
+        let ralof = wp.npcs.iter().find(|n| n.id == "ralof").unwrap();
+        let gerdur = wp.npcs.iter().find(|n| n.id == "gerdur").unwrap(); // Same town (Riverwood)!
+
+        let (ralof_grants, ralof_rep) =
+            prop.evaluate_for_npc(&wp, ralof, &[private_talk.clone()], 112.0);
+        assert_eq!(ralof_grants.len(), 1);
+        assert_eq!(ralof_grants[0].certainty, 1.0);
+        assert_eq!(ralof_rep.personal, 25.0); // 10.0 base + 15.0
+        assert_eq!(ralof_rep.local, 0.0);
+
+        // Gerdur in the SAME town (Riverwood) knows NOTHING even 100 hours later!
+        let (gerdur_grants, gerdur_rep) =
+            prop.evaluate_for_npc(&wp, gerdur, &[private_talk.clone()], 112.0);
+        assert!(gerdur_grants.is_empty());
+        assert_eq!(gerdur_rep.personal, 5.0);
+        assert_eq!(gerdur_rep.local, 0.0);
+
+        // Zero city blast_radius edges; only 1 witnessed_by edge to ralof.
+        let edges = prop.compute_blast_radius_edges(&wp, &[private_talk], 112.0);
+        assert!(edges.iter().all(|e| e.relation == EDGE_WITNESSED_BY));
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].to, "ralof");
+    }
+
+    #[test]
     fn interact_parser_detects_physical_action_hints() {
         let parsed = parse_interact_narration("I place the Golden Claw on the counter");
         assert_eq!(parsed.verb_hint, "transfer_or_place_item");
@@ -541,7 +854,7 @@ mod tests {
     #[tokio::test]
     async fn full_mocked_pipeline_prewarm_acl_mcp_and_group_no_hivemind() {
         let wp = Arc::new(sample_skyrim_world());
-        let kg = Arc::new(InMemoryKg::default());
+        let kg = Arc::new(InMemoryKg::new(wp.clone()));
         let llm = Arc::new(MockLlm {
             seen_node_counts: Mutex::new(HashMap::new()),
         });
@@ -560,7 +873,7 @@ mod tests {
 
         let root = kg.init_from_world_pack(&wp, 0.0).await.unwrap();
 
-        // Record a dragon event at Whiterun at t=10h.
+        // Record a witnessed dragon event at Whiterun at t=10h.
         let c1 = orch
             .record_world_event(
                 &root,
@@ -572,7 +885,11 @@ mod tests {
                     game_time: 10.0,
                     summary: "Dragon slain at Whiterun!".into(),
                     significance: 1.0,
-                    witnesses: vec![],
+                    perception_radius_meters: 100.0,
+                    perception_channel: PerceptionChannel::Sight,
+                    propagation_radius: PropagationRadius::Unbounded,
+                    reputation_delta: 40.0,
+                    witnesses: vec!["whiterun_guard".into()],
                     involved_factions: vec!["stormcloaks".into()],
                 },
             )
@@ -593,12 +910,15 @@ mod tests {
             nearby_items: vec!["Golden Claw".into()],
         };
 
-        // Pre-warm dialogue for Ralof.
+        // Pre-warm dialogue for Ralof (evaluates 4-layer reputation + emits reputation:evaluated).
         let prewarm = orch
             .prewarm_dialogue(&c2, &"ralof".into(), &scene)
             .await
             .unwrap();
         assert_eq!(prewarm.eligible_tools.len(), 2);
+        let rep = prewarm.knowledge.reputation.as_ref().unwrap();
+        assert!(rep.local > 0.0);
+        assert!(rep.global > 0.0);
 
         // Interact turn with Ralof -> uses prewarm, triggers MCP give_currency, updates relationship & summary.
         let out = orch
@@ -632,10 +952,202 @@ mod tests {
         assert!(counts["ralof"] > counts["rorik_farmer"]);
         assert_eq!(counts["rorik_farmer"], 1); // Only global lore_civil_war!
 
-        // Verify planned callbacks fired in sequence.
+        // Verify planned callbacks fired in sequence (including M2 reputation:evaluated).
         let labels = cb.recorded.lock().unwrap().clone();
         assert!(labels.contains(&"rumor:propagated".to_string()));
+        assert!(labels.contains(&"reputation:evaluated".to_string()));
         assert!(labels.contains(&"pipeline:prewarm_ready".to_string()));
         assert!(labels.contains(&"mcp:action_dispatched".to_string()));
+    }
+
+    #[tokio::test]
+    async fn p4_memory_gatekeeper_enforces_hard_acl_ceiling_clamp_and_dedup() {
+        let cb = EnvDebugCallback::new();
+        let extractor = RuleBasedMemoryExtractor;
+        let input = MemoryExtractionInput {
+            npc_id: "ralof".into(),
+            npc_name: "Ralof".into(),
+            speaker_text: "I promise to protect Riverwood!".into(),
+            npc_reply: "I'll hold you to that, friend.".into(),
+            scene: SceneContext {
+                location_id: "riverwood".into(),
+                weather: Some("Clear".into()),
+                game_time_hours: 15.0,
+                player_activity: None,
+                npc_activity: None,
+                nearby_npcs: vec!["gerdur".into()],
+                nearby_items: vec![],
+            },
+            game_time: 15.0,
+        };
+        let mut proposals = extractor.extract(&input).await.unwrap();
+        assert!(proposals.len() >= 3);
+
+        // Adversarial/buggy LLM tries to leak a secret globally, grant to distant NPC, and shift rep by +99.
+        proposals.push(MemoryProposal::PersonalFact {
+            summary: "Ralof suspects the player is secretly a Thalmor spy.".into(),
+            subject_id: Some("player".into()),
+            importance: 0.9,
+            requested_scopes: vec![
+                AclScope::Global,
+                AclScope::Location("whiterun".into()),
+                AclScope::Faction("stormcloaks".into()),
+                AclScope::Npc("brynjolf".into()), // NOT a physical witness!
+            ],
+        });
+        proposals.push(MemoryProposal::RelationshipShift {
+            delta: 99.0,
+            reason: "Hallucinated devotion".into(),
+            add_trait: None,
+        });
+        // Duplicate of the promise summary (different casing/whitespace)
+        proposals.push(MemoryProposal::PersonalFact {
+            summary: "  player made a promise to ralof: \"i promise to protect riverwood!\"  ".into(),
+            subject_id: Some("player".into()),
+            importance: 0.8,
+            requested_scopes: vec![],
+        });
+
+        let existing = HashSet::new();
+        let outcome = MemoryGatekeeper::validate_and_emit(
+            &"ralof".into(),
+            &["gerdur".into()],
+            15.0,
+            &proposals,
+            &existing,
+            &cb,
+        )
+        .await;
+
+        // All 4 unauthorized scopes rejected!
+        assert_eq!(outcome.rejected_scopes, 4);
+        // 1 duplicate dropped!
+        assert_eq!(outcome.deduplicated_count, 1);
+        // +99.0 shift clamped to +10.0!
+        assert_eq!(outcome.clamped_shifts, 1);
+
+        // Verify EVERY GrantAcl in deltas is strictly Npc("ralof") or Npc("gerdur").
+        for d in &outcome.deltas {
+            if let GraphDelta::GrantAcl(g) = d {
+                match &g.scope {
+                    AclScope::Npc(id) => assert!(id == "ralof" || id == "gerdur"),
+                    other => panic!("Gatekeeper leaked unauthorized scope: {other:?}"),
+                }
+            }
+            if let GraphDelta::UpdateRelationship(r) = d {
+                assert!(r.delta.abs() <= MAX_TURN_RELATIONSHIP_DELTA);
+            }
+        }
+
+        let labels = cb.recorded.lock().unwrap().clone();
+        assert!(labels.contains(&"memory:proposed".to_string()));
+        assert!(labels.contains(&"memory:committed".to_string()));
+    }
+
+    #[tokio::test]
+    async fn m3_reputation_threshold_escalation_overflows_local_crimes_idempotently() {
+        let wp = sample_skyrim_world();
+        let cb = EnvDebugCallback::new();
+        let engine = ReputationEscalationEngine::default();
+        let prop = GraphDistancePropagator;
+
+        // 2 local MaxHops(0) crimes in Whiterun (-35 each => -70 total, crosses Tier 1 >= 60).
+        let mut events = vec![
+            WorldEvent {
+                id: "ev_crime_1".into(),
+                event_kind: "murder".into(),
+                actor_id: "player".into(),
+                location_id: "whiterun".into(),
+                game_time: 10.0,
+                summary: "Crime 1 in Whiterun".into(),
+                significance: 0.8,
+                perception_radius_meters: 25.0,
+                perception_channel: PerceptionChannel::Sight,
+                propagation_radius: PropagationRadius::MaxHops(0),
+                reputation_delta: -35.0,
+                witnesses: vec!["whiterun_guard".into()],
+                involved_factions: vec![],
+            },
+            WorldEvent {
+                id: "ev_crime_2".into(),
+                event_kind: "murder".into(),
+                actor_id: "player".into(),
+                location_id: "whiterun".into(),
+                game_time: 11.0,
+                summary: "Crime 2 in Whiterun".into(),
+                significance: 0.8,
+                perception_radius_meters: 25.0,
+                perception_channel: PerceptionChannel::Sight,
+                propagation_radius: PropagationRadius::MaxHops(0),
+                reputation_delta: -35.0,
+                witnesses: vec!["whiterun_guard".into()],
+                involved_factions: vec![],
+            },
+        ];
+
+        let mut triggered = HashSet::new();
+        let escalations = engine
+            .evaluate_and_emit(&wp, &events, &triggered, 11.0, &cb)
+            .await;
+        assert_eq!(escalations.len(), 1);
+        let (key1, esc_ev1) = &escalations[0];
+        assert_eq!(key1.location_id, "whiterun");
+        assert_eq!(key1.tier, 1);
+        assert!(!key1.positive);
+        assert_eq!(esc_ev1.propagation_radius, PropagationRadius::MaxHops(2));
+        triggered.insert(key1.clone());
+        events.push(esc_ev1.clone());
+
+        // Re-running with same state is strictly idempotent (0 new escalations).
+        let repeat = engine
+            .evaluate_and_emit(&wp, &events, &triggered, 12.0, &cb)
+            .await;
+        assert!(repeat.is_empty());
+
+        // Verify the synthetic Tier 1 MaxHops(2) event reaches Riverwood & Helgen over time!
+        let helgen_npc = wp.npcs.iter().find(|n| n.id == "helgen_guard").unwrap();
+        let (h_grants, h_rep) = prop.evaluate_for_npc(&wp, helgen_npc, &events, 30.0);
+        assert!(h_grants.iter().any(|g| g.node_id == esc_ev1.id));
+        assert!(h_rep.local < 0.0);
+
+        let labels = cb.recorded.lock().unwrap().clone();
+        assert!(labels.contains(&"reputation:escalated".to_string()));
+    }
+
+    #[test]
+    fn m3_quest_blast_radius_mapping_resolves_macro_event_and_spreads() {
+        let mut wp = sample_skyrim_world();
+        wp.quest_mappings.push(QuestBlastRadiusMapping {
+            quest_id: "MQ104".into(),
+            stage: 160,
+            event_kind: "dragon_rising".into(),
+            summary_template: "The Dragonborn slew Mirmulnir outside {location}!".into(),
+            origin_location_id: Some("whiterun".into()),
+            propagation_radius: PropagationRadius::Unbounded,
+            involved_factions: vec!["stormcloaks".into()],
+            reputation_delta: 45.0,
+            significance: 1.0,
+        });
+        wp.validate().unwrap();
+
+        let ev = wp
+            .resolve_quest_event("MQ104", 160, "riverwood", 20.0, vec![])
+            .expect("MQ104 stage 160 must resolve");
+        assert_eq!(ev.location_id, "whiterun");
+        assert_eq!(ev.propagation_radius, PropagationRadius::Unbounded);
+        assert!(!ev.witnesses.is_empty());
+        assert!(ev.summary.contains("Mirmulnir"));
+
+        // Unknown stage returns None.
+        assert!(wp
+            .resolve_quest_event("MQ104", 999, "whiterun", 20.0, vec![])
+            .is_none());
+
+        // Propagates to distant Riften over time via GraphDistancePropagator.
+        let prop = GraphDistancePropagator;
+        let riften_npc = wp.npcs.iter().find(|n| n.id == "brynjolf").unwrap();
+        let (grants, rep) = prop.evaluate_for_npc(&wp, riften_npc, &[ev], 60.0);
+        assert!(!grants.is_empty());
+        assert!(rep.global > 0.0);
     }
 }

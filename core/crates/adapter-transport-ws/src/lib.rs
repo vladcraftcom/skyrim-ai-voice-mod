@@ -8,7 +8,9 @@ use axum::{Json, Router};
 use chrono::Utc;
 use domain::{
     AclGrant, AclScope, AgentOrchestrator, CommitId, DebugCallbackPort, DomainError, DomainResult,
-    Envelope, GameCommand, GameEvent, GraphDelta, KnowledgeGraphPort, NpcProfile, WorldPack,
+    Envelope, GameCommand, GameEvent, GraphDelta, GraphNode, KnowledgeGraphPort,
+    MemoryExtractionInput, NodeKind, NpcProfile, PerceptionChannel, PropagationRadius,
+    ReputationEscalationEngine, WorldEvent, WorldPack,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -80,6 +82,7 @@ pub struct SidecarRuntime {
     pub debug_cb: Arc<dyn DebugCallbackPort>,
     journal: Mutex<Vec<SessionJournalEntry>>,
     events_tx: broadcast::Sender<SessionJournalEntry>,
+    current_game_time: Mutex<f64>,
     pub debug_gate: Arc<DebugGateState>,
 }
 
@@ -101,7 +104,20 @@ impl SidecarRuntime {
             debug_cb,
             journal: Mutex::new(Vec::new()),
             events_tx,
+            current_game_time: Mutex::new(0.0),
             debug_gate: Arc::new(DebugGateState::new(debug_token, step_debug)),
+        }
+    }
+
+    pub fn current_game_time(&self) -> f64 {
+        *self.current_game_time.lock().unwrap()
+    }
+
+    fn bump_game_time(&self, t: f64) {
+        if let Ok(mut cur) = self.current_game_time.lock()
+            && t > *cur
+        {
+            *cur = t;
         }
     }
 
@@ -149,6 +165,67 @@ impl SidecarRuntime {
         self.kg
             .init_from_world_pack(&self.world_pack, game_time)
             .await
+    }
+
+    async fn check_and_commit_escalations(
+        &self,
+        head: &CommitId,
+        game_time: f64,
+    ) -> DomainResult<CommitId> {
+        let events = self.kg.list_world_events(head).await?;
+        let already = self.kg.list_triggered_escalations(head).await?;
+        let engine = ReputationEscalationEngine::default();
+        let triggered = engine
+            .evaluate_and_emit(
+                &self.world_pack,
+                &events,
+                &already,
+                game_time,
+                self.debug_cb.as_ref(),
+            )
+            .await;
+        if triggered.is_empty() {
+            return Ok(head.clone());
+        }
+        let mut deltas = Vec::new();
+        let mut summaries = Vec::new();
+        for (key, ev) in triggered {
+            summaries.push(ev.summary.clone());
+            deltas.push(GraphDelta::RecordEscalation(key));
+            deltas.push(GraphDelta::UpsertNode(GraphNode {
+                id: ev.id.clone(),
+                kind: NodeKind::Event,
+                label: ev.event_kind.clone(),
+                summary: ev.summary.clone(),
+                game_time: ev.game_time,
+                metadata: std::collections::HashMap::from([
+                    ("location_id".into(), serde_json::json!(ev.location_id)),
+                    ("escalated".into(), serde_json::json!(true)),
+                    (
+                        "propagation_radius".into(),
+                        serde_json::json!(ev.propagation_radius),
+                    ),
+                ]),
+            }));
+            deltas.push(GraphDelta::RecordWorldEvent(ev));
+        }
+        let next = self
+            .kg
+            .append_commit(
+                head,
+                game_time,
+                format!("Reputation Escalation ({})", summaries.len()),
+                None,
+                deltas,
+            )
+            .await?;
+        self.record_journal(
+            Some(next.clone()),
+            "reputation_escalated",
+            summaries.join(" | "),
+            serde_json::json!({ "summaries": summaries }),
+        );
+        Ok(next)
     }
 
     /// Processes a single normalized `GameEvent` through the real Domain Core and returns outbound `GameCommand`s.
@@ -257,6 +334,13 @@ impl SidecarRuntime {
                         player_relationship: 0.0,
                         capabilities: vec!["give_item".into(), "drop_item".into(), "sit".into()],
                         voice_profile: None,
+                        backstory: String::new(),
+                        motivations: vec![],
+                        values_and_taboos: vec![],
+                        speech_style: String::new(),
+                        social_links: vec![],
+                        knowledge_boundaries: vec![],
+                        quest_archetypes: vec![],
                     };
                     head = self
                         .kg
@@ -308,16 +392,20 @@ impl SidecarRuntime {
                 }])
             }
             GameEvent::WorldEventOccurred(ev) => {
+                self.bump_game_time(ev.game_time);
                 let head = self.ensure_head(ev.game_time).await?;
+                let game_time = ev.game_time;
                 let summary = format!("WorldEvent: {} @ {} — {}", ev.event_kind, ev.location_id, ev.summary);
                 let payload = serde_json::to_value(&ev).unwrap_or_default();
                 let next = self.orchestrator.record_world_event(&head, ev).await?;
-                self.record_journal(Some(next), "world_event", summary, payload);
+                self.record_journal(Some(next.clone()), "world_event", summary, payload);
+                let _ = self.check_and_commit_escalations(&next, game_time).await?;
                 Ok(Vec::new())
             }
             GameEvent::GameTimeAdvanced {
                 new_game_time_hours,
             } => {
+                self.bump_game_time(new_game_time_hours);
                 let head = self.ensure_head(new_game_time_hours).await?;
                 let (next, grants) = self
                     .orchestrator
@@ -342,6 +430,7 @@ impl SidecarRuntime {
                 mode,
                 scene,
             } => {
+                self.bump_game_time(scene.game_time_hours);
                 let head = self.ensure_head(scene.game_time_hours).await?;
                 let out = self
                     .orchestrator
@@ -353,7 +442,322 @@ impl SidecarRuntime {
                     format!("[{:?}] Player -> {}: {} | Reply: {}", mode, npc_id, text, out.reply_text),
                     serde_json::to_value(&out).unwrap_or_default(),
                 );
+                // P-4 Tier 2 Scribe + Gatekeeper (personal facts, clamped drift, gossip candidates).
+                let npc_name = self
+                    .kg
+                    .get_npc(&out.new_commit_id, &npc_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|n| n.name)
+                    .unwrap_or_else(|| npc_id.clone());
+                let scribe_in = MemoryExtractionInput {
+                    npc_id: npc_id.clone(),
+                    npc_name,
+                    speaker_text: text,
+                    npc_reply: out.reply_text.clone(),
+                    scene: scene.clone(),
+                    game_time: scene.game_time_hours,
+                };
+                if let Ok((scribe_commit, gk)) = self
+                    .orchestrator
+                    .run_memory_scribe(&out.new_commit_id, &scribe_in)
+                    .await
+                    && gk.accepted_proposals > 0
+                {
+                    self.record_journal(
+                        Some(scribe_commit),
+                        "memory_committed",
+                        format!(
+                            "Scribe committed {} proposals ({} deltas) for {}",
+                            gk.accepted_proposals,
+                            gk.deltas.len(),
+                            npc_id
+                        ),
+                        serde_json::json!({
+                            "npc_id": npc_id,
+                            "accepted": gk.accepted_proposals,
+                            "rejected_scopes": gk.rejected_scopes,
+                            "clamped_shifts": gk.clamped_shifts,
+                        }),
+                    );
+                }
                 Ok(out.commands)
+            }
+            GameEvent::LocationEntered {
+                location_id,
+                game_time_hours,
+            } => {
+                self.bump_game_time(game_time_hours);
+                let head = self.ensure_head(game_time_hours).await?;
+                let (next, cmds) = self
+                    .orchestrator
+                    .handle_location_entered(&head, &location_id, game_time_hours)
+                    .await?;
+                if !cmds.is_empty() {
+                    self.record_journal(
+                        Some(next),
+                        "aftermath_materialized",
+                        format!("Entered {location_id}: materialized {} aftermath(s)", cmds.len()),
+                        serde_json::to_value(&cmds).unwrap_or_default(),
+                    );
+                }
+                Ok(cmds)
+            }
+            GameEvent::SimulationTick {
+                player_location,
+                game_time_hours,
+                seed,
+            } => {
+                self.bump_game_time(game_time_hours);
+                let head = self.ensure_head(game_time_hours).await?;
+                match self
+                    .orchestrator
+                    .run_offline_simulation_tick(&head, &player_location, game_time_hours, seed)
+                    .await?
+                {
+                    Some((next, outcome, cmds)) => {
+                        self.record_journal(
+                            Some(next),
+                            "offline_sim",
+                            format!(
+                                "OfflineSim: {} @ {} ({})",
+                                outcome.event.event_kind,
+                                outcome.event.location_id,
+                                outcome
+                                    .quest
+                                    .as_ref()
+                                    .map(|q| q.title.as_str())
+                                    .unwrap_or("no quest")
+                            ),
+                            serde_json::to_value(&outcome).unwrap_or_default(),
+                        );
+                        Ok(cmds)
+                    }
+                    None => Ok(Vec::new()),
+                }
+            }
+            GameEvent::CombatHit {
+                attacker_id,
+                target_id,
+                location_id,
+                game_time_hours,
+                witnesses,
+            } => {
+                self.bump_game_time(game_time_hours);
+                let head = self.ensure_head(game_time_hours).await?;
+                let ev = WorldEvent {
+                    id: format!("ev_hit_{}", Uuid::new_v4().simple()),
+                    event_kind: "combat_hit".into(),
+                    actor_id: attacker_id,
+                    location_id: location_id.clone(),
+                    game_time: game_time_hours,
+                    summary: format!("Player struck {target_id} in {location_id}."),
+                    significance: 0.45,
+                    perception_radius_meters: 25.0,
+                    perception_channel: PerceptionChannel::Sight,
+                    propagation_radius: PropagationRadius::MaxHops(0),
+                    reputation_delta: -10.0,
+                    witnesses,
+                    involved_factions: vec![],
+                };
+                let next = self.orchestrator.record_world_event(&head, ev.clone()).await?;
+                self.record_journal(
+                    Some(next.clone()),
+                    "combat_hit",
+                    ev.summary.clone(),
+                    serde_json::to_value(&ev).unwrap_or_default(),
+                );
+                let _ = self.check_and_commit_escalations(&next, game_time_hours).await?;
+                Ok(Vec::new())
+            }
+            GameEvent::ActorDeath {
+                killer_id,
+                victim_id,
+                victim_name,
+                location_id,
+                game_time_hours,
+                witnesses,
+            } => {
+                self.bump_game_time(game_time_hours);
+                let head = self.ensure_head(game_time_hours).await?;
+                let ev = WorldEvent {
+                    id: format!("ev_death_{}", Uuid::new_v4().simple()),
+                    event_kind: "actor_death".into(),
+                    actor_id: killer_id,
+                    location_id: location_id.clone(),
+                    game_time: game_time_hours,
+                    summary: format!("{victim_name} ({victim_id}) was slain in {location_id}."),
+                    significance: 0.85,
+                    perception_radius_meters: 30.0,
+                    perception_channel: PerceptionChannel::Sight,
+                    propagation_radius: PropagationRadius::MaxHops(1),
+                    reputation_delta: -35.0,
+                    witnesses,
+                    involved_factions: vec![],
+                };
+                let next = self.orchestrator.record_world_event(&head, ev.clone()).await?;
+                self.record_journal(
+                    Some(next.clone()),
+                    "actor_death",
+                    ev.summary.clone(),
+                    serde_json::to_value(&ev).unwrap_or_default(),
+                );
+                let _ = self.check_and_commit_escalations(&next, game_time_hours).await?;
+                Ok(Vec::new())
+            }
+            GameEvent::CrimeDetected {
+                actor_id,
+                crime_kind,
+                location_id,
+                game_time_hours,
+                witnesses,
+                reputation_delta,
+            } => {
+                self.bump_game_time(game_time_hours);
+                let head = self.ensure_head(game_time_hours).await?;
+                let rep = if reputation_delta.abs() > f32::EPSILON {
+                    reputation_delta
+                } else {
+                    -25.0
+                };
+                let ev = WorldEvent {
+                    id: format!("ev_crime_{}", Uuid::new_v4().simple()),
+                    event_kind: crime_kind.clone(),
+                    actor_id,
+                    location_id: location_id.clone(),
+                    game_time: game_time_hours,
+                    summary: format!("Crime ({crime_kind}) committed in {location_id}."),
+                    significance: 0.6,
+                    perception_radius_meters: 15.0,
+                    perception_channel: PerceptionChannel::DetectionOnly,
+                    propagation_radius: PropagationRadius::MaxHops(0),
+                    reputation_delta: rep,
+                    witnesses,
+                    involved_factions: vec![],
+                };
+                let next = self.orchestrator.record_world_event(&head, ev.clone()).await?;
+                self.record_journal(
+                    Some(next.clone()),
+                    "crime_detected",
+                    ev.summary.clone(),
+                    serde_json::to_value(&ev).unwrap_or_default(),
+                );
+                let _ = self.check_and_commit_escalations(&next, game_time_hours).await?;
+                Ok(Vec::new())
+            }
+            GameEvent::QuestStageChanged {
+                quest_id,
+                stage,
+                location_id,
+                game_time_hours,
+                summary,
+                witnesses,
+            } => {
+                self.bump_game_time(game_time_hours);
+                let head = self.ensure_head(game_time_hours).await?;
+                let (ev, mapped) = match self.world_pack.resolve_quest_event(
+                    &quest_id,
+                    stage,
+                    &location_id,
+                    game_time_hours,
+                    witnesses.clone(),
+                ) {
+                    Some(mapped_ev) => {
+                        self.debug_cb
+                            .emit(
+                                "quest:mapped_event",
+                                serde_json::json!({
+                                    "quest_id": quest_id,
+                                    "stage": stage,
+                                    "event_id": mapped_ev.id,
+                                    "location_id": mapped_ev.location_id,
+                                    "propagation_radius": mapped_ev.propagation_radius,
+                                    "reputation_delta": mapped_ev.reputation_delta,
+                                }),
+                            )
+                            .await;
+                        (mapped_ev, true)
+                    }
+                    None => (
+                        WorldEvent {
+                            id: format!("ev_quest_{quest_id}_{stage}"),
+                            event_kind: "quest_stage".into(),
+                            actor_id: "player".into(),
+                            location_id,
+                            game_time: game_time_hours,
+                            summary,
+                            significance: 0.75,
+                            perception_radius_meters: 40.0,
+                            perception_channel: PerceptionChannel::Sight,
+                            propagation_radius: PropagationRadius::MaxHops(2),
+                            reputation_delta: 15.0,
+                            witnesses,
+                            involved_factions: vec![],
+                        },
+                        false,
+                    ),
+                };
+                let next = self.orchestrator.record_world_event(&head, ev.clone()).await?;
+                self.record_journal(
+                    Some(next.clone()),
+                    if mapped { "quest_mapped" } else { "quest_stage" },
+                    ev.summary.clone(),
+                    serde_json::to_value(&ev).unwrap_or_default(),
+                );
+                let _ = self.check_and_commit_escalations(&next, game_time_hours).await?;
+                Ok(Vec::new())
+            }
+            GameEvent::RadiantBanterTriggered {
+                npc_a,
+                npc_b,
+                location_id,
+                game_time_hours,
+                witnesses,
+            } => {
+                self.bump_game_time(game_time_hours);
+                let head = self.ensure_head(game_time_hours).await?;
+                let banter = self
+                    .orchestrator
+                    .handle_radiant_banter(
+                        &head,
+                        &npc_a,
+                        &npc_b,
+                        &location_id,
+                        &witnesses,
+                        game_time_hours,
+                    )
+                    .await?;
+                self.record_journal(
+                    Some(banter.new_commit_id.clone()),
+                    "radiant_banter",
+                    format!(
+                        "Banter {} <-> {} @ {} (shared {} gossip)",
+                        npc_a, npc_b, location_id, banter.shared_gossip_count
+                    ),
+                    serde_json::to_value(&banter).unwrap_or_default(),
+                );
+                Ok(banter.commands)
+            }
+            GameEvent::SocialGossipTick { game_time_hours } => {
+                self.bump_game_time(game_time_hours);
+                let head = self.ensure_head(game_time_hours).await?;
+                let (next, grants) = self
+                    .orchestrator
+                    .run_social_gossip_tick(&head, game_time_hours)
+                    .await?;
+                if !grants.is_empty() {
+                    self.record_journal(
+                        Some(next),
+                        "social_gossip",
+                        format!(
+                            "Offline social gossip spread: {} new NPC grants",
+                            grants.len()
+                        ),
+                        serde_json::to_value(&grants).unwrap_or_default(),
+                    );
+                }
+                Ok(Vec::new())
             }
         }
     }
@@ -644,6 +1048,10 @@ mod tests {
             game_time: 2.0,
             summary: "Dragon defeated near Riverwood.".into(),
             significance: 1.0,
+            perception_radius_meters: 100.0,
+            perception_channel: PerceptionChannel::Sight,
+            propagation_radius: PropagationRadius::Unbounded,
+            reputation_delta: 40.0,
             witnesses: vec!["0x0002BF9E".into()],
             involved_factions: vec![],
         })))

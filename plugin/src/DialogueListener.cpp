@@ -1,5 +1,6 @@
 #include "DialogueListener.h"
 #include "SidecarClient.h"
+#include "WitnessResolver.h"
 #include "SKSE/API.h"
 #include "SKSE/Logger.h"
 #include "RE/C/Calendar.h"
@@ -168,15 +169,12 @@ void DialogueListener::HandleDialogueWithNPC(RE::Actor* npc, const std::string& 
         console->Print(ss.str().c_str());
     }
 
-    // Отправляем событие в Rust sidecar по WebSocket (асинхронно, не блокируя игру)
-    std::stringstream formIdHex;
-    formIdHex << "0x" << std::hex << std::uppercase << std::setfill('0') << std::setw(8) << formID;
-
-    std::string locationId = "whiterun";
-    if (auto* cell = npc->GetParentCell()) {
-        if (const char* cellName = cell->GetName(); cellName && cellName[0] != '\0') {
-            locationId = cellName;
-        }
+    // Отправляем событие в Rust sidecar по WebSocket с ~10м свидетелями разговора (INV-1 / P-2)
+    std::string formIdHex = WitnessResolver::FormatFormId(formID);
+    std::string locationId = WitnessResolver::ResolveLocationId(npc);
+    auto nearbyWitnesses = WitnessResolver::ResolveWitnesses(npc, 10.0f, WitnessChannel::Hearing);
+    if (std::find(nearbyWitnesses.begin(), nearbyWitnesses.end(), formIdHex) == nearbyWitnesses.end()) {
+        nearbyWitnesses.push_back(formIdHex);
     }
     double gameHours = 0.0;
     if (auto* cal = RE::Calendar::GetSingleton()) {
@@ -186,8 +184,8 @@ void DialogueListener::HandleDialogueWithNPC(RE::Actor* npc, const std::string& 
     auto* sidecar = SidecarClient::GetSingleton();
     sidecar->SendGameTimeAdvanced(gameHours);
     if (eventType == "Dialogue started") {
-        sidecar->SendDialogueStarted(formIdHex.str(), npcName, locationId, gameHours);
+        sidecar->SendDialogueStarted(formIdHex, npcName, locationId, gameHours, nearbyWitnesses);
     } else {
-        sidecar->SendNpcActivated(formIdHex.str(), npcName, locationId, gameHours);
+        sidecar->SendNpcActivated(formIdHex, npcName, locationId, gameHours, nearbyWitnesses);
     }
 }

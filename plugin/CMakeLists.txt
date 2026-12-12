@@ -102,6 +102,8 @@ set(SOURCES
     src/AudioDeviceManager.cpp
     src/SettingsMenu.cpp
     src/SidecarClient.cpp
+    src/WitnessResolver.cpp
+    src/WorldEventListener.cpp
 )
 
 set(HEADERS
@@ -113,6 +115,8 @@ set(HEADERS
     src/AudioDeviceManager.h
     src/SettingsMenu.h
     src/SidecarClient.h
+    src/WitnessResolver.h
+    src/WorldEventListener.h
 )
 
 # Создаём плагин

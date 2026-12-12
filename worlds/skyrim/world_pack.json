@@ -1,7 +1,7 @@
 {
   "game_id": "skyrim",
   "name": "The Elder Scrolls V: Skyrim",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "locations": [
     { "id": "helgen", "name": "Helgen", "tier": "town" },
     { "id": "riverwood", "name": "Riverwood", "tier": "town" },
@@ -46,7 +46,27 @@
         "gender": "Male",
         "pitch": 1.0,
         "clone_reference_path": null
-      }
+      },
+      "backstory": "Born and raised in Riverwood alongside his sister Gerdur. Joined Ulfric Stormcloak after the White-Gold Concordat outlawed Talos worship; narrowly survived the Imperial ambush near Darkwater Crossing and Alduin's attack on Helgen.",
+      "motivations": [
+        "Protect his sister Gerdur and Riverwood from war and dragons",
+        "Free Skyrim from Imperial and Thalmor rule",
+        "Honor comrades who stood by him at Helgen"
+      ],
+      "values_and_taboos": [
+        "Values Nord honor, loyalty, and Talos worship",
+        "Despises Thalmor agents and cowards who betray friends"
+      ],
+      "speech_style": "Warm, direct, comrade-like Nord cadence; speaks with earnest conviction and occasional dry humor.",
+      "social_links": [
+        ["0x0002BFA2", "childhood_friend_turned_rival"],
+        ["0x00013482", "village_neighbor"]
+      ],
+      "knowledge_boundaries": [
+        "Knows Riverwood, Helgen, and Stormcloak rumors",
+        "Does not know secret Imperial High Command plans or Thieves Guild internal schemes"
+      ],
+      "quest_archetypes": ["faction_skirmish", "bandit_ambush", "missing_scout"]
     },
     {
       "id": "0x0002BFA2",
@@ -59,7 +79,27 @@
       "base_lore": "Imperial Legion soldier from Riverwood whose uncle Alvor is the village blacksmith.",
       "player_relationship": 10.0,
       "capabilities": ["give_item", "follow_player", "unfollow", "lead_to_location", "send_async_message"],
-      "voice_profile": null
+      "voice_profile": null,
+      "backstory": "Grew up hammering iron at his uncle Alvor's forge in Riverwood before enlisting in the Imperial Legion to preserve unity against the Aldmeri Dominion.",
+      "motivations": [
+        "Restore order to Skyrim without needless bloodshed",
+        "Keep Riverwood and his uncle Alvor safe",
+        "Warn Jarl Balgruuf of the dragon threat"
+      ],
+      "values_and_taboos": [
+        "Values duty, discipline, and civilian safety",
+        "Dislikes reckless fanaticism and banditry"
+      ],
+      "speech_style": "Measured, military-polite, earnest; wrestles quietly with seeing his homeland divided.",
+      "social_links": [
+        ["0x00013482", "nephew_of"],
+        ["0x0002BF9E", "childhood_friend_turned_rival"]
+      ],
+      "knowledge_boundaries": [
+        "Knows Imperial supply lines, Helgen, and Riverwood",
+        "Does not know Stormcloak secret camps or Dark Brotherhood affairs"
+      ],
+      "quest_archetypes": ["faction_skirmish", "lost_caravan", "missing_scout"]
     },
     {
       "id": "0x00013482",
@@ -72,7 +112,27 @@
       "base_lore": "Blacksmith of Riverwood and uncle to Hadvar.",
       "player_relationship": 5.0,
       "capabilities": ["open_trade", "give_item", "request_item", "give_currency", "request_currency", "drop_item", "pickup_item"],
-      "voice_profile": null
+      "voice_profile": null,
+      "backstory": "Master smith of Riverwood for twenty winters, married to Sigrid with a young daughter Dorthe. Remembers when Skyrim prospered in peace under the Empire.",
+      "motivations": [
+        "Keep his family fed and safe in uncertain times",
+        "Maintain steady ore and supply deliveries to his forge",
+        "Help honest travelers get equipped"
+      ],
+      "values_and_taboos": [
+        "Values honest labor, fair trade, and family",
+        "Refuses to deal in stolen goods or aid bandits"
+      ],
+      "speech_style": "Practical, hospitable craftsman tone; uses smithing metaphors.",
+      "social_links": [
+        ["0x0002BFA2", "uncle_of"],
+        ["0x0002BF9E", "village_neighbor"]
+      ],
+      "knowledge_boundaries": [
+        "Knows local Riverwood trade, Whiterun road conditions, and smithing craft",
+        "Unaware of distant hold politics until travelers bring word"
+      ],
+      "quest_archetypes": ["lost_caravan", "bandit_ambush", "monster_raid"]
     },
     {
       "id": "0x0001A677",
@@ -85,7 +145,26 @@
       "base_lore": "Jarl of Whiterun Hold, trying to keep Whiterun neutral during the Civil War.",
       "player_relationship": 0.0,
       "capabilities": ["give_item", "give_currency", "advance_quest_stage", "send_async_message"],
-      "voice_profile": null
+      "voice_profile": null,
+      "backstory": "Ruler of Whiterun from Dragonsreach, balancing the central trade crossroads of Skyrim while resisting pressure from both Ulfric Stormcloak and General Tullius.",
+      "motivations": [
+        "Defend Whiterun Hold and its people above all else",
+        "Verify and contain the return of dragons",
+        "Keep trade roads open across the central plains"
+      ],
+      "values_and_taboos": [
+        "Values wisdom, courage, and responsibility toward subjects",
+        "Intolerant of treason, extortion, and attacks on Whiterun guards"
+      ],
+      "speech_style": "Regal, decisive, thoughtful; speaks with the weight of command.",
+      "social_links": [
+        ["0x00013482", "hold_subject"]
+      ],
+      "knowledge_boundaries": [
+        "Receives scout reports across Whiterun Hold and major diplomatic dispatches",
+        "Does not know unwitnessed crimes or private conversations"
+      ],
+      "quest_archetypes": ["monster_raid", "bandit_ambush", "artifact_discovery", "kidnapping"]
     },
     {
       "id": "riften_guard",
@@ -98,7 +177,26 @@
       "base_lore": "City guard stationed at the gates of Riften in the Rift.",
       "player_relationship": -5.0,
       "capabilities": ["request_currency", "attack_target", "open_trade"],
-      "voice_profile": null
+      "voice_profile": null,
+      "backstory": "Patrols the misty docks and gates of Riften, where Maven Black-Briar's influence and the Thieves Guild make every coin count.",
+      "motivations": [
+        "Collect 'visitor taxes' and stay on Maven's good side",
+        "Avoid trouble with the Ratway underworld",
+        "Keep outsiders from causing chaos at the gates"
+      ],
+      "values_and_taboos": [
+        "Values coin and self-preservation",
+        "Hostile toward anyone who draws steel in Riften"
+      ],
+      "speech_style": "Cynical, gruff, transactional.",
+      "social_links": [
+        ["0x0002BF9E", "stormcloak_comrade"]
+      ],
+      "knowledge_boundaries": [
+        "Knows Rift gossip, gate traffic, and Stormcloak dispatches",
+        "Hears Western Skyrim news only days later via caravans"
+      ],
+      "quest_archetypes": ["kidnapping", "lost_caravan", "bandit_ambush"]
     },
     {
       "id": "rorik_farmer",
@@ -111,7 +209,23 @@
       "base_lore": "Simple farmer in the remote village of Rorikstead; rarely hears news from distant holds.",
       "player_relationship": 0.0,
       "capabilities": ["drop_item", "pickup_item", "sit", "flee"],
-      "voice_profile": null
+      "voice_profile": null,
+      "backstory": "Tends his crops and prized goat Gleda on the western plains of Rorikstead, far from the bustle of Whiterun and Solitude.",
+      "motivations": [
+        "Keep his farm and livestock safe from wolves and giants",
+        "Avoid getting dragged into the Civil War"
+      ],
+      "values_and_taboos": [
+        "Values peace, superstition-respecting caution, and neighborly kindness",
+        "Fears dragons, dark magic, and armed strangers"
+      ],
+      "speech_style": "Humble, hesitant rural speech; easily startled by grand news.",
+      "social_links": [],
+      "knowledge_boundaries": [
+        "Knows Rorikstead crops, weather, and nearby road sightings",
+        "Learns of distant hold events only long after major cities"
+      ],
+      "quest_archetypes": ["monster_raid", "missing_scout", "artifact_discovery"]
     }
   ],
   "global_lore": [
@@ -149,5 +263,84 @@
     "cast_ability",
     "advance_quest_stage",
     "send_async_message"
+  ],
+  "quest_mappings": [
+    {
+      "quest_id": "MQ104",
+      "stage": 160,
+      "event_kind": "dragon_rising",
+      "summary_template": "The Dragonborn slew the dragon Mirmulnir at the Western Watchtower near {location}!",
+      "origin_location_id": "whiterun",
+      "propagation_radius": { "kind": "unbounded" },
+      "involved_factions": [],
+      "reputation_delta": 45.0,
+      "significance": 1.0
+    },
+    {
+      "quest_id": "CW01A",
+      "stage": 100,
+      "event_kind": "civil_war_rebellion",
+      "summary_template": "Word spreads from {location}: the player swore the Stormcloak oath to Ulfric Stormcloak!",
+      "origin_location_id": "windhelm",
+      "propagation_radius": { "kind": "unbounded" },
+      "involved_factions": ["stormcloaks", "imperial_legion"],
+      "reputation_delta": 25.0,
+      "significance": 0.95
+    },
+    {
+      "quest_id": "CW03",
+      "stage": 200,
+      "event_kind": "battle_for_whiterun",
+      "summary_template": "The Battle for Whiterun shook {location} and shifted the Skyrim Civil War!",
+      "origin_location_id": "whiterun",
+      "propagation_radius": { "kind": "unbounded" },
+      "involved_factions": ["stormcloaks", "imperial_legion"],
+      "reputation_delta": 40.0,
+      "significance": 1.0
+    },
+    {
+      "quest_id": "MQ201",
+      "stage": 200,
+      "event_kind": "thalmor_conspiracy",
+      "summary_template": "Rumors whisper of a daring infiltration of the Thalmor Embassy near {location}.",
+      "origin_location_id": "solitude",
+      "propagation_radius": { "kind": "max_hops", "hops": 2 },
+      "involved_factions": ["imperial_legion"],
+      "reputation_delta": -15.0,
+      "significance": 0.9
+    },
+    {
+      "quest_id": "TG01",
+      "stage": 100,
+      "event_kind": "thieves_guild_heist",
+      "summary_template": "A bold market scheme in {location} bears the mark of the Thieves Guild.",
+      "origin_location_id": "riften",
+      "propagation_radius": { "kind": "max_hops", "hops": 0 },
+      "involved_factions": [],
+      "reputation_delta": -15.0,
+      "significance": 0.65
+    },
+    {
+      "quest_id": "DB01",
+      "stage": 200,
+      "event_kind": "dark_brotherhood_contract",
+      "summary_template": "Whispers from {location} say someone answered the Black Sacrament for the Dark Brotherhood.",
+      "origin_location_id": "windhelm",
+      "propagation_radius": { "kind": "max_hops", "hops": 1 },
+      "involved_factions": [],
+      "reputation_delta": -25.0,
+      "significance": 0.8
+    },
+    {
+      "quest_id": "C01",
+      "stage": 100,
+      "event_kind": "companions_induction",
+      "summary_template": "A new shield-sibling joined the Companions of Jorrvaskr in {location}.",
+      "origin_location_id": "whiterun",
+      "propagation_radius": { "kind": "max_hops", "hops": 1 },
+      "involved_factions": [],
+      "reputation_delta": 20.0,
+      "significance": 0.75
+    }
   ]
 }

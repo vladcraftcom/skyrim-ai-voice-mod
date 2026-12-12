@@ -8,7 +8,7 @@ use adapter_transport_ws::{
 use adapter_tts::ProfileStubTtsAdapter;
 use domain::{
     AgentOrchestrator, DebugCallbackPort, GraphDistancePropagator, KnowledgeGraphPort, LLMPort,
-    WorldPack,
+    RuleBasedMemoryExtractor, WorldPack,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -51,9 +51,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let kg: Arc<dyn KnowledgeGraphPort> = match std::env::var("KG_DB_PATH") {
         Ok(path) if path != ":memory:" => Arc::new(
-            SqliteKnowledgeGraph::open(&path)?.with_debug_callback(debug_cb.clone()),
+            SqliteKnowledgeGraph::open(&path)?
+                .with_world_pack(world_pack.clone())
+                .with_debug_callback(debug_cb.clone()),
         ),
-        _ => Arc::new(SqliteKnowledgeGraph::in_memory()?.with_debug_callback(debug_cb.clone())),
+        _ => Arc::new(
+            SqliteKnowledgeGraph::in_memory()?
+                .with_world_pack(world_pack.clone())
+                .with_debug_callback(debug_cb.clone()),
+        ),
     };
 
     if kg.head().await?.is_none() {
@@ -86,6 +92,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Arc::new(ProfileStubTtsAdapter),
             mcp,
         )
+        .with_memory_extractor(Arc::new(RuleBasedMemoryExtractor))
         .with_debug_callback(debug_cb.clone()),
     );
 

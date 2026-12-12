@@ -21,6 +21,8 @@ pub enum NodeKind {
     Item,
     Lore,
     MemorySummary,
+    PersonalFact,
+    Gossip,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -52,6 +54,11 @@ pub struct GraphNode {
     #[serde(default)]
     pub metadata: HashMap<String, serde_json::Value>,
 }
+
+pub const EDGE_BLAST_RADIUS: &str = "blast_radius";
+pub const EDGE_WITNESSED_BY: &str = "witnessed_by";
+pub const EDGE_LOCATED_IN: &str = "located_in";
+pub const EDGE_ROAD: &str = "road";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GraphEdge {
@@ -87,6 +94,21 @@ pub struct NpcProfile {
     #[serde(default)]
     pub capabilities: Vec<String>,
     pub voice_profile: Option<VoiceProfile>,
+    // --- Deep NPC Lore & Identity (journal#44) ---
+    #[serde(default)]
+    pub backstory: String,
+    #[serde(default)]
+    pub motivations: Vec<String>,
+    #[serde(default)]
+    pub values_and_taboos: Vec<String>,
+    #[serde(default)]
+    pub speech_style: String,
+    #[serde(default)]
+    pub social_links: Vec<(EntityId, String)>,
+    #[serde(default)]
+    pub knowledge_boundaries: Vec<String>,
+    #[serde(default)]
+    pub quest_archetypes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +143,34 @@ pub struct Faction {
     pub internal_spread_hours: f64,
 }
 
+fn default_perception_radius() -> f32 {
+    25.0
+}
+
+/// Sensory channel through which witnesses perceive an event at t=0 (P-2, INV-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PerceptionChannel {
+    Hearing,
+    #[default]
+    Sight,
+    DetectionOnly,
+    FactionChannel,
+}
+
+/// Unified blast-radius scope controlling how far a witnessed WorldEvent can spread (P-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "hops", rename_all = "snake_case")]
+pub enum PropagationRadius {
+    /// Only direct witnesses at t=0 ever know (e.g. private dialogue within 10m).
+    WitnessesOnly,
+    /// Spreads at most `hops` road hops from `location_id` (`0` = origin settlement only).
+    MaxHops(u32),
+    /// Spreads across the entire world graph over time (e.g. dragon attack, Empire invasion).
+    #[default]
+    Unbounded,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorldEvent {
     pub id: EntityId,
@@ -131,10 +181,101 @@ pub struct WorldEvent {
     pub summary: String,
     /// 0.0 (trivial) .. 1.0 (world-shaking, e.g. dragon slain)
     pub significance: f32,
+    /// Perception radius in meters at t=0 (1m ≈ 70 Skyrim units).
+    #[serde(default = "default_perception_radius")]
+    pub perception_radius_meters: f32,
+    #[serde(default)]
+    pub perception_channel: PerceptionChannel,
+    #[serde(default)]
+    pub propagation_radius: PropagationRadius,
+    /// Reputation impact (-100.0 .. +100.0), attenuated by hop count as rumors spread (INV-2).
+    #[serde(default)]
+    pub reputation_delta: f32,
+    /// INV-1: if empty, NO NPC learns of this event and it NEVER propagates or shifts reputation.
     #[serde(default)]
     pub witnesses: Vec<EntityId>,
     #[serde(default)]
     pub involved_factions: Vec<EntityId>,
+}
+
+/// 4-layer delayed reputation evaluated at read time for a specific NPC (INV-2, P-3).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ReputationSnapshot {
+    /// Direct personal relationship of this NPC toward the player (-100..+100).
+    pub personal: f32,
+    /// Local reputation in `npc.current_location`, derived only from events that reached it.
+    pub local: f32,
+    /// Per-faction reputation for each faction this NPC belongs to.
+    #[serde(default)]
+    pub factions: HashMap<EntityId, f32>,
+    /// World-scale reputation derived only from `PropagationRadius::Unbounded` events that reached this NPC.
+    pub global: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AftermathSpawnSpec {
+    pub archetype: String,
+    pub count: u32,
+    pub state: String,
+}
+
+/// Deferred physical aftermath produced by offline WorldSimulationEngine (journal#42).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingWorldAftermath {
+    pub id: EntityId,
+    pub origin_event_id: EntityId,
+    pub location_id: EntityId,
+    pub template: String,
+    pub description: String,
+    #[serde(default)]
+    pub spawn_specs: Vec<AftermathSpawnSpec>,
+    pub created_at_game_time: f64,
+    pub expires_at_game_time: f64,
+    #[serde(default)]
+    pub materialized: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestDelivery {
+    AnyNpc,
+    CourierNote,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestStatus {
+    Offered,
+    Active,
+    Completed,
+    Expired,
+}
+
+/// Procedural dynamic quest synthesized from an offline simulated event (journal#43).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DynamicQuest {
+    pub id: EntityId,
+    pub title: String,
+    pub micro_story: String,
+    pub lore_hook: String,
+    pub origin_event_id: EntityId,
+    pub target_location_id: EntityId,
+    pub objective: String,
+    pub reward_gold: u32,
+    pub giver_npc_id: Option<EntityId>,
+    pub delivery: QuestDelivery,
+    pub status: QuestStatus,
+    pub created_at_game_time: f64,
+}
+
+/// Idempotency key for settlement reputation threshold escalations (journal#65).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct EscalationKey {
+    pub location_id: EntityId,
+    /// 1 = Regional (`MaxHops(2)`), 2 = Province-wide (`Unbounded`)
+    pub tier: u8,
+    /// `true` = heroic fame, `false` = criminal infamy
+    pub positive: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -177,6 +318,13 @@ pub enum GraphDelta {
     RecordWorldEvent(WorldEvent),
     AddMemorySummary(MemorySummary),
     UpdateRelationship(RelationshipDelta),
+    AddPendingAftermath(PendingWorldAftermath),
+    MarkAftermathMaterialized {
+        aftermath_id: EntityId,
+        game_time: f64,
+    },
+    UpsertQuest(DynamicQuest),
+    RecordEscalation(EscalationKey),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -197,4 +345,6 @@ pub struct SubgraphView {
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
     pub grants: Vec<AclGrant>,
+    #[serde(default)]
+    pub reputation: Option<ReputationSnapshot>,
 }

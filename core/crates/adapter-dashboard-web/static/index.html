@@ -70,6 +70,17 @@
     border: 1px solid var(--border); font-size: 11px;
   }
   .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; }
+  .rep-bar {
+    position: absolute; top: 10px; right: 10px; display: none; gap: 8px; flex-wrap: wrap;
+    background: rgba(18,24,38,0.92); padding: 6px 10px; border-radius: 8px;
+    border: 1px solid var(--accent); font-size: 11px;
+  }
+  .tabs { display: flex; border-bottom: 1px solid var(--border); }
+  .tab-btn {
+    flex: 1; background: transparent; border: none; border-radius: 0;
+    padding: 8px; font-size: 11px; text-transform: uppercase; color: var(--muted);
+  }
+  .tab-btn.active { color: var(--accent); border-bottom: 2px solid var(--accent); }
   .inspector {
     position: absolute; bottom: 12px; left: 12px; right: 12px; max-height: 150px;
     overflow-y: auto; background: rgba(18,24,38,0.94); border: 1px solid var(--border);
@@ -91,8 +102,10 @@
   <h1>Skyrim AI World — Knowledge Graph</h1>
   <span class="badge" id="statusBadge">Connecting...</span>
   <div class="controls">
-    <label style="font-size:12px;color:var(--muted)">View as NPC (ACL):</label>
-    <select id="npcFilter"><option value="">Full World (Omniscient)</option></select>
+    <div style="display:flex;align-items:center;gap:8px;padding:4px 10px;border-radius:8px;border:1px solid var(--accent);background:rgba(56,189,248,0.1)">
+      <label for="npcFilter" style="font-size:12px;font-weight:600;color:var(--accent)">👁 View as NPC (ACL):</label>
+      <select id="npcFilter" style="border-color:var(--accent)"><option value="">Full World (Omniscient)</option></select>
+    </div>
     <button id="btnRefresh">Refresh</button>
   </div>
 </header>
@@ -105,20 +118,32 @@
 
   <section class="canvas-wrap">
     <div class="legend">
-      <span><i class="dot" style="background:var(--loc)"></i>Location</span>
+      <span><i class="dot" style="background:var(--loc)"></i>Settlement Hub</span>
       <span><i class="dot" style="background:var(--npc)"></i>NPC</span>
       <span><i class="dot" style="background:var(--faction)"></i>Faction</span>
       <span><i class="dot" style="background:var(--event)"></i>Event</span>
+      <span><i class="dot" style="background:#eab308"></i>Quest</span>
       <span><i class="dot" style="background:var(--lore)"></i>Lore</span>
-      <span><i class="dot" style="background:var(--mem)"></i>Memory</span>
+      <span><i class="dot" style="background:#ec4899"></i>Personal</span>
+      <span><i class="dot" style="background:#c084fc"></i>Gossip</span>
+      <span style="color:#f43f5e">━ blast_radius</span>
     </div>
+    <div class="rep-bar" id="repBar"></div>
     <canvas id="graphCanvas"></canvas>
     <div class="inspector" id="inspector"></div>
   </section>
 
   <aside class="right">
-    <div class="pane-title"><span>Session Event Journal</span><span id="journalCount">0</span></div>
+    <div class="tabs">
+      <button class="tab-btn active" data-tab="journal">Journal (<span id="journalCount">0</span>)</button>
+      <button class="tab-btn" data-tab="quests">Quests (<span id="questCount">0</span>)</button>
+      <button class="tab-btn" data-tab="aftermath">Aftermath (<span id="aftermathCount">0</span>)</button>
+      <button class="tab-btn" data-tab="gossip">Memory (<span id="gossipCount">0</span>)</button>
+    </div>
     <div class="scroll" id="journalList"></div>
+    <div class="scroll" id="questList" style="display:none"></div>
+    <div class="scroll" id="aftermathList" style="display:none"></div>
+    <div class="scroll" id="gossipList" style="display:none"></div>
   </aside>
 </main>
 
@@ -128,20 +153,28 @@
     <option value="speech">Speech</option>
     <option value="interact">Interact</option>
   </select>
-  <input id="simText" style="flex:1;min-width:180px" placeholder="Say something or narrate an action (e.g. 'Can you spare some gold?')" />
+  <input id="simText" style="flex:1;min-width:140px" placeholder="Say something or narrate an action..." />
   <button id="btnSend">Send</button>
-  <button id="btnDragon">+ Dragon Event</button>
-  <button id="btnTime">+6h Time</button>
-  <button id="btnSave">Save Snapshot</button>
+  <button id="btnDragon">+ Dragon</button>
+  <button id="btnQuestStage">+ Quest (MQ104)</button>
+  <button id="btnSilentCrime">Silent Crime (0w)</button>
+  <button id="btnWitnessCrime">Witnessed Crime</button>
+  <button id="btnOfflineSim">+ Offline Sim</button>
+  <button id="btnEnterLoc">Enter Loc</button>
+  <button id="btnGossipTick">+ Gossip Tick</button>
+  <button id="btnRadiantBanter">+ Radiant Banter</button>
+  <button id="btnTime">+6h</button>
+  <button id="btnSave">Save</button>
 </div>
 
 <script>
 const COLORS = {
   location: '#22d3ee', npc: '#f59e0b', faction: '#a855f7',
   event: '#f43f5e', lore: '#60a5fa', memory_summary: '#10b981',
+  personal_fact: '#ec4899', gossip: '#c084fc',
   player: '#ffffff', quest: '#eab308', item: '#94a3b8'
 };
-let state = { commits: [], head: null, selectedCommit: null, viewNpc: '', graph: null, positions: {}, gameTime: 1.0 };
+let state = { commits: [], head: null, selectedCommit: null, viewNpc: '', graph: null, positions: {}, gameTime: 1.0, simSeed: 1, lastAftermathLoc: 'riverwood' };
 
 const canvas = document.getElementById('graphCanvas');
 const ctx = canvas.getContext('2d');
@@ -172,6 +205,7 @@ async function loadAll() {
   renderCommits();
   await loadGraph();
   await loadJournal();
+  await loadQuestsAndAftermath();
 }
 
 function renderCommits() {
@@ -222,8 +256,48 @@ async function loadGraph() {
     filterEl.value = prevFilter;
     if (prevSim) simEl.value = prevSim;
   }
+  if (state.graph.reputation) {
+    const r = state.graph.reputation;
+    const fStr = Object.entries(r.factions || {}).map(([k, v]) => `${k}:${v.toFixed(1)}`).join(', ') || 'none';
+    const bar = document.getElementById('repBar');
+    bar.style.display = 'flex';
+    bar.innerHTML = `<span><b>Personal:</b> ${r.personal.toFixed(1)}</span><span><b>Local:</b> ${r.local.toFixed(1)}</span><span><b>Factions:</b> ${fStr}</span><span><b>Global:</b> ${r.global.toFixed(1)}</span>`;
+  } else {
+    document.getElementById('repBar').style.display = 'none';
+  }
   layoutNodes();
   drawGraph();
+}
+
+async function loadQuestsAndAftermath() {
+  if (!state.selectedCommit) return;
+  const q = new URLSearchParams({ commit_id: state.selectedCommit }).toString();
+  const [quests, aftermath, gossip] = await Promise.all([
+    fetchJson('/api/quests?' + q),
+    fetchJson('/api/aftermath?' + q),
+    fetchJson('/api/gossip?' + q)
+  ]);
+  document.getElementById('questCount').textContent = quests.length || 0;
+  document.getElementById('aftermathCount').textContent = aftermath.length || 0;
+  document.getElementById('gossipCount').textContent = (gossip.nodes || []).length;
+  const ql = document.getElementById('questList');
+  ql.innerHTML = '';
+  (quests || []).forEach(item => {
+    ql.innerHTML += `<div class="journal-entry"><div class="journal-kind">${item.delivery} • ${item.status} • ${item.reward_gold}g</div><div style="font-weight:600;margin-top:2px">${item.title}</div><div style="color:var(--muted);margin-top:2px">${item.micro_story}</div></div>`;
+  });
+  const al = document.getElementById('aftermathList');
+  al.innerHTML = '';
+  (aftermath || []).forEach(item => {
+    if (!item.materialized) state.lastAftermathLoc = item.location_id;
+    al.innerHTML += `<div class="journal-entry"><div class="journal-kind">${item.template} @ ${item.location_id} • ${item.materialized ? 'MATERIALIZED' : 'PENDING'}</div><div style="margin-top:2px">${item.description}</div></div>`;
+  });
+  const gl = document.getElementById('gossipList');
+  gl.innerHTML = '';
+  (gossip.nodes || []).forEach(n => {
+    const holders = (gossip.grants || []).filter(g => g.node_id === n.id)
+      .map(g => `${g.scope.target_id || 'all'} (${Math.round(g.certainty * 100)}%)`).join(', ');
+    gl.innerHTML += `<div class="journal-entry"><div class="journal-kind">${n.kind} • known by: ${holders || 'none'}</div><div style="margin-top:2px">${n.summary}</div></div>`;
+  });
 }
 
 async function loadJournal() {
@@ -265,25 +339,40 @@ function drawGraph() {
   ctx.clearRect(0, 0, w, h);
   if (!state.graph) return;
 
-  // Draw edges
-  ctx.lineWidth = 1.2;
+  // Draw edges (highlight settlement-centric blast_radius links!)
   state.graph.edges.forEach(e => {
     const a = state.positions[e.from], b = state.positions[e.to];
     if (!a || !b) return;
-    ctx.strokeStyle = e.relation === 'road' ? 'rgba(34,211,238,0.35)' : 'rgba(148,163,184,0.28)';
+    ctx.save();
+    if (e.relation === 'blast_radius') {
+      ctx.strokeStyle = 'rgba(244,63,94,0.85)';
+      ctx.lineWidth = 1.2 + (e.weight || 0.5) * 2.5;
+    } else if (e.relation === 'witnessed_by') {
+      ctx.strokeStyle = 'rgba(245,158,11,0.75)';
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([4, 3]);
+    } else if (e.relation === 'road') {
+      ctx.strokeStyle = 'rgba(34,211,238,0.35)';
+      ctx.lineWidth = 1.5;
+    } else {
+      ctx.strokeStyle = 'rgba(148,163,184,0.28)';
+      ctx.lineWidth = 1.1;
+    }
     ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+    ctx.restore();
   });
 
-  // Draw nodes
+  // Draw nodes (settlements are larger master hub nodes)
   state.graph.nodes.forEach(n => {
     const p = state.positions[n.id];
     if (!p) return;
     const color = COLORS[n.kind] || '#cbd5e1';
+    const radius = n.kind === 'location' ? 12 : (n.kind === 'event' ? 10 : 8);
     ctx.fillStyle = color;
-    ctx.beginPath(); ctx.arc(p.x, p.y, n.kind === 'event' ? 10 : 8, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(p.x, p.y, radius, 0, Math.PI * 2); ctx.fill();
     ctx.strokeStyle = '#0b0f17'; ctx.lineWidth = 2; ctx.stroke();
-    ctx.fillStyle = '#e2e8f0'; ctx.font = '11px system-ui'; ctx.textAlign = 'center';
-    ctx.fillText(n.label, p.x, p.y + 20);
+    ctx.fillStyle = '#e2e8f0'; ctx.font = n.kind === 'location' ? 'bold 11px system-ui' : '11px system-ui'; ctx.textAlign = 'center';
+    ctx.fillText(n.label, p.x, p.y + radius + 12);
   });
 }
 
@@ -324,11 +413,85 @@ document.getElementById('btnDragon').onclick = async () => {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       event_kind: 'dragon_slain', location_id: 'whiterun', game_time: state.gameTime,
-      summary: 'Player slew a dragon outside Whiterun!', significance: 1.0, witnesses: ['0x0001A677']
+      summary: 'Player slew a dragon outside Whiterun!', significance: 1.0, witnesses: ['0x0001A677'],
+      reputation_delta: 40.0
     })
   });
   state.selectedCommit = null;
   await loadAll();
+};
+document.querySelectorAll('.tab-btn').forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    const tab = btn.dataset.tab;
+    document.getElementById('journalList').style.display = tab === 'journal' ? 'block' : 'none';
+    document.getElementById('questList').style.display = tab === 'quests' ? 'block' : 'none';
+    document.getElementById('aftermathList').style.display = tab === 'aftermath' ? 'block' : 'none';
+    document.getElementById('gossipList').style.display = tab === 'gossip' ? 'block' : 'none';
+  };
+});
+document.getElementById('btnSilentCrime').onclick = async () => {
+  await fetchJson('/api/sim/world_event', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      event_kind: 'theft', location_id: 'whiterun', game_time: state.gameTime,
+      summary: 'Silent unseen theft in Whiterun (0 witnesses — INV-1)',
+      significance: 0.9, witnesses: [], reputation_delta: -40.0
+    })
+  });
+  state.selectedCommit = null; await loadAll();
+};
+document.getElementById('btnWitnessCrime').onclick = async () => {
+  await fetchJson('/api/sim/world_event', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      event_kind: 'murder', location_id: 'whiterun', game_time: state.gameTime,
+      summary: 'Witnessed guard kill in Whiterun (MaxHops(0))',
+      significance: 0.9, witnesses: ['0x0001A677'],
+      propagation_radius: { kind: 'max_hops', hops: 0 }, reputation_delta: -35.0
+    })
+  });
+  state.selectedCommit = null; await loadAll();
+};
+document.getElementById('btnOfflineSim').onclick = async () => {
+  state.simSeed += 1;
+  await fetchJson('/api/sim/offline_tick', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ player_location: 'whiterun', game_time_hours: state.gameTime, seed: state.simSeed })
+  });
+  state.selectedCommit = null; await loadAll();
+};
+document.getElementById('btnEnterLoc').onclick = async () => {
+  await fetchJson('/api/sim/enter_location', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ location_id: state.lastAftermathLoc, game_time_hours: state.gameTime })
+  });
+  state.selectedCommit = null; await loadAll();
+};
+document.getElementById('btnQuestStage').onclick = async () => {
+  await fetchJson('/api/sim/quest_stage', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ quest_id: 'MQ104', stage: 160, location_id: 'whiterun', game_time_hours: state.gameTime })
+  });
+  state.selectedCommit = null; await loadAll();
+};
+document.getElementById('btnGossipTick').onclick = async () => {
+  await fetchJson('/api/sim/gossip_tick', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ game_time_hours: state.gameTime })
+  });
+  state.selectedCommit = null; await loadAll();
+};
+document.getElementById('btnRadiantBanter').onclick = async () => {
+  await fetchJson('/api/sim/radiant_banter', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      npc_a: '0x00013482', npc_b: '0x0001A677', location_id: 'whiterun',
+      game_time_hours: state.gameTime, witnesses: ['0x0002BFA2']
+    })
+  });
+  state.selectedCommit = null; await loadAll();
 };
 document.getElementById('btnTime').onclick = async () => {
   state.gameTime += 6.0;

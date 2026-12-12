@@ -5,6 +5,7 @@
 #include <queue>
 #include <string>
 #include <thread>
+#include <vector>
 
 class SidecarClient {
 public:
@@ -14,10 +15,15 @@ public:
     void Stop();
 
     void SendNewGame();
-    void SendNpcActivated(const std::string& npcId, const std::string& npcName, const std::string& locationId, double gameTimeHours);
-    void SendDialogueStarted(const std::string& npcId, const std::string& npcName, const std::string& locationId, double gameTimeHours);
+    void SendNpcActivated(const std::string& npcId, const std::string& npcName, const std::string& locationId, double gameTimeHours, const std::vector<std::string>& nearbyNpcs = {});
+    void SendDialogueStarted(const std::string& npcId, const std::string& npcName, const std::string& locationId, double gameTimeHours, const std::vector<std::string>& nearbyNpcs = {});
     void SendGameTimeAdvanced(double gameTimeHours);
     void SendSessionLoad(const std::string& commitId, const std::string& saveName);
+    void SendLocationEntered(const std::string& locationId, double gameTimeHours);
+    void SendCombatHit(const std::string& attackerId, const std::string& targetId, const std::string& locationId, double gameTimeHours, const std::vector<std::string>& witnesses);
+    void SendActorDeath(const std::string& killerId, const std::string& victimId, const std::string& victimName, const std::string& locationId, double gameTimeHours, const std::vector<std::string>& witnesses);
+    void SendCrimeDetected(const std::string& actorId, const std::string& crimeKind, const std::string& locationId, double gameTimeHours, const std::vector<std::string>& witnesses, float reputationDelta);
+    void SendQuestStageChanged(const std::string& questId, uint32_t stage, const std::string& locationId, double gameTimeHours, const std::string& summary, const std::vector<std::string>& witnesses);
 
     // Sends `session_save` and waits briefly for `save_commit_ack` (never hangs Skyrim if sidecar is offline).
     std::string RequestSaveCommit(const std::string& saveName, double gameTimeHours, uint32_t timeoutMs = 800);
@@ -36,6 +42,7 @@ private:
     void HandleInboundMessage(const std::string& json);
 
     static std::string EscapeJson(const std::string& input);
+    static std::string FormatStringArrayJson(const std::vector<std::string>& items);
     static std::string ExtractJsonStringField(const std::string& json, const std::string& field);
     static std::string GenerateSimpleId();
 

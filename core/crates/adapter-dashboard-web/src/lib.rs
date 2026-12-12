@@ -5,7 +5,10 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use domain::{GameEvent, InputMode, SceneContext, WorldEvent};
+use domain::{
+    AclGrant, GameEvent, GraphNode, InputMode, NodeKind, PerceptionChannel, PropagationRadius,
+    SceneContext, WorldEvent,
+};
 use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
@@ -18,6 +21,12 @@ const INDEX_HTML: &str = include_str!("../static/index.html");
 pub struct GraphQuery {
     pub commit_id: Option<String>,
     pub view_as_npc: Option<String>,
+    pub game_time: Option<f64>,
+}
+
+#[derive(Deserialize)]
+pub struct CommitQuery {
+    pub commit_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +71,56 @@ pub struct SimWorldEventRequest {
     pub significance: f32,
     #[serde(default)]
     pub witnesses: Vec<String>,
+    #[serde(default)]
+    pub propagation_radius: PropagationRadius,
+    #[serde(default)]
+    pub reputation_delta: f32,
+}
+
+#[derive(Deserialize)]
+pub struct SimOfflineTickRequest {
+    pub player_location: String,
+    pub game_time_hours: f64,
+    pub seed: u64,
+}
+
+#[derive(Deserialize)]
+pub struct SimEnterLocationRequest {
+    pub location_id: String,
+    pub game_time_hours: f64,
+}
+
+#[derive(Deserialize)]
+pub struct SimQuestStageRequest {
+    pub quest_id: String,
+    pub stage: u32,
+    pub location_id: String,
+    pub game_time_hours: f64,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub witnesses: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub struct SimRadiantBanterRequest {
+    pub npc_a: String,
+    pub npc_b: String,
+    pub location_id: String,
+    pub game_time_hours: f64,
+    #[serde(default)]
+    pub witnesses: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub struct SimGossipTickRequest {
+    pub game_time_hours: f64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct GossipMemoryResponse {
+    pub nodes: Vec<GraphNode>,
+    pub grants: Vec<AclGrant>,
 }
 
 /// Builds the Multitool-style local Web Dashboard router (embedded SPA + REST + SSE).
@@ -70,6 +129,9 @@ pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
         .route("/", get(index_handler))
         .route("/api/commits", get(commits_handler))
         .route("/api/graph", get(graph_handler))
+        .route("/api/quests", get(quests_handler))
+        .route("/api/aftermath", get(aftermath_handler))
+        .route("/api/gossip", get(gossip_handler))
         .route("/api/journal", get(journal_handler))
         .route("/api/pipeline/status", get(status_handler))
         .route("/api/events/stream", get(sse_handler))
@@ -77,6 +139,11 @@ pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
         .route("/api/sim/advance_time", post(sim_advance_time_handler))
         .route("/api/sim/save", post(sim_save_handler))
         .route("/api/sim/world_event", post(sim_world_event_handler))
+        .route("/api/sim/offline_tick", post(sim_offline_tick_handler))
+        .route("/api/sim/enter_location", post(sim_enter_location_handler))
+        .route("/api/sim/quest_stage", post(sim_quest_stage_handler))
+        .route("/api/sim/radiant_banter", post(sim_radiant_banter_handler))
+        .route("/api/sim/gossip_tick", post(sim_gossip_tick_handler))
         .with_state(runtime)
 }
 
@@ -120,13 +187,69 @@ async fn graph_handler(
         },
     };
 
+    let eval_time = q.game_time.unwrap_or_else(|| rt.current_game_time());
     let result = match q.view_as_npc {
-        Some(npc_id) if !npc_id.is_empty() => rt.kg.query_for_npc(&commit_id, &npc_id).await,
+        Some(npc_id) if !npc_id.is_empty() => {
+            rt.kg.query_for_npc(&commit_id, &npc_id, eval_time).await
+        }
         _ => rt.kg.query_full(&commit_id).await,
     };
 
     match result {
         Ok(view) => (StatusCode::OK, Json(view)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn resolve_commit(rt: &SidecarRuntime, cid: Option<String>) -> Result<String, (StatusCode, Json<serde_json::Value>)> {
+    match cid {
+        Some(c) if !c.is_empty() => Ok(c),
+        _ => match rt.kg.head().await {
+            Ok(Some(h)) => Ok(h),
+            Ok(None) => Err((
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "no commits yet" })),
+            )),
+            Err(e) => Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )),
+        },
+    }
+}
+
+async fn quests_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Query(q): Query<CommitQuery>,
+) -> impl IntoResponse {
+    let commit_id = match resolve_commit(&rt, q.commit_id).await {
+        Ok(c) => c,
+        Err(err) => return err.into_response(),
+    };
+    match rt.kg.list_quests(&commit_id).await {
+        Ok(quests) => (StatusCode::OK, Json(quests)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn aftermath_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Query(q): Query<CommitQuery>,
+) -> impl IntoResponse {
+    let commit_id = match resolve_commit(&rt, q.commit_id).await {
+        Ok(c) => c,
+        Err(err) => return err.into_response(),
+    };
+    match rt.kg.list_pending_aftermath(&commit_id).await {
+        Ok(list) => (StatusCode::OK, Json(list)).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -272,9 +395,142 @@ async fn sim_world_event_handler(
         game_time: req.game_time,
         summary: req.summary,
         significance: req.significance,
+        perception_radius_meters: 25.0,
+        perception_channel: PerceptionChannel::Sight,
+        propagation_radius: req.propagation_radius,
+        reputation_delta: req.reputation_delta,
         witnesses: req.witnesses,
         involved_factions: vec![],
     });
+    match rt.process_game_event(ev).await {
+        Ok(cmds) => (StatusCode::OK, Json(cmds)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn sim_offline_tick_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(req): Json<SimOfflineTickRequest>,
+) -> impl IntoResponse {
+    let ev = GameEvent::SimulationTick {
+        player_location: req.player_location,
+        game_time_hours: req.game_time_hours,
+        seed: req.seed,
+    };
+    match rt.process_game_event(ev).await {
+        Ok(cmds) => (StatusCode::OK, Json(cmds)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn sim_enter_location_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(req): Json<SimEnterLocationRequest>,
+) -> impl IntoResponse {
+    let ev = GameEvent::LocationEntered {
+        location_id: req.location_id,
+        game_time_hours: req.game_time_hours,
+    };
+    match rt.process_game_event(ev).await {
+        Ok(cmds) => (StatusCode::OK, Json(cmds)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn gossip_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Query(q): Query<CommitQuery>,
+) -> impl IntoResponse {
+    let commit_id = match resolve_commit(&rt, q.commit_id).await {
+        Ok(c) => c,
+        Err(err) => return err.into_response(),
+    };
+    match rt.kg.query_full(&commit_id).await {
+        Ok(full) => {
+            let nodes: Vec<GraphNode> = full
+                .nodes
+                .into_iter()
+                .filter(|n| matches!(n.kind, NodeKind::Gossip | NodeKind::PersonalFact))
+                .collect();
+            let node_ids: std::collections::HashSet<&str> =
+                nodes.iter().map(|n| n.id.as_str()).collect();
+            let grants: Vec<AclGrant> = full
+                .grants
+                .into_iter()
+                .filter(|g| node_ids.contains(g.node_id.as_str()))
+                .collect();
+            (StatusCode::OK, Json(GossipMemoryResponse { nodes, grants })).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn sim_quest_stage_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(req): Json<SimQuestStageRequest>,
+) -> impl IntoResponse {
+    let ev = GameEvent::QuestStageChanged {
+        quest_id: req.quest_id,
+        stage: req.stage,
+        location_id: req.location_id,
+        game_time_hours: req.game_time_hours,
+        summary: req.summary,
+        witnesses: req.witnesses,
+    };
+    match rt.process_game_event(ev).await {
+        Ok(cmds) => (StatusCode::OK, Json(cmds)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn sim_radiant_banter_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(req): Json<SimRadiantBanterRequest>,
+) -> impl IntoResponse {
+    let ev = GameEvent::RadiantBanterTriggered {
+        npc_a: req.npc_a,
+        npc_b: req.npc_b,
+        location_id: req.location_id,
+        game_time_hours: req.game_time_hours,
+        witnesses: req.witnesses,
+    };
+    match rt.process_game_event(ev).await {
+        Ok(cmds) => (StatusCode::OK, Json(cmds)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn sim_gossip_tick_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(req): Json<SimGossipTickRequest>,
+) -> impl IntoResponse {
+    let ev = GameEvent::SocialGossipTick {
+        game_time_hours: req.game_time_hours,
+    };
     match rt.process_game_event(ev).await {
         Ok(cmds) => (StatusCode::OK, Json(cmds)).into_response(),
         Err(e) => (
@@ -435,5 +691,202 @@ mod tests {
         assert!(journal.iter().any(|e| e.kind == "world_event"));
         assert!(journal.iter().any(|e| e.kind == "rumor_propagated"));
         assert!(journal.iter().any(|e| e.kind == "session_save"));
+
+        // 6. M2 INV-1: Silent crime (witnesses = []) returns 0 knowledge & 0 reputation delta!
+        client
+            .post(format!("http://{addr}/api/sim/world_event"))
+            .json(&serde_json::json!({
+                "event_kind": "theft",
+                "location_id": "whiterun",
+                "game_time": 32.0,
+                "summary": "Unseen heist in Whiterun market",
+                "significance": 0.9,
+                "witnesses": [],
+                "reputation_delta": -50.0
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        let balgruuf_view: SubgraphView = client
+            .get(format!("http://{addr}/api/graph?view_as_npc=0x0001A677&game_time=50.0"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!balgruuf_view
+            .nodes
+            .iter()
+            .any(|n| n.summary.contains("Unseen heist")));
+        assert_eq!(balgruuf_view.reputation.as_ref().unwrap().local, 0.0);
+
+        // 7. M2 Offline Sim Tick -> /api/quests & /api/aftermath -> Enter Location -> MaterializeAftermath!
+        client
+            .post(format!("http://{addr}/api/sim/offline_tick"))
+            .json(&serde_json::json!({
+                "player_location": "whiterun",
+                "game_time_hours": 35.0,
+                "seed": 1
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        let quests: Vec<domain::DynamicQuest> = client
+            .get(format!("http://{addr}/api/quests"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(quests.len(), 1);
+
+        let aftermath: Vec<domain::PendingWorldAftermath> = client
+            .get(format!("http://{addr}/api/aftermath"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(aftermath.len(), 1);
+        assert!(!aftermath[0].materialized);
+
+        let target_loc = aftermath[0].location_id.clone();
+        let mat_cmds: Vec<domain::GameCommand> = client
+            .post(format!("http://{addr}/api/sim/enter_location"))
+            .json(&serde_json::json!({
+                "location_id": target_loc,
+                "game_time_hours": 36.0
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(mat_cmds
+            .iter()
+            .any(|c| matches!(c, domain::GameCommand::MaterializeAftermath { .. })));
+
+        let aftermath_after: Vec<domain::PendingWorldAftermath> = client
+            .get(format!("http://{addr}/api/aftermath"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(aftermath_after[0].materialized);
+
+        // 8. M3: Quest mapping (MQ104:160), Threshold Escalation (2x -35 in Whiterun),
+        //    Scribe on promise utterance -> /api/gossip -> Offline Gossip Tick -> Radiant Banter!
+        client
+            .post(format!("http://{addr}/api/sim/quest_stage"))
+            .json(&serde_json::json!({
+                "quest_id": "MQ104",
+                "stage": 160,
+                "location_id": "whiterun",
+                "game_time_hours": 37.0
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        // +45 from MQ104 in Whiterun, then 3x -35 = -105 => net -60.0 crosses Tier 1 threshold!
+        for i in 0..3 {
+            client
+                .post(format!("http://{addr}/api/sim/world_event"))
+                .json(&serde_json::json!({
+                    "event_kind": "murder",
+                    "location_id": "whiterun",
+                    "game_time": 38.0 + i as f64,
+                    "summary": format!("Whiterun witnessed murder #{i}"),
+                    "significance": 0.9,
+                    "witnesses": ["0x0001A677"],
+                    "propagation_radius": { "kind": "max_hops", "hops": 0 },
+                    "reputation_delta": -35.0
+                }))
+                .send()
+                .await
+                .unwrap();
+        }
+
+        // Promise utterance to Ralof -> P-4 Scribe creates PersonalFact + shareable Gossip
+        client
+            .post(format!("http://{addr}/api/sim/utterance"))
+            .json(&serde_json::json!({
+                "npc_id": "0x0002BF9E",
+                "text": "I promise to protect Riverwood!",
+                "mode": "speech",
+                "game_time_hours": 40.0
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        let gossip_before: GossipMemoryResponse = client
+            .get(format!("http://{addr}/api/gossip"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(gossip_before.nodes.len() >= 2);
+        let grants_before = gossip_before.grants.len();
+
+        // Offline Gossip Tick spreads Ralof's gossip along social_links
+        client
+            .post(format!("http://{addr}/api/sim/gossip_tick"))
+            .json(&serde_json::json!({ "game_time_hours": 41.0 }))
+            .send()
+            .await
+            .unwrap();
+
+        let gossip_after: GossipMemoryResponse = client
+            .get(format!("http://{addr}/api/gossip"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(gossip_after.grants.len() > grants_before);
+
+        // Online Radiant Banter: Alvor <-> Jarl Balgruuf
+        let banter_cmds: Vec<domain::GameCommand> = client
+            .post(format!("http://{addr}/api/sim/radiant_banter"))
+            .json(&serde_json::json!({
+                "npc_a": "0x00013482",
+                "npc_b": "0x0001A677",
+                "location_id": "whiterun",
+                "game_time_hours": 42.0,
+                "witnesses": ["0x0002BFA2"]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(banter_cmds.len(), 2);
+
+        let journal_m3: Vec<SessionJournalEntry> = client
+            .get(format!("http://{addr}/api/journal"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(journal_m3.iter().any(|e| e.kind == "quest_mapped"));
+        assert!(journal_m3.iter().any(|e| e.kind == "reputation_escalated"));
+        assert!(journal_m3.iter().any(|e| e.kind == "memory_committed"));
+        assert!(journal_m3.iter().any(|e| e.kind == "social_gossip"));
+        assert!(journal_m3.iter().any(|e| e.kind == "radiant_banter"));
     }
 }
