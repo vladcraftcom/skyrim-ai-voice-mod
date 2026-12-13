@@ -1,4 +1,6 @@
-use adapter_transport_ws::{CommandAckRecord, SessionJournalEntry, SidecarRuntime};
+use adapter_transport_ws::{
+    AiLifeLoopConfig, CommandAckRecord, SessionJournalEntry, SidecarRuntime,
+};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -147,6 +149,7 @@ pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
         .route("/api/awareness/{npc_id}", get(awareness_one_handler))
         .route("/api/dev/status", get(dev_status_handler))
         .route("/api/dev/command", post(dev_command_handler))
+        .route("/api/dev/overlay", post(dev_overlay_handler))
         .route(
             "/api/dev/template_quests",
             get(dev_list_template_quests_handler).post(dev_start_template_quest_handler),
@@ -186,7 +189,94 @@ pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
         .route("/api/worldview", get(worldview_list_all_handler))
         .route("/api/worldview/{npc_id}", get(worldview_get_npc_handler))
         .route("/api/sim/worldview-tick", post(sim_worldview_tick_handler))
+        .route("/api/life-loop/status", get(life_loop_status_handler))
+        .route("/api/life-loop/config", post(life_loop_config_handler))
+        .route("/api/life-loop/tick", post(life_loop_tick_handler))
+        .route("/api/world-sim/tick", post(world_sim_tick_handler))
         .with_state(runtime)
+}
+
+#[derive(Deserialize, Default)]
+pub struct LifeLoopTickRequest {
+    #[serde(default)]
+    pub force_ignore_cooldowns: bool,
+}
+
+async fn life_loop_status_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
+    (StatusCode::OK, Json(rt.ai_life_status())).into_response()
+}
+
+/// M13-2: Trigger an on-demand 0-LLM `world-sim` living world event & push it to the native HUD.
+async fn world_sim_tick_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
+    match rt.run_world_sim_ticker_step(true).await {
+        Ok(Some(out)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ok",
+                "output": out,
+            })),
+        )
+            .into_response(),
+        Ok(None) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "idle",
+                "output": null,
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn life_loop_config_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(cfg): Json<AiLifeLoopConfig>,
+) -> impl IntoResponse {
+    (StatusCode::OK, Json(rt.update_ai_life_config(cfg))).into_response()
+}
+
+async fn life_loop_tick_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    body: Option<Json<LifeLoopTickRequest>>,
+) -> impl IntoResponse {
+    let force = body.map(|b| b.force_ignore_cooldowns).unwrap_or(false);
+    match rt.run_ai_life_tick(force).await {
+        Ok(outcome) => (StatusCode::OK, Json(outcome)).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct DevOverlayRequest {
+    pub category: String,
+    pub npc_name: String,
+    pub summary: String,
+    #[serde(default)]
+    pub detail: String,
+}
+
+async fn dev_overlay_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(req): Json<DevOverlayRequest>,
+) -> impl IntoResponse {
+    let gt = rt.current_game_time();
+    let receivers = rt
+        .push_overlay_event(&req.category, req.npc_name, req.summary, req.detail, gt)
+        .await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "pushed_to_clients": receivers })),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]

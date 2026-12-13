@@ -152,6 +152,20 @@ SKSEPluginLoad(const LoadInterface* a_skse) {
             } else if (a_msg->type == MessagingInterface::kNewGame) {
                 WriteDebugFile("kNewGame: notifying Rust sidecar");
                 SidecarClient::GetSingleton()->SendNewGame();
+            } else if (a_msg->type == MessagingInterface::kPreLoadGame) {
+                WriteDebugFile("kPreLoadGame: clearing active commit_id before save load");
+                SidecarClient::GetSingleton()->SetActiveCommitId("");
+            } else if (a_msg->type == MessagingInterface::kPostLoadGame) {
+                const bool loadSuccess = a_msg->data != nullptr;
+                if (loadSuccess) {
+                    const std::string restoredCommit = SidecarClient::GetSingleton()->GetActiveCommitId();
+                    if (restoredCommit.empty()) {
+                        WriteDebugFile("kPostLoadGame: vanilla/co-save-less save loaded -> sending SessionLoad to arm AI Life Loop");
+                        SidecarClient::GetSingleton()->SendSessionLoad("", "SkyrimSave");
+                    } else {
+                        WriteDebugFile("kPostLoadGame: co-save commit_id already restored (" + restoredCommit + ")");
+                    }
+                }
             }
         });
         WriteDebugFile("Registered for kDataLoaded and kNewGame messages");

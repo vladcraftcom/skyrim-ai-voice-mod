@@ -11,6 +11,7 @@ pub const DEFAULT_TRIGGER_COOLDOWN_GAME_HOURS: f64 = 0.15;
 #[serde(rename_all = "snake_case")]
 pub enum SensoryTriggerKind {
     WeaponDrawnInSafeZone,
+    PlayerSneakingSpotted,
     FreshCorpseSpotted,
     ThreatSpotted,
     TheftObserved,
@@ -29,6 +30,7 @@ pub struct SensoryTriggerEvent {
 #[derive(Debug, Default, Clone)]
 struct PriorNpcSensoryState {
     saw_weapon_drawn: bool,
+    saw_player_sneaking: bool,
     known_corpses: HashSet<EntityId>,
     known_threats: HashSet<EntityId>,
 }
@@ -109,6 +111,38 @@ impl SensoryTriggerEngine {
                 });
             }
             next.saw_weapon_drawn = sees_weapon_now;
+
+            // 1b. Caught player sneaking (false -> true while NPC sees & detects player and isn't in combat)
+            let sees_sneaking_now = obs.can_see_player
+                && obs.player_is_sneaking
+                && obs.detection_level > 0
+                && !obs.npc_in_combat;
+            if sees_sneaking_now
+                && !prev.saw_player_sneaking
+                && self.can_fire(
+                    &obs.npc_id,
+                    SensoryTriggerKind::PlayerSneakingSpotted,
+                    game_time_hours,
+                )
+            {
+                self.mark_fired(
+                    &obs.npc_id,
+                    SensoryTriggerKind::PlayerSneakingSpotted,
+                    game_time_hours,
+                );
+                fired.push(SensoryTriggerEvent {
+                    npc_id: obs.npc_id.clone(),
+                    npc_name: obs.npc_name.clone(),
+                    kind: SensoryTriggerKind::PlayerSneakingSpotted,
+                    location_id: obs.location_id.clone(),
+                    summary: format!(
+                        "{} caught the player sneaking in {} ({:.1}m)",
+                        obs.npc_name, obs.location_id, obs.distance_to_player_meters
+                    ),
+                    game_time_hours,
+                });
+            }
+            next.saw_player_sneaking = sees_sneaking_now;
 
             // 2. Saw new corpse in LOS / nearby_dead_npcs
             let mut new_corpses: Vec<EntityId> = Vec::new();
@@ -347,5 +381,44 @@ mod tests {
         assert_eq!(theft.len(), 1);
         assert_eq!(theft[0].kind, SensoryTriggerKind::TheftObserved);
         assert!(engine.evaluate_crime(&[], "theft", "whiterun", 10.45).is_empty());
+    }
+
+    #[test]
+    fn player_sneaking_spotted_requires_detection_and_debounces() {
+        let mut engine = SensoryTriggerEngine::new(0.2);
+
+        // 1. Player sneaks while hidden (detection_level <= 0, can_see_player = false) -> 0 triggers
+        let mut obs = calm_obs("0x0001A66A", "Amren");
+        obs.player_is_sneaking = true;
+        obs.can_see_player = false;
+        obs.detection_level = -10;
+        assert!(engine.evaluate_snapshot(&[obs.clone()], 10.0).is_empty());
+
+        // 2. Even if can_see_player is true, detection_level <= 0 must NOT fire
+        obs.can_see_player = true;
+        obs.detection_level = 0;
+        assert!(engine.evaluate_snapshot(&[obs.clone()], 10.02).is_empty());
+
+        // 3. NPC detects sneaking player (detection_level > 0) -> fires PlayerSneakingSpotted
+        obs.detection_level = 55;
+        let fired = engine.evaluate_snapshot(&[obs.clone()], 10.05);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].kind, SensoryTriggerKind::PlayerSneakingSpotted);
+        assert!(fired[0].summary.contains("Amren caught the player sneaking"));
+
+        // 4. Staying crouched or re-crouching within cooldown -> debounced
+        assert!(engine.evaluate_snapshot(&[obs.clone()], 10.06).is_empty());
+        obs.player_is_sneaking = false;
+        assert!(engine.evaluate_snapshot(&[obs.clone()], 10.08).is_empty());
+        obs.player_is_sneaking = true;
+        assert!(engine.evaluate_snapshot(&[obs.clone()], 10.10).is_empty());
+
+        // 5. After cooldown expires -> fires again
+        obs.player_is_sneaking = false;
+        let _ = engine.evaluate_snapshot(&[obs.clone()], 10.29);
+        obs.player_is_sneaking = true;
+        let fired_again = engine.evaluate_snapshot(&[obs], 10.30);
+        assert_eq!(fired_again.len(), 1);
+        assert_eq!(fired_again[0].kind, SensoryTriggerKind::PlayerSneakingSpotted);
     }
 }

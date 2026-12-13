@@ -88,6 +88,7 @@ impl NpcLiveAwareness {
     pub fn meaningful_diff(&self, prev: &Self) -> bool {
         self.can_see_player != prev.can_see_player
             || self.can_hear_player != prev.can_hear_player
+            || (self.detection_level > 0) != (prev.detection_level > 0)
             || self.player_is_sneaking != prev.player_is_sneaking
             || self.player_weapon_drawn != prev.player_weapon_drawn
             || self.player_in_combat != prev.player_in_combat

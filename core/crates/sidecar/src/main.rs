@@ -127,6 +127,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let runtime = Arc::new(SidecarRuntime::new(world_pack, kg, orchestrator, debug_cb));
+    // M11-2: Start Save-Load-Gated AI Life Loop (strictly dormant until SessionLoad / SessionNewGame).
+    runtime.spawn_ai_life_loop();
+    // M13-2 / M13B: Start 0-LLM Living World Ticker (every 5s while armed -> native [WORLD] HUD).
+    runtime.spawn_world_sim_ticker(5);
 
     let ws_app = ws_router(runtime.clone())
         .merge(maybe_debug_router(runtime.debug_gate.clone(), debug_enabled));

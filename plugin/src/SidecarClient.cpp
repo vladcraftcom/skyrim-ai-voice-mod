@@ -370,6 +370,35 @@ std::string SidecarClient::RequestSaveCommit(const std::string& saveName, double
 }
 
 void SidecarClient::HandleInboundMessage(const std::string& json) {
+    if (json.find("\"debug_overlay_event\"") != std::string::npos) {
+        auto cat = ExtractJsonStringField(json, "category");
+        auto npc = ExtractJsonStringField(json, "npc_name");
+        auto summary = ExtractJsonStringField(json, "summary");
+        if (cat.empty()) cat = "life";
+        if (npc.empty()) npc = "AI";
+        if (!summary.empty()) {
+            std::string tag = cat;
+            for (auto& ch : tag) {
+                ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+            }
+            // Avoid duplicating NPC name when summary already starts with it (e.g. triggers)
+            std::string line;
+            if (summary.rfind(npc, 0) == 0 || npc == "AI") {
+                line = "[" + tag + "] " + summary;
+            } else {
+                line = "[" + tag + "] " + npc + ": " + summary;
+            }
+            if (line.size() > 160) {
+                line = line.substr(0, 157) + "...";
+            }
+            WriteSidecarLog("[HUD] " + line);
+            // Triggers already arrive via show_notification and banter via npc_speak;
+            // skip duplicate HUD emission for those two while still logging to console.
+            const std::string hudMsg = (cat == "trigger" || cat == "banter") ? "" : line;
+            PostToMainThreadConsoleAndHud("SkyrimAIVoiceMod " + line, hudMsg);
+        }
+        return;
+    }
     if (GameCommandExecutor::GetSingleton()->DispatchCommandJson(json)) {
         return;
     }

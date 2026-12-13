@@ -277,6 +277,20 @@ pub enum GameCommand {
         #[serde(default = "default_spatial_3d")]
         spatial_3d: bool,
     },
+    /// Live AI-layer observability entry streamed to an in-game debug HUD overlay (M12, journal#246).
+    DebugOverlayEvent {
+        /// Category tag: `"saw"`, `"heard"`, `"trigger"`, `"worldview"`, `"ambient"`, `"banter"`, `"rumor"`, `"life"`.
+        category: String,
+        /// Actor or subsystem label (e.g., `"Amren"`, `"Whiterun Guard"`, `"WorldSim"`).
+        npc_name: String,
+        /// Concise one-line headline shown in the overlay feed.
+        summary: String,
+        /// Optional deeper explanation (e.g., cause -> conclusion, certainty %, distance).
+        #[serde(default)]
+        detail: String,
+        #[serde(default)]
+        game_time_hours: f64,
+    },
 }
 
 fn default_spatial_3d() -> bool {

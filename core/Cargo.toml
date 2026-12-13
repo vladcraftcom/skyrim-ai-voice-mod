@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/domain",
+    "crates/world-sim",
     "crates/adapter-kg-sqlite",
     "crates/adapter-llm",
     "crates/adapter-asr",

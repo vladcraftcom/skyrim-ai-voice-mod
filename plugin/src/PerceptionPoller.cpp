@@ -152,7 +152,7 @@ void PerceptionPoller::PollOnMainThread() {
             if (distMeters <= kCorpseSightMeters) {
                 corpses.push_back({ actor, distMeters, true });
             }
-        } else {
+        } else if (actor->HasKeywordString("ActorTypeNPC")) {
             living.push_back({ actor, distMeters, false });
         }
     }
@@ -185,7 +185,12 @@ void PerceptionPoller::PollOnMainThread() {
         bool losArg2 = false;
         const bool hasLosToPlayer = (cand.distMeters <= kSightMeters) && npc->HasLineOfSight(player, losArg2);
         const int detectionLevel = npc->RequestDetectionLevel(player);
-        const bool canHearPlayer = hasLosToPlayer
+        // M12B-2: Detection-aware sight (preserves INV-1 wall occlusion while allowing all nearby
+        // civilians/guards who detect the player to see weapon draws and stealth crouching).
+        const bool canSeePlayer = playerSneaking
+            ? ((detectionLevel > 0) && (hasLosToPlayer || cand.distMeters <= 15.0f))
+            : (hasLosToPlayer || (detectionLevel > 0 && cand.distMeters <= kSightMeters));
+        const bool canHearPlayer = canSeePlayer
             ? (cand.distMeters <= kHearClearMeters)
             : ((cand.distMeters <= kHearWallMeters && detectionLevel > 0)
                 || (playerInCombat && cand.distMeters <= 25.0f * WitnessResolver::kWallHearingAttenuation));
@@ -211,8 +216,9 @@ void PerceptionPoller::PollOnMainThread() {
         }
 
         sig << npcId << ":"
-            << (hasLosToPlayer ? 1 : 0)
+            << (canSeePlayer ? 1 : 0)
             << (canHearPlayer ? 1 : 0)
+            << (detectionLevel > 0 ? 1 : 0)
             << (npcInCombat ? 1 : 0)
             << (npcWeaponDrawn ? 1 : 0)
             << ":" << visibleCorpseIds.size() << ";";
@@ -225,7 +231,7 @@ void PerceptionPoller::PollOnMainThread() {
             << "\"npc_name\":\"" << EscapeJsonStr(npcName) << "\","
             << "\"location_id\":\"" << EscapeJsonStr(locationId) << "\","
             << "\"is_interior\":" << (isInterior ? "true" : "false") << ","
-            << "\"can_see_player\":" << (hasLosToPlayer ? "true" : "false") << ","
+            << "\"can_see_player\":" << (canSeePlayer ? "true" : "false") << ","
             << "\"can_hear_player\":" << (canHearPlayer ? "true" : "false") << ","
             << "\"detection_level\":" << detectionLevel << ","
             << "\"distance_to_player_meters\":" << cand.distMeters << ","
@@ -240,7 +246,7 @@ void PerceptionPoller::PollOnMainThread() {
         // Structured sight: seen_entities
         arr << "\"seen_entities\":[";
         bool firstSeen = true;
-        if (hasLosToPlayer) {
+        if (canSeePlayer) {
             arr << "{\"entity_id\":\"player\",\"label\":\"Player\",\"kind\":\"player\",\"distance_meters\":"
                 << cand.distMeters << ",\"state_tags\":[";
             bool firstTag = true;

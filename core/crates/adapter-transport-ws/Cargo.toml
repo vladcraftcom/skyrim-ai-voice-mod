@@ -10,6 +10,7 @@ async-trait.workspace = true
 axum.workspace = true
 chrono.workspace = true
 domain = { path = "../domain" }
+world-sim = { path = "../world-sim" }
 futures-util.workspace = true
 reqwest.workspace = true
 serde.workspace = true

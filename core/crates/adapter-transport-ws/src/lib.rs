@@ -133,6 +133,134 @@ impl Default for OfflineWorldLoopMeta {
     }
 }
 
+/// Configuration for the Save-Load-Gated, Proximity-Scoped AI Life Loop (M11-2, journal#238).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiLifeLoopConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Maximum number of nearest living NPCs included in autonomous LLM cognition (economy circle).
+    #[serde(default = "default_economy_max_npcs")]
+    pub economy_circle_max_npcs: usize,
+    /// Maximum distance from the player (meters) for an NPC to enter the economy circle.
+    #[serde(default = "default_economy_radius_m")]
+    pub economy_circle_radius_m: f32,
+    /// Background tick interval in seconds once armed.
+    #[serde(default = "default_life_tick_secs")]
+    pub tick_interval_secs: u64,
+    /// Minimum seconds between autonomous radiant NPC-to-NPC banter exchanges.
+    #[serde(default = "default_banter_cooldown_secs")]
+    pub banter_cooldown_secs: u64,
+    /// Minimum seconds between autonomous per-NPC worldview synthesis / ambient self-talk.
+    #[serde(default = "default_worldview_cooldown_secs")]
+    pub worldview_cooldown_secs: u64,
+    /// Hard cap on autonomous LLM calls per rolling 60-second window.
+    #[serde(default = "default_max_llm_per_min")]
+    pub max_llm_calls_per_minute: u32,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_economy_max_npcs() -> usize {
+    10
+}
+fn default_economy_radius_m() -> f32 {
+    25.0
+}
+fn default_life_tick_secs() -> u64 {
+    25
+}
+fn default_banter_cooldown_secs() -> u64 {
+    45
+}
+fn default_worldview_cooldown_secs() -> u64 {
+    30
+}
+fn default_max_llm_per_min() -> u32 {
+    6
+}
+
+impl Default for AiLifeLoopConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            economy_circle_max_npcs: default_economy_max_npcs(),
+            economy_circle_radius_m: default_economy_radius_m(),
+            tick_interval_secs: default_life_tick_secs(),
+            banter_cooldown_secs: default_banter_cooldown_secs(),
+            worldview_cooldown_secs: default_worldview_cooldown_secs(),
+            max_llm_calls_per_minute: default_max_llm_per_min(),
+        }
+    }
+}
+
+/// Snapshot of one NPC currently inside the player's proximity economy circle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EconomyCircleNpc {
+    pub npc_id: String,
+    pub npc_name: String,
+    pub location_id: String,
+    pub distance_meters: f32,
+}
+
+/// Live status of the Save-Load-Gated AI Life Loop (exposed via `GET /api/life-loop/status`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiLifeLoopStatus {
+    pub armed: bool,
+    pub active_save_name: Option<String>,
+    pub config: AiLifeLoopConfig,
+    pub ticks_completed: u64,
+    pub economy_circle_npcs: Vec<EconomyCircleNpc>,
+    pub last_banter_pair: Option<(String, String)>,
+    pub last_worldview_npc: Option<String>,
+    pub llm_calls_in_window: u32,
+}
+
+/// Outcome of a single AI Life Loop tick.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiLifeTickOutcome {
+    pub ran: bool,
+    pub reason: String,
+    pub economy_circle_npcs: Vec<EconomyCircleNpc>,
+    pub worldview_npc: Option<String>,
+    pub worldview_opinions_count: usize,
+    pub banter_pair: Option<(String, String)>,
+    pub banter_lines_count: usize,
+    pub commands_pushed: usize,
+    pub offline_events_generated: Vec<String>,
+    pub new_rumor_grants: usize,
+}
+
+struct AiLifeLoopState {
+    armed: bool,
+    active_save_name: Option<String>,
+    config: AiLifeLoopConfig,
+    ticks_completed: u64,
+    last_banter_ms: u64,
+    last_worldview_ms: u64,
+    last_banter_pair: Option<(String, String)>,
+    last_worldview_npc: Option<String>,
+    llm_window_start_ms: u64,
+    llm_calls_in_window: u32,
+}
+
+impl Default for AiLifeLoopState {
+    fn default() -> Self {
+        Self {
+            armed: false,
+            active_save_name: None,
+            config: AiLifeLoopConfig::default(),
+            ticks_completed: 0,
+            last_banter_ms: 0,
+            last_worldview_ms: 0,
+            last_banter_pair: None,
+            last_worldview_npc: None,
+            llm_window_start_ms: 0,
+            llm_calls_in_window: 0,
+        }
+    }
+}
+
 /// Shared runtime state connecting WebSocket IPC, Dashboard API, and Domain Core.
 pub struct SidecarRuntime {
     pub world_pack: Arc<WorldPack>,
@@ -154,6 +282,8 @@ pub struct SidecarRuntime {
     world_loop_events: AtomicU64,
     world_loop_stop: Arc<Notify>,
     world_loop_meta: Mutex<OfflineWorldLoopMeta>,
+    ai_life: Mutex<AiLifeLoopState>,
+    world_sim: Mutex<world_sim::WorldSimEngine>,
     pub debug_gate: Arc<DebugGateState>,
 }
 
@@ -170,6 +300,7 @@ impl SidecarRuntime {
         let debug_token = std::env::var("MULTITOOL_DEBUG_TOKEN")
             .unwrap_or_else(|_| "dev-debug-token".to_string());
         let step_debug = std::env::var("MULTITOOL_STEP_DEBUG").ok().as_deref() == Some("1");
+        let world_sim_catalog = world_sim::catalogs::catalog_for_game(&world_pack.game_id);
         Self {
             world_pack,
             kg,
@@ -190,8 +321,684 @@ impl SidecarRuntime {
             world_loop_events: AtomicU64::new(0),
             world_loop_stop: Arc::new(Notify::new()),
             world_loop_meta: Mutex::new(OfflineWorldLoopMeta::default()),
+            ai_life: Mutex::new(AiLifeLoopState::default()),
+            world_sim: Mutex::new(world_sim::WorldSimEngine::with_wall_clock_seed(
+                world_sim_catalog,
+            )),
             debug_gate: Arc::new(DebugGateState::new(debug_token, step_debug)),
         }
+    }
+
+    /// Selects the nearest living NPCs within the configured proximity economy circle (M11-2).
+    pub fn select_economy_circle(&self) -> Vec<EconomyCircleNpc> {
+        let (max_npcs, radius_m) = {
+            let st = self.ai_life.lock().unwrap();
+            (
+                st.config.economy_circle_max_npcs.max(1),
+                st.config.economy_circle_radius_m.max(1.0),
+            )
+        };
+        self.orchestrator
+            .live_perception()
+            .list_fresh()
+            .into_iter()
+            .filter(|obs| obs.distance_to_player_meters <= radius_m)
+            .take(max_npcs)
+            .map(|obs| EconomyCircleNpc {
+                npc_id: obs.npc_id,
+                npc_name: obs.npc_name,
+                location_id: obs.location_id,
+                distance_meters: obs.distance_to_player_meters,
+            })
+            .collect()
+    }
+
+    pub fn ai_life_status(&self) -> AiLifeLoopStatus {
+        let circle = self.select_economy_circle();
+        let st = self.ai_life.lock().unwrap();
+        AiLifeLoopStatus {
+            armed: st.armed,
+            active_save_name: st.active_save_name.clone(),
+            config: st.config.clone(),
+            ticks_completed: st.ticks_completed,
+            economy_circle_npcs: circle,
+            last_banter_pair: st.last_banter_pair.clone(),
+            last_worldview_npc: st.last_worldview_npc.clone(),
+            llm_calls_in_window: st.llm_calls_in_window,
+        }
+    }
+
+    pub fn update_ai_life_config(&self, cfg: AiLifeLoopConfig) -> AiLifeLoopStatus {
+        {
+            let mut st = self.ai_life.lock().unwrap();
+            st.config = cfg;
+        }
+        self.ai_life_status()
+    }
+
+    async fn arm_life_loop(&self, save_name: &str, commit_id: &str) {
+        let cfg = {
+            let mut st = self.ai_life.lock().unwrap();
+            st.armed = true;
+            st.active_save_name = Some(save_name.to_string());
+            st.last_banter_ms = 0;
+            st.last_worldview_ms = 0;
+            st.config.clone()
+        };
+        self.debug_cb
+            .emit(
+                "life_loop:armed_on_save_load",
+                serde_json::json!({
+                    "save_name": save_name,
+                    "commit_id": commit_id,
+                    "enabled": cfg.enabled,
+                    "economy_circle_max_npcs": cfg.economy_circle_max_npcs,
+                    "economy_circle_radius_m": cfg.economy_circle_radius_m,
+                }),
+            )
+            .await;
+        self.record_journal(
+            Some(commit_id.to_string()),
+            "life_loop_armed",
+            format!(
+                "AI Life Loop armed on save '{save_name}' (economy circle: max {} NPCs within {:.0}m)",
+                cfg.economy_circle_max_npcs, cfg.economy_circle_radius_m
+            ),
+            serde_json::json!({
+                "save_name": save_name,
+                "economy_circle_max_npcs": cfg.economy_circle_max_npcs,
+                "economy_circle_radius_m": cfg.economy_circle_radius_m,
+            }),
+        );
+        self.push_overlay_event(
+            "life",
+            "AI Life Loop",
+            format!(
+                "Armed on '{}' (tracking up to {} NPCs within {:.0}m)",
+                save_name, cfg.economy_circle_max_npcs, cfg.economy_circle_radius_m
+            ),
+            format!("commit {}", &commit_id[..commit_id.len().min(8)]),
+            self.current_game_time(),
+        )
+        .await;
+    }
+
+    fn disarm_life_loop(&self, reason: &str) {
+        if let Ok(mut st) = self.ai_life.lock() {
+            st.armed = false;
+            st.active_save_name = None;
+        }
+        self.record_journal(
+            None,
+            "life_loop_disarmed",
+            format!("AI Life Loop disarmed ({reason})"),
+            serde_json::json!({ "reason": reason }),
+        );
+    }
+
+    /// Deterministically disambiguates generic/duplicate NPC display names (e.g. `"Whiterun Guard"`)
+    /// by appending the last 4 uppercase hex digits of `npc_id` (e.g. `"Whiterun Guard #707B"`),
+    /// while leaving unique named NPCs (`"Amren"`, `"Lucia"`, etc.) untouched (journal#258, M12B-1).
+    pub fn disambiguate_npc_display_name(
+        raw_name: &str,
+        npc_id: &str,
+        duplicate_name_in_batch: bool,
+    ) -> String {
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty() || trimmed.contains('#') {
+            return trimmed.to_string();
+        }
+        const GENERIC_TOKENS: &[&str] = &[
+            "guard",
+            "soldier",
+            "bandit",
+            "mercenary",
+            "hunter",
+            "vigilant",
+            "courier",
+            "noble",
+            "citizen",
+            "farmer",
+            "forsworn",
+            "thalmor",
+            "stormcloak",
+            "imperial",
+            "necromancer",
+            "conjurer",
+            "mage",
+            "vampire",
+            "dawnguard",
+        ];
+        let is_generic = trimmed
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| {
+                let lower = word.to_ascii_lowercase();
+                GENERIC_TOKENS.iter().any(|&tok| tok == lower)
+            });
+        if !duplicate_name_in_batch && !is_generic {
+            return trimmed.to_string();
+        }
+        let clean_id = npc_id
+            .trim()
+            .trim_start_matches("0x")
+            .trim_start_matches("0X");
+        let suffix: String = if clean_id.len() >= 4 {
+            clean_id[clean_id.len() - 4..].to_ascii_uppercase()
+        } else if !clean_id.is_empty() {
+            clean_id.to_ascii_uppercase()
+        } else {
+            "NPC".to_string()
+        };
+        format!("{trimmed} #{suffix}")
+    }
+
+    /// Auto-registers any newly observed living NPC from `PerceptionSnapshot` into the KG
+    /// so every nearby Skyrim actor has an entry in the graph alongside `world_pack.json` (M11-2).
+    async fn auto_register_observed_npcs(
+        &self,
+        observations: &[domain::NpcLiveAwareness],
+        fallback_location: &str,
+        game_time: f64,
+    ) {
+        let Ok(head) = self.ensure_head(game_time).await else {
+            return;
+        };
+        let default_loc = if self
+            .world_pack
+            .locations
+            .iter()
+            .any(|l| l.id == fallback_location)
+        {
+            fallback_location.to_string()
+        } else {
+            self.world_pack
+                .locations
+                .first()
+                .map(|l| l.id.clone())
+                .unwrap_or_else(|| "whiterun".into())
+        };
+        let mut deltas = Vec::new();
+        let mut added_names = Vec::new();
+        for obs in observations {
+            if self.kg.get_npc(&head, &obs.npc_id).await.ok().flatten().is_some() {
+                continue;
+            }
+            let loc = if self
+                .world_pack
+                .locations
+                .iter()
+                .any(|l| l.id == obs.location_id)
+            {
+                obs.location_id.clone()
+            } else {
+                default_loc.clone()
+            };
+            let npc = NpcProfile {
+                id: obs.npc_id.clone(),
+                name: obs.npc_name.clone(),
+                race: "Nord".into(),
+                gender: "Unknown".into(),
+                current_location: loc.clone(),
+                factions: vec![],
+                traits: vec!["citizen".into()],
+                base_lore: format!("{} encountered in {}.", obs.npc_name, loc),
+                player_relationship: 0.0,
+                capabilities: vec![
+                    "give_item".into(),
+                    "look_at".into(),
+                    "perceive_surroundings".into(),
+                    "get_relationship".into(),
+                    "adjust_relationship".into(),
+                    "think_aloud".into(),
+                ],
+                voice_profile: None,
+                backstory: String::new(),
+                motivations: vec![],
+                values_and_taboos: vec![],
+                speech_style: String::new(),
+                social_links: vec![],
+                knowledge_boundaries: vec![],
+                quest_archetypes: vec![],
+                is_dead: false,
+                birthsign: None,
+            };
+            added_names.push(format!("{} ({})", obs.npc_name, obs.npc_id));
+            deltas.push(GraphDelta::UpsertNpc(npc));
+            deltas.push(GraphDelta::GrantAcl(AclGrant {
+                node_id: obs.npc_id.clone(),
+                scope: AclScope::Location(loc),
+                known_since_game_time: game_time,
+                certainty: 1.0,
+                distortion_note: None,
+            }));
+        }
+        if !deltas.is_empty()
+            && let Ok(next) = self
+                .kg
+                .append_commit(
+                    &head,
+                    game_time,
+                    format!("Auto-registered {} nearby NPC(s)", added_names.len()),
+                    None,
+                    deltas,
+                )
+                .await
+        {
+            self.record_journal(
+                Some(next),
+                "npc_auto_registered",
+                format!("Auto-registered nearby NPCs in KG: {}", added_names.join(", ")),
+                serde_json::json!({ "npcs": added_names }),
+            );
+        }
+    }
+
+    /// Runs one Save-Load-Gated, Proximity-Scoped AI Life Loop tick (M11-2, journal#238).
+    /// Strictly no-op (`ran: false`, 0 LLM calls) when `armed == false` (Main Menu) or player is dead.
+    pub async fn run_ai_life_tick(
+        &self,
+        force_ignore_cooldowns: bool,
+    ) -> DomainResult<AiLifeTickOutcome> {
+        let now_ms = domain::LivePerceptionStore::now_wall_ms();
+        let (armed, cfg, can_worldview, can_banter, budget_ok) = {
+            let mut st = self.ai_life.lock().unwrap();
+            if now_ms.saturating_sub(st.llm_window_start_ms) >= 60_000 {
+                st.llm_window_start_ms = now_ms;
+                st.llm_calls_in_window = 0;
+            }
+            let can_wv = force_ignore_cooldowns
+                || st.last_worldview_ms == 0
+                || now_ms.saturating_sub(st.last_worldview_ms)
+                    >= st.config.worldview_cooldown_secs.saturating_mul(1000);
+            let can_bn = force_ignore_cooldowns
+                || st.last_banter_ms == 0
+                || now_ms.saturating_sub(st.last_banter_ms)
+                    >= st.config.banter_cooldown_secs.saturating_mul(1000);
+            let budget = st.llm_calls_in_window < st.config.max_llm_calls_per_minute;
+            (st.armed, st.config.clone(), can_wv, can_bn, budget)
+        };
+
+        if !armed || !cfg.enabled {
+            return Ok(AiLifeTickOutcome {
+                ran: false,
+                reason: if !armed {
+                    "disarmed_until_save_load".into()
+                } else {
+                    "disabled_by_config".into()
+                },
+                economy_circle_npcs: Vec::new(),
+                worldview_npc: None,
+                worldview_opinions_count: 0,
+                banter_pair: None,
+                banter_lines_count: 0,
+                commands_pushed: 0,
+                offline_events_generated: Vec::new(),
+                new_rumor_grants: 0,
+            });
+        }
+
+        let gt = self.current_game_time();
+        let head = self.ensure_head(gt).await?;
+        if self.kg.is_player_dead(&head).await.unwrap_or(false) {
+            self.disarm_life_loop("player_dead");
+            return Ok(AiLifeTickOutcome {
+                ran: false,
+                reason: "player_dead".into(),
+                economy_circle_npcs: Vec::new(),
+                worldview_npc: None,
+                worldview_opinions_count: 0,
+                banter_pair: None,
+                banter_lines_count: 0,
+                commands_pushed: 0,
+                offline_events_generated: Vec::new(),
+                new_rumor_grants: 0,
+            });
+        }
+
+        let circle = self.select_economy_circle();
+        let player_loc = circle
+            .first()
+            .map(|c| c.location_id.clone())
+            .unwrap_or_else(|| "whiterun".into());
+
+        // 1. Zero-LLM offline world & rumor step across all settlements / NPCs.
+        let world_step = self.run_world_loop_step(2.0, 1, &player_loc).await?;
+        let mut head = world_step.commit_id;
+        let sim_gt = world_step.game_time_hours;
+        if !world_step.events_generated.is_empty() {
+            self.push_overlay_event(
+                "life",
+                "WorldSim",
+                format!("Offline event: {}", world_step.events_generated.join(", ")),
+                format!(
+                    "Circle: {} nearby NPCs @ {}",
+                    circle.len(),
+                    player_loc
+                ),
+                sim_gt,
+            )
+            .await;
+        }
+        if world_step.new_rumor_grants > 0 {
+            self.push_overlay_event(
+                "rumor",
+                "Rumor Network",
+                format!(
+                    "{} new rumor grant(s) propagated across settlements",
+                    world_step.new_rumor_grants
+                ),
+                format!("game_time {:.1}h", sim_gt),
+                sim_gt,
+            )
+            .await;
+        }
+
+        let mut worldview_npc: Option<String> = None;
+        let mut worldview_opinions_count = 0usize;
+        let mut banter_pair: Option<(String, String)> = None;
+        let mut banter_lines_count = 0usize;
+        let mut commands_pushed = 0usize;
+        let mut llm_used_this_tick = 0u32;
+
+        // 2. Per-NPC Worldview Synthesis & Ambient Self-Talk strictly within Economy Circle.
+        if can_worldview && budget_ok {
+            let wv_cfg = domain::WorldviewSynthesisConfig::default();
+            for member in &circle {
+                if let Ok(wv) = self
+                    .orchestrator
+                    .synthesize_worldview_for_npc(&head, &member.npc_id, sim_gt, &wv_cfg)
+                    .await
+                    && (!wv.opinions.is_empty() || !wv.commands.is_empty())
+                {
+                    head = wv.new_commit_id;
+                    worldview_npc = Some(member.npc_id.clone());
+                    worldview_opinions_count = wv.opinions.len();
+                    llm_used_this_tick += 1;
+                    for op in &wv.opinions {
+                        self.push_overlay_event(
+                            "worldview",
+                            &member.npc_name,
+                            format!(
+                                "Concluded [{}] from {}: {}",
+                                op.sentiment, op.event_id, op.stance_summary
+                            ),
+                            op.spoken_thought.clone().unwrap_or_default(),
+                            sim_gt,
+                        )
+                        .await;
+                    }
+                    for cmd in wv.commands {
+                        if let GameCommand::NpcSpeakAmbient {
+                            ref npc_name,
+                            ref text,
+                            ..
+                        } = cmd
+                        {
+                            self.push_overlay_event(
+                                "ambient",
+                                npc_name,
+                                format!("mutters: \"{}\"", text),
+                                "3D ambient self-talk",
+                                sim_gt,
+                            )
+                            .await;
+                        }
+                        let _ = self.push_game_command(cmd).await;
+                        commands_pushed += 1;
+                    }
+                    break;
+                }
+            }
+        }
+
+        // 3. Radiant NPC-to-NPC Banter between the 2 nearest Economy Circle NPCs.
+        let still_under_budget = {
+            let st = self.ai_life.lock().unwrap();
+            st.llm_calls_in_window + llm_used_this_tick < st.config.max_llm_calls_per_minute
+        };
+        if can_banter && still_under_budget && circle.len() >= 2 {
+            let npc_a = &circle[0];
+            let npc_b = &circle[1];
+            let witnesses: Vec<String> = circle.iter().map(|c| c.npc_id.clone()).collect();
+            if let Ok(banter) = self
+                .orchestrator
+                .handle_radiant_banter(
+                    &head,
+                    &npc_a.npc_id,
+                    &npc_b.npc_id,
+                    &npc_a.location_id,
+                    &witnesses,
+                    sim_gt,
+                )
+                .await
+            {
+                banter_pair = Some((npc_a.npc_id.clone(), npc_b.npc_id.clone()));
+                banter_lines_count = banter.lines.len();
+                llm_used_this_tick += 2;
+                for (idx, (speaker_id, line_text)) in banter.lines.iter().enumerate() {
+                    let speaker_name = if speaker_id == &npc_a.npc_id {
+                        &npc_a.npc_name
+                    } else if speaker_id == &npc_b.npc_id {
+                        &npc_b.npc_name
+                    } else {
+                        speaker_id
+                    };
+                    let listener_name = if idx % 2 == 0 {
+                        &npc_b.npc_name
+                    } else {
+                        &npc_a.npc_name
+                    };
+                    self.push_overlay_event(
+                        "banter",
+                        speaker_name,
+                        format!("to {}: {}", listener_name, line_text),
+                        format!("{} <-> {} @ {}", npc_a.npc_name, npc_b.npc_name, npc_a.location_id),
+                        sim_gt,
+                    )
+                    .await;
+                }
+                for cmd in banter.commands {
+                    let _ = self.push_game_command(cmd).await;
+                    commands_pushed += 1;
+                }
+                self.record_journal(
+                    Some(banter.new_commit_id),
+                    "life_loop_banter",
+                    format!(
+                        "Economy Circle Banter: {} <-> {} @ {} ({} lines, {} gossip shared)",
+                        npc_a.npc_name,
+                        npc_b.npc_name,
+                        npc_a.location_id,
+                        banter_lines_count,
+                        banter.shared_gossip_count
+                    ),
+                    serde_json::json!({
+                        "npc_a": npc_a.npc_id,
+                        "npc_b": npc_b.npc_id,
+                        "lines": banter.lines,
+                        "shared_gossip_count": banter.shared_gossip_count,
+                    }),
+                );
+            }
+        }
+
+        {
+            let mut st = self.ai_life.lock().unwrap();
+            st.ticks_completed += 1;
+            st.llm_calls_in_window += llm_used_this_tick;
+            if worldview_npc.is_some() {
+                st.last_worldview_ms = now_ms;
+                st.last_worldview_npc = worldview_npc.clone();
+            }
+            if banter_pair.is_some() {
+                st.last_banter_ms = now_ms;
+                st.last_banter_pair = banter_pair.clone();
+            }
+        }
+
+        let outcome = AiLifeTickOutcome {
+            ran: true,
+            reason: "ok".into(),
+            economy_circle_npcs: circle,
+            worldview_npc,
+            worldview_opinions_count,
+            banter_pair,
+            banter_lines_count,
+            commands_pushed,
+            offline_events_generated: world_step.events_generated,
+            new_rumor_grants: world_step.new_rumor_grants,
+        };
+        self.debug_cb
+            .emit(
+                "life_loop:tick",
+                serde_json::to_value(&outcome).unwrap_or_default(),
+            )
+            .await;
+        Ok(outcome)
+    }
+
+    /// Spawns the background Save-Load-Gated AI Life Loop task (strictly dormant until `SessionLoad`).
+    pub fn spawn_ai_life_loop(self: &Arc<Self>) {
+        let rt = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                let secs = rt
+                    .ai_life
+                    .lock()
+                    .map(|st| st.config.tick_interval_secs.clamp(5, 300))
+                    .unwrap_or(25);
+                tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+                let armed_and_enabled = rt
+                    .ai_life
+                    .lock()
+                    .map(|st| st.armed && st.config.enabled)
+                    .unwrap_or(false);
+                if !armed_and_enabled {
+                    continue;
+                }
+                if let Err(err) = rt.run_ai_life_tick(false).await {
+                    tracing::warn!(error = %err, "AI Life Loop tick failed");
+                }
+            }
+        });
+    }
+
+    /// M13-2 (journal#273, journal#275): Runs one 0-LLM `world-sim` autonomous living-world step,
+    /// commits the generated `WorldEvent` + optional directed `RelationshipEdge` updates to KG,
+    /// propagates rumors, and broadcasts a `[WORLD]` native top-left HUD event.
+    pub async fn run_world_sim_ticker_step(
+        &self,
+        force: bool,
+    ) -> Result<Option<world_sim::WorldSimOutput>, String> {
+        if !force {
+            let armed = self
+                .ai_life
+                .lock()
+                .map(|st| st.armed && st.config.enabled)
+                .unwrap_or(false);
+            if !armed {
+                return Ok(None);
+            }
+        }
+
+        let gt = {
+            let g = self.current_game_time.lock().unwrap();
+            if *g > 0.0 { *g } else { 1.0 }
+        };
+
+        let output = {
+            let mut eng = self.world_sim.lock().unwrap();
+            eng.step_mock(&self.world_pack, gt)
+        };
+        let Some(out) = output else {
+            return Ok(None);
+        };
+
+        let head = self
+            .ensure_head(gt)
+            .await
+            .map_err(|e| format!("ensure_head failed: {e}"))?;
+
+        let engine_clone = self.world_sim.lock().unwrap().clone();
+        let new_commit = engine_clone
+            .apply_to_kg(self.kg.as_ref(), &head, &out)
+            .await
+            .map_err(|e| format!("world_sim apply_to_kg failed: {e}"))?;
+
+        self.debug_cb
+            .emit(
+                "kg:commit_created",
+                serde_json::json!({
+                    "commit_id": new_commit,
+                    "parent_id": head,
+                    "summary": format!("WorldSim: {} @ {}", out.event.event_kind, out.event.location_id),
+                    "save_label": serde_json::Value::Null,
+                }),
+            )
+            .await;
+
+        self.debug_cb
+            .emit(
+                "world_sim:event_generated",
+                serde_json::json!({
+                    "commit_id": new_commit,
+                    "event_id": out.event.id,
+                    "event_kind": out.event.event_kind,
+                    "category": out.category,
+                    "location_id": out.event.location_id,
+                    "location_name": out.location_name,
+                    "hud_summary": out.hud_summary,
+                    "primary_npc": out.primary_npc_name,
+                    "secondary_npc": out.secondary_npc_name,
+                    "relationship_deltas": out.relationship_adjustments.len(),
+                }),
+            )
+            .await;
+
+        let _ = self
+            .orchestrator
+            .advance_time_and_propagate(&new_commit, gt)
+            .await;
+
+        self.record_journal(
+            Some(new_commit),
+            "world_sim",
+            format!("[WORLD] {}: {}", out.location_name, out.hud_summary),
+            serde_json::to_value(&out).unwrap_or_default(),
+        );
+
+        self.push_overlay_event(
+            "world",
+            &out.location_name,
+            out.hud_summary.clone(),
+            format!("{} ({})", out.event.event_kind, out.category),
+            gt,
+        )
+        .await;
+
+        Ok(Some(out))
+    }
+
+    /// M13-2: Spawns the 0-LLM Living World Ticker (fires every `interval_secs` while armed).
+    pub fn spawn_world_sim_ticker(self: &Arc<Self>, interval_secs: u64) {
+        let rt = Arc::clone(self);
+        let secs = interval_secs.clamp(5, 300);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+                let armed_and_enabled = rt
+                    .ai_life
+                    .lock()
+                    .map(|st| st.armed && st.config.enabled)
+                    .unwrap_or(false);
+                if !armed_and_enabled {
+                    continue;
+                }
+                if let Err(err) = rt.run_world_sim_ticker_step(false).await {
+                    tracing::warn!(error = %err, "Living World Ticker step failed");
+                }
+            }
+        });
     }
 
     pub fn world_loop_status(&self) -> WorldLoopStatus {
@@ -503,6 +1310,90 @@ impl SidecarRuntime {
         receivers
     }
 
+    /// Streams a live AI-layer observability entry to the in-game debug overlay (M12-1, journal#247).
+    pub async fn push_overlay_event(
+        &self,
+        category: &str,
+        npc_name: impl Into<String>,
+        summary: impl Into<String>,
+        detail: impl Into<String>,
+        game_time_hours: f64,
+    ) -> usize {
+        let npc_name = npc_name.into();
+        let summary = summary.into();
+        let detail = detail.into();
+        let cmd = GameCommand::DebugOverlayEvent {
+            category: category.to_string(),
+            npc_name: npc_name.clone(),
+            summary: summary.clone(),
+            detail: detail.clone(),
+            game_time_hours,
+        };
+        let env = Envelope::new(game_time_hours, cmd);
+        let receivers = self.outbound_cmd_tx.send(env).unwrap_or(0);
+        self.debug_cb
+            .emit(
+                "overlay:event_emitted",
+                serde_json::json!({
+                    "category": category,
+                    "npc_name": npc_name,
+                    "summary": summary,
+                    "detail": detail,
+                    "game_time_hours": game_time_hours,
+                    "receivers": receivers,
+                }),
+            )
+            .await;
+        receivers
+    }
+
+    /// M13B-1: Resolves an actor/witness FormID (`"0x0001A66A"`, `"player"`, etc.) to a
+    /// human-readable display name (`"Amren"`, `"Whiterun Guard #00F7"`, `"Player"`).
+    pub async fn resolve_actor_display_name(&self, commit_id: &str, actor_id: &str) -> String {
+        if actor_id.eq_ignore_ascii_case("player") {
+            return "Player".to_string();
+        }
+        if actor_id.eq_ignore_ascii_case("unknown") {
+            return "unknown attacker".to_string();
+        }
+        if let Some(obs) = self
+            .orchestrator
+            .live_perception()
+            .get_fresh(&actor_id.to_string())
+        {
+            if !obs.npc_name.trim().is_empty() {
+                return Self::disambiguate_npc_display_name(&obs.npc_name, actor_id, false);
+            }
+        }
+        if let Some(npc) = self.world_pack.npcs.iter().find(|n| n.id == actor_id) {
+            return Self::disambiguate_npc_display_name(&npc.name, actor_id, false);
+        }
+        if let Ok(Some(npc)) = self
+            .kg
+            .get_npc(&commit_id.to_string(), &actor_id.to_string())
+            .await
+        {
+            return Self::disambiguate_npc_display_name(&npc.name, actor_id, false);
+        }
+        actor_id.to_string()
+    }
+
+    /// M13B-1: Formats up to 3 witness names (`"Amren, Whiterun Guard #00F7 (+2)"`).
+    async fn format_witness_list(&self, commit_id: &str, witness_ids: &[String]) -> String {
+        let mut names = Vec::new();
+        for wid in witness_ids.iter().take(3) {
+            let name = self.resolve_actor_display_name(commit_id, wid).await;
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        if witness_ids.len() > 3 {
+            format!("{} (+{})", names.join(", "), witness_ids.len() - 3)
+        } else {
+            names.join(", ")
+        }
+    }
+
     pub fn current_game_time(&self) -> f64 {
         *self.current_game_time.lock().unwrap()
     }
@@ -688,6 +1579,7 @@ impl SidecarRuntime {
                     format!("New game ({game_id} / {world_pack})"),
                     serde_json::json!({ "commit_id": cid }),
                 );
+                self.arm_life_loop("new_game", &cid).await;
                 Ok(vec![GameCommand::ConsoleNotice {
                     text: format!("AI Core initialized (commit {cid})"),
                 }])
@@ -732,6 +1624,7 @@ impl SidecarRuntime {
                             format!("Loaded '{save_name}' -> HEAD switched to {}", rec.commit_id),
                             serde_json::json!({ "save_name": save_name, "commit_id": rec.commit_id }),
                         );
+                        self.arm_life_loop(&save_name, &rec.commit_id).await;
                         Ok(vec![GameCommand::ConsoleNotice {
                             text: format!(
                                 "AI Core loaded save '{save_name}' (commit {})",
@@ -784,6 +1677,7 @@ impl SidecarRuntime {
                                 "save_name": save_name,
                             }),
                         );
+                        self.arm_life_loop(&save_name, &fallback_cid).await;
                         Ok(vec![GameCommand::ConsoleNotice {
                             text: format!(
                                 "AI Core forked clean branch for '{save_name}' (commit {fallback_cid})"
@@ -912,9 +1806,26 @@ impl SidecarRuntime {
                 let game_time = ev.game_time;
                 let summary = format!("WorldEvent: {} @ {} — {}", ev.event_kind, ev.location_id, ev.summary);
                 let payload = serde_json::to_value(&ev).unwrap_or_default();
+                let witness_count = ev.witnesses.len();
+                let is_player_event = ev.actor_id == "player";
+                let ev_loc = ev.location_id.clone();
+                let ev_kind = ev.event_kind.clone();
+                let ev_summary = ev.summary.clone();
                 let next = self.orchestrator.record_world_event(&head, ev).await?;
                 self.record_journal(Some(next.clone()), "world_event", summary, payload);
                 let _ = self.check_and_commit_escalations(&next, game_time).await?;
+                // M13 / journal#285: High-severity witnessed player events (e.g. assault/combat)
+                // are immediately persisted to the long-term KG and shown in the native HUD.
+                if is_player_event && witness_count > 0 {
+                    self.push_overlay_event(
+                        "witness",
+                        &ev_loc,
+                        format!("{ev_summary} ({witness_count} witness(es) saved to KG)"),
+                        ev_kind,
+                        game_time,
+                    )
+                    .await;
+                }
                 Ok(Vec::new())
             }
             GameEvent::GameTimeAdvanced {
@@ -1081,7 +1992,7 @@ impl SidecarRuntime {
             } => {
                 self.bump_game_time(game_time_hours);
                 let head = self.ensure_head(game_time_hours).await?;
-                let (next, mut cmds) = self
+                let (next, cmds) = self
                     .orchestrator
                     .handle_location_entered(&head, &location_id, game_time_hours)
                     .await?;
@@ -1093,30 +2004,10 @@ impl SidecarRuntime {
                         serde_json::to_value(&cmds).unwrap_or_default(),
                     );
                 }
-                // Lazy per-settlement worldview synthesis on cell/hold entry (journal#104, journal#187)
-                if let Ok(wv) = self
-                    .orchestrator
-                    .synthesize_worldview_for_location(
-                        &next,
-                        &location_id,
-                        game_time_hours,
-                        &domain::WorldviewSynthesisConfig::default(),
-                    )
-                    .await
-                {
-                    if !wv.opinions.is_empty() {
-                        self.record_journal(
-                            Some(wv.new_commit_id),
-                            "worldview_synthesized",
-                            format!(
-                                "Entered {location_id}: synthesized {} worldview opinion(s)",
-                                wv.opinions.len()
-                            ),
-                            serde_json::to_value(&wv.opinions).unwrap_or_default(),
-                        );
-                    }
-                    cmds.extend(wv.commands);
-                }
+                // Fix journal#277: Do NOT run synchronous all-NPC worldview synthesis inside
+                // LocationEntered (which stalled WS read loops for ~90s on large settlements).
+                // AiLifeLoop already synthesizes worldviews asynchronously & rate-limited for
+                // the nearby 10-NPC Economy Circle.
                 Ok(cmds)
             }
             GameEvent::SimulationTick {
@@ -1161,7 +2052,12 @@ impl SidecarRuntime {
             } => {
                 self.bump_game_time(game_time_hours);
                 let head = self.ensure_head(game_time_hours).await?;
-                let has_bystanders = witnesses.iter().any(|w| w != &target_id);
+                let bystander_ids: Vec<String> = witnesses
+                    .iter()
+                    .filter(|w| w.as_str() != target_id.as_str())
+                    .cloned()
+                    .collect();
+                let has_bystanders = !bystander_ids.is_empty();
                 let (propagation_radius, effective_witnesses) = if has_bystanders {
                     let mut all = witnesses;
                     if !all.contains(&target_id) {
@@ -1173,13 +2069,15 @@ impl SidecarRuntime {
                     // zero settlement blast_radius edges and zero local reputation leak (INV-1 / journal#84).
                     (PropagationRadius::WitnessesOnly, vec![target_id.clone()])
                 };
+                let target_name = self.resolve_actor_display_name(&head, &target_id).await;
+                let attacker_name = self.resolve_actor_display_name(&head, &attacker_id).await;
                 let ev = WorldEvent {
                     id: format!("ev_hit_{}", Uuid::new_v4().simple()),
                     event_kind: "combat_hit".into(),
                     actor_id: attacker_id,
                     location_id: location_id.clone(),
                     game_time: game_time_hours,
-                    summary: format!("Player struck {target_id} in {location_id}."),
+                    summary: format!("{attacker_name} struck {target_name} in {location_id}."),
                     significance: 0.45,
                     perception_radius_meters: 25.0,
                     perception_channel: PerceptionChannel::Sight,
@@ -1196,6 +2094,22 @@ impl SidecarRuntime {
                     serde_json::to_value(&ev).unwrap_or_default(),
                 );
                 let _ = self.check_and_commit_escalations(&next, game_time_hours).await?;
+                let hud_summary = if has_bystanders {
+                    let witness_names = self.format_witness_list(&next, &bystander_ids).await;
+                    format!(
+                        "{attacker_name} attacked {target_name} — witnessed by {witness_names} [saved to KG]"
+                    )
+                } else {
+                    format!("{attacker_name} attacked {target_name} — no bystanders (victim-only)")
+                };
+                self.push_overlay_event(
+                    "assault",
+                    &location_id,
+                    hud_summary,
+                    format!("bystanders={}", bystander_ids.len()),
+                    game_time_hours,
+                )
+                .await;
                 Ok(Vec::new())
             }
             GameEvent::ActorDeath {
@@ -1210,6 +2124,7 @@ impl SidecarRuntime {
                 self.bump_game_time(game_time_hours);
                 let head = self.ensure_head(game_time_hours).await?;
                 let is_player_killer = killer_id == "player";
+                let killer_name = self.resolve_actor_display_name(&head, &killer_id).await;
                 let ev = WorldEvent {
                     id: format!("ev_death_{}", Uuid::new_v4().simple()),
                     event_kind: "actor_death".into(),
@@ -1217,7 +2132,7 @@ impl SidecarRuntime {
                     location_id: location_id.clone(),
                     game_time: game_time_hours,
                     summary: format!(
-                        "{victim_name} ({victim_id}) was slain by {killer_id} in {location_id}."
+                        "{victim_name} ({victim_id}) was slain by {killer_name} in {location_id}."
                     ),
                     significance: 0.85,
                     perception_radius_meters: 30.0,
@@ -1263,6 +2178,22 @@ impl SidecarRuntime {
                     serde_json::to_value(&ev).unwrap_or_default(),
                 );
                 let _ = self.check_and_commit_escalations(&next, game_time_hours).await?;
+                let hud_summary = if !witnesses.is_empty() {
+                    let witness_names = self.format_witness_list(&next, &witnesses).await;
+                    format!(
+                        "{victim_name} slain by {killer_name} — witnessed by {witness_names} [saved to KG]"
+                    )
+                } else {
+                    format!("{victim_name} slain by {killer_name} — unwitnessed (INV-1)")
+                };
+                self.push_overlay_event(
+                    "death",
+                    &location_id,
+                    hud_summary,
+                    format!("witnesses={}", witnesses.len()),
+                    game_time_hours,
+                )
+                .await;
                 Ok(Vec::new())
             }
             GameEvent::PlayerDied {
@@ -1295,6 +2226,7 @@ impl SidecarRuntime {
                         }),
                     )
                     .await;
+                self.disarm_life_loop("player_died");
                 self.record_journal(
                     Some(next),
                     "player_died",
@@ -1347,6 +2279,22 @@ impl SidecarRuntime {
                     serde_json::to_value(&ev).unwrap_or_default(),
                 );
                 let _ = self.check_and_commit_escalations(&next, game_time_hours).await?;
+                let crime_hud = if !ev.witnesses.is_empty() {
+                    let witness_names = self.format_witness_list(&next, &ev.witnesses).await;
+                    format!(
+                        "Crime ({crime_kind}) — witnessed by {witness_names} [saved to KG]"
+                    )
+                } else {
+                    format!("Crime ({crime_kind}) — unwitnessed (INV-1)")
+                };
+                self.push_overlay_event(
+                    "crime",
+                    &location_id,
+                    crime_hud,
+                    format!("witnesses={}", ev.witnesses.len()),
+                    game_time_hours,
+                )
+                .await;
                 let triggers = self
                     .sensory_triggers
                     .lock()
@@ -1496,8 +2444,27 @@ impl SidecarRuntime {
                 game_time_hours,
                 location_id,
                 is_interior,
-                observations,
+                mut observations,
             } => {
+                // M12B-1 (journal#258): Disambiguate generic/duplicate NPC names (e.g. "Whiterun Guard #707B")
+                // before trigger evaluation, auto-registration, perception storage, and overlay streaming.
+                let mut name_counts: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
+                for obs in &observations {
+                    *name_counts
+                        .entry(obs.npc_name.trim().to_ascii_lowercase())
+                        .or_insert(0) += 1;
+                }
+                for obs in &mut observations {
+                    let dup = name_counts
+                        .get(&obs.npc_name.trim().to_ascii_lowercase())
+                        .copied()
+                        .unwrap_or(0)
+                        > 1;
+                    obs.npc_name =
+                        Self::disambiguate_npc_display_name(&obs.npc_name, &obs.npc_id, dup);
+                }
+
                 // Option B Layer 1 (journal#109, journal#110): Zero-LLM Sensory Trigger Engine.
                 let triggers = self
                     .sensory_triggers
@@ -1506,6 +2473,11 @@ impl SidecarRuntime {
                     .unwrap_or_default();
 
                 // P-5 (journal#98): Ephemeral RAM-only update — strictly 0 KG commits!
+                let is_armed = self.ai_life.lock().map(|s| s.armed).unwrap_or(false);
+                if is_armed && !observations.is_empty() {
+                    self.auto_register_observed_npcs(&observations, &location_id, game_time_hours)
+                        .await;
+                }
                 let changed = self
                     .orchestrator
                     .live_perception()
@@ -1523,6 +2495,66 @@ impl SidecarRuntime {
                             }),
                         )
                         .await;
+                    // M12-1 / M12B-1 / journal#282: Stream human-readable [SAW] and [HEARD] perception
+                    // transitions. Prioritize weapon-drawn / sneaking / combat visibility (up to 12 NPCs)
+                    // and suppress noisy routine [HEARD] (faint_movement/footsteps) during high-signal
+                    // weapon/sneak alerts so Skyrim's native top-left HUD queue is never flooded.
+                    let has_high_signal = changed.iter().any(|o| {
+                        o.player_weapon_drawn || o.player_is_sneaking || o.player_in_combat
+                    });
+                    let overlay_limit = if has_high_signal { 12 } else { 4 };
+                    for obs in changed.iter().take(overlay_limit) {
+                        if obs.can_see_player {
+                            let mut tags = Vec::new();
+                            if obs.player_weapon_drawn {
+                                tags.push("weapon drawn");
+                            }
+                            if obs.player_is_sneaking {
+                                tags.push("sneaking");
+                            }
+                            if obs.player_in_combat {
+                                tags.push("in combat");
+                            }
+                            let extra = if tags.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" [{}]", tags.join(", "))
+                            };
+                            self.push_overlay_event(
+                                "saw",
+                                &obs.npc_name,
+                                format!(
+                                    "saw Player ({:.1}m){extra}",
+                                    obs.distance_to_player_meters
+                                ),
+                                format!("det={} @ {}", obs.detection_level, obs.location_id),
+                                game_time_hours,
+                            )
+                            .await;
+                        }
+                        let suppress_routine_heard = obs.player_weapon_drawn
+                            || obs.player_is_sneaking
+                            || obs.player_in_combat;
+                        if !suppress_routine_heard
+                            && (obs.can_hear_player || !obs.heard_signals.is_empty())
+                        {
+                            let sig_desc = obs
+                                .heard_signals
+                                .first()
+                                .map(|s| format!("{} ({:.1}m)", s.signal_kind, s.distance_meters))
+                                .unwrap_or_else(|| {
+                                    format!("player nearby ({:.1}m)", obs.distance_to_player_meters)
+                                });
+                            self.push_overlay_event(
+                                "heard",
+                                &obs.npc_name,
+                                format!("heard {sig_desc}"),
+                                format!("@ {}", obs.location_id),
+                                game_time_hours,
+                            )
+                            .await;
+                        }
+                    }
                 }
 
                 let mut reaction_cmds = Vec::new();
@@ -1539,6 +2571,14 @@ impl SidecarRuntime {
                         trig.summary.clone(),
                         serde_json::to_value(&trig).unwrap_or_default(),
                     );
+                    self.push_overlay_event(
+                        "trigger",
+                        &trig.npc_name,
+                        trig.summary.clone(),
+                        format!("{:?}", trig.kind),
+                        game_time_hours,
+                    )
+                    .await;
                     reaction_cmds.push(GameCommand::ShowNotification {
                         text: trig.summary.clone(),
                     });
@@ -1993,11 +3033,14 @@ mod tests {
         }))
         .await
         .unwrap();
-        let save_msg = ws.next().await.unwrap().unwrap().into_text().unwrap();
-        let save_env: Envelope<GameCommand> = serde_json::from_str(&save_msg).unwrap();
-        let saved_commit = match save_env.body {
-            GameCommand::SaveCommitAck { commit_id, .. } => commit_id,
-            other => panic!("expected SaveCommitAck, got {other:?}"),
+        let saved_commit = loop {
+            let save_msg = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let save_env: Envelope<GameCommand> = serde_json::from_str(&save_msg).unwrap();
+            match save_env.body {
+                GameCommand::SaveCommitAck { commit_id, .. } => break commit_id,
+                GameCommand::DebugOverlayEvent { .. } => continue,
+                other => panic!("expected SaveCommitAck, got {other:?}"),
+            }
         };
 
         ws.send(send_ev(GameEvent::SessionLoad {
@@ -2006,7 +3049,14 @@ mod tests {
         }))
         .await
         .unwrap();
-        let _load_ack = ws.next().await.unwrap().unwrap();
+        loop {
+            let load_msg = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let load_env: Envelope<GameCommand> = serde_json::from_str(&load_msg).unwrap();
+            if matches!(load_env.body, GameCommand::DebugOverlayEvent { .. }) {
+                continue;
+            }
+            break;
+        }
 
         ws.send(send_ev(GameEvent::PlayerUtterance {
             npc_id: "0x0002BF9E".into(),
@@ -2025,11 +3075,15 @@ mod tests {
         .await
         .unwrap();
 
-        let msg1 = ws.next().await.unwrap().unwrap().into_text().unwrap();
-        let msg2 = ws.next().await.unwrap().unwrap().into_text().unwrap();
-        let env1: Envelope<GameCommand> = serde_json::from_str(&msg1).unwrap();
-        let env2: Envelope<GameCommand> = serde_json::from_str(&msg2).unwrap();
-        let cmds = vec![env1.body, env2.body];
+        let mut cmds = Vec::new();
+        while cmds.len() < 2 {
+            let msg = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let env: Envelope<GameCommand> = serde_json::from_str(&msg).unwrap();
+            if matches!(env.body, GameCommand::DebugOverlayEvent { .. }) {
+                continue;
+            }
+            cmds.push(env.body);
+        }
         assert!(cmds.iter().any(|c| matches!(c, GameCommand::TransferCurrency { direction, .. } if direction == "npc_to_player")));
         assert!(cmds.iter().any(|c| matches!(c, GameCommand::NpcSpeak { npc_id, .. } if npc_id == "0x0002BF9E")));
     }
@@ -2822,5 +3876,715 @@ mod tests {
                 node.summary
             );
         }
+    }
+
+    #[tokio::test]
+    async fn m11_2_save_load_gated_economy_circle_ai_life_loop() {
+        let runtime = build_runtime();
+
+        // 1. Before SessionLoad (Main Menu): strictly disarmed -> 0 LLM calls.
+        assert!(!runtime.ai_life_status().armed);
+        let before_calls = runtime.orchestrator.cost_tracker().snapshot().total_calls;
+        let pre_tick = runtime.run_ai_life_tick(true).await.unwrap();
+        assert!(!pre_tick.ran);
+        assert_eq!(pre_tick.reason, "disarmed_until_save_load");
+        assert_eq!(
+            runtime.orchestrator.cost_tracker().snapshot().total_calls,
+            before_calls,
+            "Main Menu must make 0 LLM calls"
+        );
+
+        // 2. SessionLoad arms the AI Life Loop and emits life_loop:armed_on_save_load.
+        runtime
+            .process_game_event(GameEvent::SessionLoad {
+                commit_id: "".into(),
+                save_name: "Whiterun_Save01".into(),
+            })
+            .await
+            .unwrap();
+        assert!(runtime.ai_life_status().armed);
+        assert_eq!(
+            runtime.ai_life_status().active_save_name.as_deref(),
+            Some("Whiterun_Save01")
+        );
+
+        // Emit a witnessed event in Whiterun so Economy Circle NPCs have an undigested event.
+        runtime
+            .process_game_event(GameEvent::WorldEventOccurred(WorldEvent {
+                id: "ev_m11_2_dragon".into(),
+                event_kind: "dragon_attack".into(),
+                actor_id: "world_sim".into(),
+                location_id: "whiterun".into(),
+                game_time: 1.0,
+                summary: "A dragon circled Dragonsreach and roared over Whiterun!".into(),
+                significance: 0.95,
+                perception_radius_meters: 50.0,
+                perception_channel: PerceptionChannel::Sight,
+                propagation_radius: PropagationRadius::Unbounded,
+                reputation_delta: 0.0,
+                witnesses: vec!["0x0001A677".into(), "0x00013BB9".into()],
+                involved_factions: vec![],
+            }))
+            .await
+            .unwrap();
+
+        // 3. Feed 6 NPCs via PerceptionSnapshot: 3 within 20m, 3 outside (24m-35m).
+        let make_obs = |id: &str, name: &str, dist: f32| domain::NpcLiveAwareness {
+            npc_id: id.into(),
+            npc_name: name.into(),
+            location_id: "whiterun".into(),
+            is_interior: false,
+            can_see_player: dist <= 20.0,
+            can_hear_player: dist <= 18.0,
+            detection_level: 50,
+            distance_to_player_meters: dist,
+            player_is_sneaking: false,
+            player_weapon_drawn: false,
+            player_in_combat: false,
+            npc_in_combat: false,
+            npc_weapon_drawn: false,
+            npc_health_pct: 1.0,
+            npc_activity: None,
+            seen_entities: vec![],
+            heard_signals: vec![],
+            nearby_living_npcs: vec![],
+            nearby_dead_npcs: vec![],
+            updated_game_time: 1.5,
+            updated_wall_ms: 0,
+        };
+        runtime
+            .process_game_event(GameEvent::PerceptionSnapshot {
+                game_time_hours: 1.5,
+                location_id: "whiterun".into(),
+                is_interior: false,
+                observations: vec![
+                    make_obs("0x0001A677", "Adrianne Avenicci", 4.0),
+                    make_obs("0x00013BB9", "Ulfberth War-Bear", 7.5),
+                    make_obs("0x000D3E79", "Dynamic Whiterun Guard", 15.0),
+                    make_obs("0x0001A69A", "Distant NPC 1", 24.0),
+                    make_obs("0x0001A69B", "Distant NPC 2", 29.0),
+                    make_obs("0x0001A69C", "Distant NPC 3", 35.0),
+                ],
+            })
+            .await
+            .unwrap();
+
+        let mut cap3 = AiLifeLoopConfig::default();
+        cap3.economy_circle_max_npcs = 3;
+        cap3.economy_circle_radius_m = 20.0;
+        runtime.update_ai_life_config(cap3);
+
+        let circle = runtime.select_economy_circle();
+        assert_eq!(circle.len(), 3, "Economy circle must cap at max_nearby_npcs=3 within 20m");
+        assert_eq!(circle[0].npc_id, "0x0001A677");
+        assert_eq!(circle[1].npc_id, "0x00013BB9");
+        assert_eq!(circle[2].npc_id, "0x000D3E79");
+
+        // Verify dynamically encountered NPC was auto-registered into KG.
+        let head = runtime.kg.head().await.unwrap().unwrap();
+        assert!(
+            runtime.kg.get_npc(&head, &"0x000D3E79".into()).await.unwrap().is_some(),
+            "Nearby dynamic NPC must be auto-registered in KG"
+        );
+
+        // 4. Run AI Life Loop tick -> worldview synthesis + radiant banter between nearest 2 NPCs!
+        let tick = runtime.run_ai_life_tick(true).await.unwrap();
+        assert!(tick.ran);
+        assert_eq!(tick.economy_circle_npcs.len(), 3);
+        assert!(tick.worldview_npc.is_some(), "Expected worldview synthesis for an economy circle NPC");
+        assert_eq!(
+            tick.banter_pair,
+            Some(("0x0001A677".into(), "0x00013BB9".into())),
+            "Expected radiant banter between the 2 nearest NPCs"
+        );
+        assert!(tick.banter_lines_count >= 2);
+        assert!(tick.commands_pushed >= 2);
+
+        // 5. PlayerDied disarms the AI Life Loop cleanly.
+        runtime
+            .process_game_event(GameEvent::PlayerDied {
+                killer_id: "0xFF000123".into(),
+                location_id: "whiterun".into(),
+                game_time_hours: 4.0,
+            })
+            .await
+            .unwrap();
+        assert!(!runtime.ai_life_status().armed);
+        let dead_tick = runtime.run_ai_life_tick(true).await.unwrap();
+        assert!(!dead_tick.ran);
+    }
+
+    #[tokio::test]
+    async fn m12_1_live_ai_overlay_event_stream_and_ten_npc_circle() {
+        let runtime = build_runtime();
+        let mut rx = runtime.outbound_cmd_tx.subscribe();
+
+        // 1. Default Economy Circle supports 10 nearby NPCs within 25m.
+        let cfg = runtime.ai_life_status().config;
+        assert_eq!(cfg.economy_circle_max_npcs, 10);
+        assert!((cfg.economy_circle_radius_m - 25.0).abs() < 0.01);
+
+        // 2. Arm on SessionLoad -> pushes [life] overlay event.
+        runtime
+            .process_game_event(GameEvent::SessionLoad {
+                commit_id: "".into(),
+                save_name: "Whiterun_10NPC_Test".into(),
+            })
+            .await
+            .unwrap();
+
+        // Emit a witnessed event in Whiterun so worldview synthesis triggers.
+        runtime
+            .process_game_event(GameEvent::WorldEventOccurred(WorldEvent {
+                id: "ev_m12_dragon".into(),
+                event_kind: "dragon_attack".into(),
+                actor_id: "world_sim".into(),
+                location_id: "whiterun".into(),
+                game_time: 10.0,
+                summary: "A dragon soared over Whiterun's market square!".into(),
+                significance: 0.95,
+                perception_radius_meters: 50.0,
+                perception_channel: PerceptionChannel::Sight,
+                propagation_radius: PropagationRadius::Unbounded,
+                reputation_delta: 0.0,
+                witnesses: vec!["0x0001A677".into(), "0x00013BB9".into()],
+                involved_factions: vec![],
+            }))
+            .await
+            .unwrap();
+
+        // 3. Feed 10 nearby NPCs (within 25m) via PerceptionSnapshot, with weapon drawn -> saw + heard + trigger.
+        let mut obs_list = Vec::new();
+        let base_ids = [
+            ("0x0001A677", "Adrianne Avenicci", 3.0f32),
+            ("0x00013BB9", "Ulfberth War-Bear", 5.0),
+            ("0x0001A66A", "Amren", 7.0),
+            ("0x0002C90F", "Brenuin", 9.0),
+            ("0x0003707B", "Whiterun Guard 1", 11.0),
+            ("0x00037070", "Whiterun Guard 2", 13.0),
+            ("0x00037058", "Whiterun Guard 3", 15.0),
+            ("0x001000F7", "Whiterun Guard 4", 17.0),
+            ("0x03003F5E", "Lucia", 19.0),
+            ("0x00013BB2", "Belethor", 22.0),
+        ];
+        for (id, name, dist) in base_ids {
+            obs_list.push(domain::NpcLiveAwareness {
+                npc_id: id.into(),
+                npc_name: name.into(),
+                location_id: "whiterun".into(),
+                is_interior: false,
+                can_see_player: true,
+                can_hear_player: dist <= 12.0,
+                detection_level: 80,
+                distance_to_player_meters: dist,
+                player_is_sneaking: false,
+                player_weapon_drawn: false,
+                player_in_combat: false,
+                npc_in_combat: false,
+                npc_weapon_drawn: false,
+                npc_health_pct: 1.0,
+                npc_activity: None,
+                seen_entities: vec![],
+                heard_signals: if dist <= 12.0 {
+                    vec![domain::HeardSignal {
+                        source_id: Some("player".into()),
+                        signal_kind: "footsteps".into(),
+                        summary: "Player footsteps".into(),
+                        distance_meters: dist,
+                        muffled_by_wall: false,
+                    }]
+                } else {
+                    vec![]
+                },
+                nearby_living_npcs: vec![],
+                nearby_dead_npcs: vec![],
+                updated_game_time: 10.5,
+                updated_wall_ms: 0,
+            });
+        }
+        runtime
+            .process_game_event(GameEvent::PerceptionSnapshot {
+                game_time_hours: 10.5,
+                location_id: "whiterun".into(),
+                is_interior: false,
+                observations: obs_list.clone(),
+            })
+            .await
+            .unwrap();
+
+        let circle = runtime.select_economy_circle();
+        assert_eq!(circle.len(), 10, "Economy Circle must track all 10 nearby NPCs within 25m");
+
+        // Now draw weapon to fire a Layer-1 sensory trigger!
+        obs_list[0].player_weapon_drawn = true;
+        runtime
+            .process_game_event(GameEvent::PerceptionSnapshot {
+                game_time_hours: 10.6,
+                location_id: "whiterun".into(),
+                is_interior: false,
+                observations: obs_list,
+            })
+            .await
+            .unwrap();
+
+        // 4. Run AI Life Loop tick -> emits rumor, worldview, ambient, and banter overlay events.
+        let tick = runtime.run_ai_life_tick(true).await.unwrap();
+        assert!(tick.ran);
+        assert_eq!(tick.economy_circle_npcs.len(), 10);
+
+        // 5. Collect all outbound DebugOverlayEvent commands from broadcast channel.
+        let mut categories = std::collections::HashSet::new();
+        while let Ok(env) = rx.try_recv() {
+            if let GameCommand::DebugOverlayEvent { category, .. } = env.body {
+                // Verify JSON serialization shape matches wire contract.
+                let json = serde_json::to_value(&GameCommand::DebugOverlayEvent {
+                    category: category.clone(),
+                    npc_name: "Test".into(),
+                    summary: "Test".into(),
+                    detail: String::new(),
+                    game_time_hours: 10.0,
+                })
+                .unwrap();
+                assert_eq!(json["type"], "debug_overlay_event");
+                categories.insert(category);
+            }
+        }
+        for expected in ["life", "saw", "heard", "trigger", "worldview", "banter", "rumor"] {
+            assert!(
+                categories.contains(expected),
+                "Missing expected DebugOverlayEvent category '{expected}'; got: {categories:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn m12b_1_all_npc_weapon_draw_sneak_spotted_and_guard_disambiguation() {
+        let runtime = build_runtime();
+        let mut rx = runtime.outbound_cmd_tx.subscribe();
+
+        // 1. Arm life loop on save load
+        runtime
+            .process_game_event(GameEvent::SessionLoad {
+                save_name: "Whiterun_M12B_Test".into(),
+                commit_id: String::new(),
+            })
+            .await
+            .unwrap();
+
+        // 2. Build 10 mixed NPCs: 7 civilians + 3 separate Whiterun Guard instances
+        let npcs = [
+            ("0x0001A66A", "Amren", 3.5),
+            ("0x0001A677", "Adrianne Avenicci", 4.5),
+            ("0x00013BB9", "Ulfberth War-Bear", 5.5),
+            ("0x0002C90F", "Brenuin", 6.5),
+            ("0x03003F5E", "Lucia", 7.5),
+            ("0x0001A696", "Belethor", 8.5),
+            ("0x00013BBE", "Ysolda", 9.5),
+            ("0x001000F7", "Whiterun Guard", 10.5),
+            ("0x0003707B", "Whiterun Guard", 11.5),
+            ("0x00037058", "Whiterun Guard", 12.5),
+        ];
+
+        let make_batch = |weapon: bool, sneaking: bool, det: i32, can_see: bool, t: f64| {
+            npcs.iter()
+                .map(|(id, name, dist)| domain::NpcLiveAwareness {
+                    npc_id: (*id).into(),
+                    npc_name: (*name).into(),
+                    location_id: "whiterun".into(),
+                    is_interior: false,
+                    can_see_player: can_see,
+                    can_hear_player: false,
+                    detection_level: det,
+                    distance_to_player_meters: *dist,
+                    player_is_sneaking: sneaking,
+                    player_weapon_drawn: weapon,
+                    player_in_combat: false,
+                    npc_in_combat: false,
+                    npc_weapon_drawn: false,
+                    npc_health_pct: 1.0,
+                    npc_activity: None,
+                    seen_entities: vec![],
+                    heard_signals: vec![],
+                    nearby_living_npcs: vec![],
+                    nearby_dead_npcs: vec![],
+                    updated_game_time: t,
+                    updated_wall_ms: 0,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Baseline calm snapshot
+        runtime
+            .process_game_event(GameEvent::PerceptionSnapshot {
+                game_time_hours: 10.0,
+                location_id: "whiterun".into(),
+                is_interior: false,
+                observations: make_batch(false, false, 60, true, 10.0),
+            })
+            .await
+            .unwrap();
+        while rx.try_recv().is_ok() {}
+
+        // 3. Draw weapon -> ALL 10 NPCs (civilians + 3 disambiguated guards) emit [SAW] + [TRIGGER]
+        runtime
+            .process_game_event(GameEvent::PerceptionSnapshot {
+                game_time_hours: 10.05,
+                location_id: "whiterun".into(),
+                is_interior: false,
+                observations: make_batch(true, false, 65, true, 10.05),
+            })
+            .await
+            .unwrap();
+
+        let mut weapon_saw_names = std::collections::HashSet::new();
+        let mut weapon_trigger_names = std::collections::HashSet::new();
+        while let Ok(env) = rx.try_recv() {
+            if let GameCommand::DebugOverlayEvent {
+                category,
+                npc_name,
+                detail,
+                ..
+            } = env.body
+            {
+                if category == "saw" {
+                    weapon_saw_names.insert(npc_name);
+                } else if category == "trigger" && detail == "WeaponDrawnInSafeZone" {
+                    weapon_trigger_names.insert(npc_name);
+                }
+            }
+        }
+        assert_eq!(
+            weapon_saw_names.len(),
+            10,
+            "All 10 NPCs (civilians + guards) must emit [SAW], got: {weapon_saw_names:?}"
+        );
+        assert_eq!(
+            weapon_trigger_names.len(),
+            10,
+            "All 10 NPCs must emit WeaponDrawnInSafeZone trigger, got: {weapon_trigger_names:?}"
+        );
+        // Verify distinct guard labels & clean civilian names
+        assert!(weapon_trigger_names.contains("Amren"));
+        assert!(weapon_trigger_names.contains("Lucia"));
+        assert!(weapon_trigger_names.contains("Whiterun Guard #00F7"));
+        assert!(weapon_trigger_names.contains("Whiterun Guard #707B"));
+        assert!(weapon_trigger_names.contains("Whiterun Guard #7058"));
+        assert!(!weapon_trigger_names.contains("Whiterun Guard"));
+
+        // 4. Sneak while hidden (detection_level = -10, can_see = false) -> 0 PlayerSneakingSpotted triggers
+        runtime
+            .process_game_event(GameEvent::PerceptionSnapshot {
+                game_time_hours: 10.10,
+                location_id: "whiterun".into(),
+                is_interior: false,
+                observations: make_batch(false, true, -10, false, 10.10),
+            })
+            .await
+            .unwrap();
+        while let Ok(env) = rx.try_recv() {
+            if let GameCommand::DebugOverlayEvent { category, detail, .. } = env.body {
+                assert!(
+                    !(category == "trigger" && detail == "PlayerSneakingSpotted"),
+                    "Hidden sneaking must NOT fire PlayerSneakingSpotted"
+                );
+            }
+        }
+
+        // 5. Sneak while detected (detection_level = 65, can_see = true) -> ALL 10 emit PlayerSneakingSpotted
+        runtime
+            .process_game_event(GameEvent::PerceptionSnapshot {
+                game_time_hours: 10.15,
+                location_id: "whiterun".into(),
+                is_interior: false,
+                observations: make_batch(false, true, 65, true, 10.15),
+            })
+            .await
+            .unwrap();
+
+        let mut sneak_trigger_names = std::collections::HashSet::new();
+        let mut sneak_saw_count = 0usize;
+        while let Ok(env) = rx.try_recv() {
+            if let GameCommand::DebugOverlayEvent {
+                category,
+                npc_name,
+                summary,
+                detail,
+                ..
+            } = env.body
+            {
+                if category == "saw" && summary.contains("sneaking") {
+                    sneak_saw_count += 1;
+                } else if category == "trigger" && detail == "PlayerSneakingSpotted" {
+                    sneak_trigger_names.insert(npc_name);
+                }
+            }
+        }
+        assert_eq!(sneak_saw_count, 10, "All 10 NPCs must emit [SAW] with [sneaking]");
+        assert_eq!(
+            sneak_trigger_names.len(),
+            10,
+            "All 10 NPCs must emit PlayerSneakingSpotted trigger, got: {sneak_trigger_names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn m13_2_world_sim_ticker_emits_named_npc_hud_events_and_commits_kg() {
+        let runtime = build_runtime();
+        let mut rx = runtime.outbound_cmd_tx.subscribe();
+
+        // 1. Before save load (unarmed), non-forced ticker step is strictly dormant.
+        let dormant = runtime.run_world_sim_ticker_step(false).await.unwrap();
+        assert!(dormant.is_none(), "Ticker must stay dormant before SessionLoad");
+
+        // 2. Arm via SessionLoad.
+        runtime
+            .process_game_event(GameEvent::SessionLoad {
+                commit_id: String::new(),
+                save_name: "Whiterun_M13_Test".into(),
+            })
+            .await
+            .unwrap();
+        // Drain initial armed overlay event
+        while rx.try_recv().is_ok() {}
+
+        // 3. Run 5 autonomous world-sim ticker steps (0 LLM calls).
+        let mut hud_summaries = std::collections::HashSet::new();
+        let mut world_overlay_count = 0usize;
+        for _ in 0..5 {
+            let out = runtime
+                .run_world_sim_ticker_step(false)
+                .await
+                .unwrap()
+                .expect("armed ticker must produce WorldSimOutput");
+            assert!(!out.hud_summary.is_empty());
+            hud_summaries.insert(out.hud_summary.clone());
+
+            while let Ok(env) = rx.try_recv() {
+                if let GameCommand::DebugOverlayEvent {
+                    category,
+                    npc_name,
+                    summary,
+                    ..
+                } = env.body
+                {
+                    if category == "world" {
+                        assert!(!npc_name.is_empty());
+                        assert!(!summary.is_empty());
+                        world_overlay_count += 1;
+                    }
+                }
+            }
+        }
+
+        assert_eq!(
+            world_overlay_count, 5,
+            "Each world-sim ticker step must emit a 'world' DebugOverlayEvent"
+        );
+        assert!(
+            hud_summaries.len() >= 2,
+            "Multiple ticker steps should produce varied living-world HUD summaries"
+        );
+
+        let head = runtime.kg.head().await.unwrap().expect("KG head exists");
+        let events = runtime.kg.list_world_events(&head).await.unwrap();
+        assert!(
+            events.len() >= 5,
+            "All 5 world-sim events must be committed to KG, got {}",
+            events.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn m13b_1_assault_death_and_crime_emit_named_witness_hud_events() {
+        let runtime = build_runtime();
+        let mut rx = runtime.outbound_cmd_tx.subscribe();
+
+        // Seed live perception with two distinct NPCs so #XXXX guard disambiguation is verified.
+        runtime
+            .process_game_event(GameEvent::PerceptionSnapshot {
+                game_time_hours: 12.0,
+                location_id: "whiterun".into(),
+                is_interior: false,
+                observations: vec![
+                    domain::NpcLiveAwareness {
+                        npc_id: "0x001000F7".into(),
+                        npc_name: "Whiterun Guard".into(),
+                        location_id: "whiterun".into(),
+                        is_interior: false,
+                        can_see_player: true,
+                        can_hear_player: false,
+                        detection_level: 50,
+                        distance_to_player_meters: 8.0,
+                        player_is_sneaking: false,
+                        player_weapon_drawn: false,
+                        player_in_combat: false,
+                        npc_in_combat: false,
+                        npc_weapon_drawn: false,
+                        npc_health_pct: 1.0,
+                        npc_activity: None,
+                        seen_entities: vec![],
+                        heard_signals: vec![],
+                        nearby_dead_npcs: vec![],
+                        nearby_living_npcs: vec![],
+                        updated_game_time: 12.0,
+                        updated_wall_ms: 0,
+                    },
+                    domain::NpcLiveAwareness {
+                        npc_id: "0x0001A66A".into(),
+                        npc_name: "Amren".into(),
+                        location_id: "whiterun".into(),
+                        is_interior: false,
+                        can_see_player: true,
+                        can_hear_player: false,
+                        detection_level: 50,
+                        distance_to_player_meters: 5.0,
+                        player_is_sneaking: false,
+                        player_weapon_drawn: false,
+                        player_in_combat: false,
+                        npc_in_combat: false,
+                        npc_weapon_drawn: false,
+                        npc_health_pct: 1.0,
+                        npc_activity: None,
+                        seen_entities: vec![],
+                        heard_signals: vec![],
+                        nearby_dead_npcs: vec![],
+                        nearby_living_npcs: vec![],
+                        updated_game_time: 12.0,
+                        updated_wall_ms: 0,
+                    },
+                ],
+            })
+            .await
+            .unwrap();
+        while rx.try_recv().is_ok() {}
+
+        // 1. Witnessed CombatHit -> [ASSAULT] naming target & witness + saved to KG
+        runtime
+            .process_game_event(GameEvent::CombatHit {
+                attacker_id: "player".into(),
+                target_id: "0x0001A66A".into(),
+                location_id: "whiterun".into(),
+                game_time_hours: 12.1,
+                witnesses: vec!["0x001000F7".into()],
+            })
+            .await
+            .unwrap();
+
+        let mut saw_witnessed_assault = false;
+        while let Ok(env) = rx.try_recv() {
+            if let GameCommand::DebugOverlayEvent {
+                category, summary, ..
+            } = env.body
+            {
+                if category == "assault" {
+                    assert!(summary.contains("Amren"), "expected target name: {summary}");
+                    assert!(
+                        summary.contains("Whiterun Guard #00F7"),
+                        "expected disambiguated witness name: {summary}"
+                    );
+                    assert!(summary.contains("saved to KG"), "expected KG note: {summary}");
+                    saw_witnessed_assault = true;
+                }
+            }
+        }
+        assert!(saw_witnessed_assault, "must emit [ASSAULT] HUD event with witnesses");
+
+        // 2. Unwitnessed CombatHit (zero bystanders) -> victim-only (INV-1)
+        runtime
+            .process_game_event(GameEvent::CombatHit {
+                attacker_id: "player".into(),
+                target_id: "0x0001A66A".into(),
+                location_id: "whiterun".into(),
+                game_time_hours: 12.2,
+                witnesses: vec![],
+            })
+            .await
+            .unwrap();
+
+        let mut saw_victim_only_assault = false;
+        while let Ok(env) = rx.try_recv() {
+            if let GameCommand::DebugOverlayEvent {
+                category, summary, ..
+            } = env.body
+            {
+                if category == "assault" && summary.contains("no bystanders") {
+                    saw_victim_only_assault = true;
+                }
+            }
+        }
+        assert!(saw_victim_only_assault, "must emit victim-only [ASSAULT] HUD note");
+
+        // 3. Witnessed ActorDeath -> [DEATH] naming victim & witness + INV-4 dead flag
+        runtime
+            .process_game_event(GameEvent::ActorDeath {
+                killer_id: "player".into(),
+                victim_id: "0x0001A66A".into(),
+                victim_name: "Amren".into(),
+                location_id: "whiterun".into(),
+                game_time_hours: 12.3,
+                witnesses: vec!["0x001000F7".into()],
+            })
+            .await
+            .unwrap();
+
+        let mut saw_witnessed_death = false;
+        while let Ok(env) = rx.try_recv() {
+            if let GameCommand::DebugOverlayEvent {
+                category, summary, ..
+            } = env.body
+            {
+                if category == "death" {
+                    assert!(summary.contains("Amren"), "expected victim name: {summary}");
+                    assert!(
+                        summary.contains("Whiterun Guard #00F7"),
+                        "expected witness name: {summary}"
+                    );
+                    assert!(summary.contains("saved to KG"), "expected KG note: {summary}");
+                    saw_witnessed_death = true;
+                }
+            }
+        }
+        assert!(saw_witnessed_death, "must emit [DEATH] HUD event with witnesses");
+
+        // 4. Witnessed CrimeDetected -> [CRIME] naming witness + saved to KG
+        runtime
+            .process_game_event(GameEvent::CrimeDetected {
+                actor_id: "player".into(),
+                crime_kind: "theft".into(),
+                location_id: "whiterun".into(),
+                game_time_hours: 12.4,
+                witnesses: vec!["0x001000F7".into()],
+                reputation_delta: -25.0,
+            })
+            .await
+            .unwrap();
+
+        let mut saw_witnessed_crime = false;
+        while let Ok(env) = rx.try_recv() {
+            if let GameCommand::DebugOverlayEvent {
+                category, summary, ..
+            } = env.body
+            {
+                if category == "crime" {
+                    assert!(summary.contains("theft"), "expected crime kind: {summary}");
+                    assert!(
+                        summary.contains("Whiterun Guard #00F7"),
+                        "expected witness name: {summary}"
+                    );
+                    assert!(summary.contains("saved to KG"), "expected KG note: {summary}");
+                    saw_witnessed_crime = true;
+                }
+            }
+        }
+        assert!(saw_witnessed_crime, "must emit [CRIME] HUD event with witnesses");
+
+        let head = runtime.kg.head().await.unwrap().expect("KG head");
+        let npc = runtime
+            .kg
+            .get_npc(&head, &"0x0001A66A".to_string())
+            .await
+            .unwrap()
+            .expect("Amren in KG");
+        assert!(npc.is_dead, "Amren must be marked dead in KG (INV-4)");
     }
 }
