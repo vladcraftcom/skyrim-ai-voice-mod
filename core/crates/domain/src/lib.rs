@@ -16,6 +16,7 @@ pub mod telemetry;
 pub mod token_budget;
 pub mod triggers;
 pub mod world_pack;
+pub mod worldview;
 
 pub use dialogue_fsm::{DialoguePhase, DialogueSessionState, DialogueStateMachine};
 pub use error::{DomainError, DomainResult};
@@ -26,7 +27,8 @@ pub use memory::{
 };
 pub use model::*;
 pub use orchestrator::{
-    AgentOrchestrator, BanterOutcome, PrewarmedContext, TurnOutcome, parse_interact_narration,
+    AgentOrchestrator, BanterOutcome, PrewarmedContext, TurnOutcome, WorldviewSynthesisOutcome,
+    parse_interact_narration,
 };
 pub use perception::{
     DEFAULT_PERCEPTION_TTL_MS, HeardSignal, LivePerceptionStore, NpcLiveAwareness, SeenEntity,
@@ -60,6 +62,11 @@ pub use triggers::{
     SensoryTriggerKind, format_anomaly_tag,
 };
 pub use world_pack::{QuestBlastRadiusMapping, WorldPack};
+pub use worldview::{
+    RuleBasedWorldviewSynthesizer, WORLDVIEW_NODE_LABEL, WorldviewOpinion,
+    WorldviewSynthesisConfig, build_worldview_synthesis_prompt, extract_worldview_opinions,
+    find_undigested_events, parse_worldview_llm_output, worldview_opinion_to_deltas,
+};
 
 #[cfg(test)]
 mod tests {
@@ -2503,5 +2510,274 @@ mod tests {
         let recorded = cb.recorded.lock().unwrap();
         assert!(recorded.contains(&"prompt:block_updated".to_string()));
         assert!(recorded.contains(&"prompt:composed".to_string()));
+    }
+
+    #[tokio::test]
+    async fn m7_1_worldview_prompt_injection_and_dedup() {
+        let wp = Arc::new(sample_skyrim_world());
+        let kg = Arc::new(InMemoryKg::new(wp.clone()));
+        let base = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let cb = Arc::new(EnvDebugCallback::new());
+
+        let ralof = kg.get_npc(&base, &"ralof".into()).await.unwrap().unwrap();
+        let ev = GraphNode {
+            id: "ev_cw_oath".into(),
+            kind: NodeKind::Event,
+            label: "civil_war_rebellion".into(),
+            summary: "The player swore the Stormcloak oath to Ulfric Stormcloak!".into(),
+            game_time: 11.0,
+            metadata: HashMap::new(),
+        };
+        let opinion = RuleBasedWorldviewSynthesizer::synthesize(&ralof, &ev, 11.5);
+        cb.emit(
+            "worldview:synthesized",
+            serde_json::json!({
+                "npc_id": opinion.npc_id,
+                "event_id": opinion.event_id,
+                "sentiment": opinion.sentiment,
+                "has_spoken_thought": opinion.spoken_thought.is_some(),
+            }),
+        )
+        .await;
+
+        let mut deltas = vec![
+            GraphDelta::UpsertNode(ev.clone()),
+            GraphDelta::GrantAcl(AclGrant {
+                node_id: ev.id.clone(),
+                scope: AclScope::Npc("ralof".into()),
+                known_since_game_time: 11.0,
+                certainty: 1.0,
+                distortion_note: None,
+            }),
+        ];
+        deltas.extend(worldview_opinion_to_deltas(&opinion));
+        let c1 = kg
+            .append_commit(&base, 11.5, "Synthesized worldview".into(), None, deltas)
+            .await
+            .unwrap();
+
+        let view = kg.query_for_npc(&c1, &"ralof".into(), 12.0).await.unwrap();
+        let (undigested, skipped) = find_undigested_events(&view, 4);
+        assert!(undigested.is_empty());
+        assert_eq!(skipped, vec!["ev_cw_oath".to_string()]);
+        cb.emit(
+            "worldview:skipped_already_digested",
+            serde_json::json!({ "npc_id": "ralof", "event_ids": skipped }),
+        )
+        .await;
+
+        let engine = PromptTemplateEngine::default();
+        let scene = SceneContext {
+            location_id: "riverwood".into(),
+            weather: Some("Clear".into()),
+            game_time_hours: 12.0,
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec![],
+            nearby_items: vec![],
+        };
+        let rendered = engine.compose(&ralof, &view, &scene, "Stay in character.", None);
+        assert!(rendered
+            .full_text
+            .contains("Your personal worldview & opinions on recent events:"));
+        assert!(rendered.full_text.contains("[positive]"));
+
+        let recorded = cb.recorded.lock().unwrap();
+        assert!(recorded.contains(&"worldview:synthesized".to_string()));
+        assert!(recorded.contains(&"worldview:skipped_already_digested".to_string()));
+    }
+
+    #[tokio::test]
+    async fn m7_2_worldview_synthesis_ambient_monologue_guards_and_think_aloud() {
+        let wp = Arc::new(sample_skyrim_world());
+        let kg = Arc::new(InMemoryKg::new(wp.clone()));
+        let base = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let cb = Arc::new(EnvDebugCallback::new());
+
+        // Seed a witnessed dragon event visible to Ralof
+        let c1 = kg
+            .append_commit(
+                &base,
+                11.0,
+                "Dragon event".into(),
+                None,
+                vec![
+                    GraphDelta::UpsertNode(GraphNode {
+                        id: "ev_dragon_m7".into(),
+                        kind: NodeKind::Event,
+                        label: "dragon_slain".into(),
+                        summary: "A dragon was slain near Riverwood!".into(),
+                        game_time: 11.0,
+                        metadata: HashMap::new(),
+                    }),
+                    GraphDelta::GrantAcl(AclGrant {
+                        node_id: "ev_dragon_m7".into(),
+                        scope: AclScope::Npc("ralof".into()),
+                        known_since_game_time: 11.0,
+                        certainty: 1.0,
+                        distortion_note: None,
+                    }),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let llm = Arc::new(ScriptedMultiStepLlm::new(vec![
+            LlmResponse {
+                reply_text: r#"{"stance":"Ralof believes the dragon's fall heralds Skyrim's awakening.","sentiment":"positive","spoken_thought":"By Ysmir, a dragon felled right outside our walls..."}"#.into(),
+                tool_calls: vec![],
+                relationship_delta: None,
+                new_trait: None,
+                usage: None,
+            },
+            LlmResponse {
+                reply_text: r#"{"stance":"Ralof is uneasy about the battle.","sentiment":"uneasy","spoken_thought":"Too many blades drawn today..."}"#.into(),
+                tool_calls: vec![],
+                relationship_delta: None,
+                new_trait: None,
+                usage: None,
+            },
+        ]));
+
+        let perception = Arc::new(LivePerceptionStore::new(60_000));
+        perception.upsert_snapshot(vec![NpcLiveAwareness {
+            npc_id: "ralof".into(),
+            npc_name: "Ralof".into(),
+            location_id: "riverwood".into(),
+            is_interior: false,
+            distance_to_player_meters: 6.0,
+            can_see_player: true,
+            can_hear_player: true,
+            detection_level: 80,
+            player_is_sneaking: false,
+            player_weapon_drawn: false,
+            player_in_combat: false,
+            npc_in_combat: false,
+            npc_weapon_drawn: false,
+            npc_health_pct: 1.0,
+            npc_activity: None,
+            seen_entities: vec![],
+            heard_signals: vec![],
+            nearby_living_npcs: vec![],
+            nearby_dead_npcs: vec![],
+            updated_game_time: 11.5,
+            updated_wall_ms: 0,
+        }]);
+
+        let orch = AgentOrchestrator::new(
+            wp,
+            kg.clone(),
+            Arc::new(GraphDistancePropagator),
+            llm,
+            Arc::new(MockTts),
+            Arc::new(MockMcp),
+        )
+        .with_live_perception(perception.clone())
+        .with_debug_callback(cb.clone());
+
+        let cfg = WorldviewSynthesisConfig::default();
+
+        // 1. Calm & near -> synthesizes worldview AND emits GameCommand::NpcSpeakAmbient!
+        let out1 = orch
+            .synthesize_worldview_for_npc(&c1, &"ralof".into(), 11.5, &cfg)
+            .await
+            .unwrap();
+        assert_eq!(out1.opinions.len(), 1);
+        assert_eq!(out1.commands.len(), 1);
+        assert!(matches!(
+            &out1.commands[0],
+            GameCommand::NpcSpeakAmbient { text, spatial_3d: true, .. }
+                if text.contains("dragon felled")
+        ));
+
+        // 2. Re-running on same commit skips already digested event (0 LLM calls)
+        let out_dup = orch
+            .synthesize_worldview_for_npc(&out1.new_commit_id, &"ralof".into(), 11.6, &cfg)
+            .await
+            .unwrap();
+        assert!(out_dup.opinions.is_empty());
+        assert_eq!(out_dup.skipped_event_ids, vec!["ev_dragon_m7".to_string()]);
+
+        // 3. New event while NPC is in combat -> synthesizes stance, suppresses ambient monologue!
+        let c2 = kg
+            .append_commit(
+                &out1.new_commit_id,
+                12.0,
+                "Second event".into(),
+                None,
+                vec![
+                    GraphDelta::UpsertNode(GraphNode {
+                        id: "ev_raid_m7".into(),
+                        kind: NodeKind::Event,
+                        label: "bandit_raid".into(),
+                        summary: "Bandits sighted on the Whiterun road.".into(),
+                        game_time: 12.0,
+                        metadata: HashMap::new(),
+                    }),
+                    GraphDelta::GrantAcl(AclGrant {
+                        node_id: "ev_raid_m7".into(),
+                        scope: AclScope::Npc("ralof".into()),
+                        known_since_game_time: 12.0,
+                        certainty: 1.0,
+                        distortion_note: None,
+                    }),
+                ],
+            )
+            .await
+            .unwrap();
+        perception.upsert_snapshot(vec![NpcLiveAwareness {
+            npc_id: "ralof".into(),
+            npc_name: "Ralof".into(),
+            location_id: "riverwood".into(),
+            is_interior: false,
+            distance_to_player_meters: 6.0,
+            can_see_player: true,
+            can_hear_player: true,
+            detection_level: 80,
+            player_is_sneaking: false,
+            player_weapon_drawn: true,
+            player_in_combat: true,
+            npc_in_combat: true,
+            npc_weapon_drawn: true,
+            npc_health_pct: 1.0,
+            npc_activity: None,
+            seen_entities: vec![],
+            heard_signals: vec![],
+            nearby_living_npcs: vec![],
+            nearby_dead_npcs: vec![],
+            updated_game_time: 12.1,
+            updated_wall_ms: 0,
+        }]);
+        let out2 = orch
+            .synthesize_worldview_for_npc(&c2, &"ralof".into(), 12.1, &cfg)
+            .await
+            .unwrap();
+        assert_eq!(out2.opinions.len(), 1);
+        assert!(out2.commands.is_empty(), "combat must suppress ambient monologue");
+
+        // 4. INV-4 death gate blocks synthesis for dead NPC
+        let c_dead = kg
+            .append_commit(
+                &out2.new_commit_id,
+                12.5,
+                "Ralof died".into(),
+                None,
+                vec![GraphDelta::MarkActorDead {
+                    actor_id: "ralof".into(),
+                    game_time: 12.5,
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(orch
+            .synthesize_worldview_for_npc(&c_dead, &"ralof".into(), 12.6, &cfg)
+            .await
+            .is_err());
+
+        let recorded = cb.recorded.lock().unwrap();
+        assert!(recorded.contains(&"worldview:synthesized".to_string()));
+        assert!(recorded.contains(&"worldview:skipped_already_digested".to_string()));
+        assert!(recorded.contains(&"ambient:monologue_emitted".to_string()));
+        assert!(recorded.contains(&"ambient:monologue_suppressed".to_string()));
     }
 }

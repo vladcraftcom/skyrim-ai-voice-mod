@@ -175,6 +175,10 @@ bool GameCommandExecutor::DispatchCommandJson(const std::string& json) {
         ExecuteShowAiCostMenu(json);
         return true;
     }
+    if (json.find("\"type\":\"npc_speak_ambient\"") != std::string::npos) {
+        ExecuteNpcSpeakAmbient(json);
+        return true;
+    }
     return false;
 }
 
@@ -867,6 +871,39 @@ void GameCommandExecutor::ExecuteShowAiCostMenu(const std::string& json) {
             true,
             "Queued native MessageBoxMenu AI Cost Control dialog",
             "{\"active_model\":\"" + EscapeJsonVal(activeModel) + "\",\"queue_size\":" + std::to_string(qSize) + "}"
+        );
+    });
+}
+
+void GameCommandExecutor::ExecuteNpcSpeakAmbient(const std::string& json) {
+    std::string reqId = ExtractJsonString(json, "request_id");
+    std::string npcId = ExtractJsonString(json, "npc_id");
+    std::string npcName = ExtractJsonString(json, "npc_name");
+    std::string text = ExtractJsonString(json, "text");
+    if (text.empty()) {
+        SidecarClient::GetSingleton()->SendCommandAck(
+            reqId, "npc_speak_ambient", false, "Empty ambient speech text", "{}");
+        return;
+    }
+    if (npcName.empty()) npcName = npcId;
+
+    auto* taskIfc = SKSE::GetTaskInterface();
+    if (!taskIfc) {
+        SidecarClient::GetSingleton()->SendCommandAck(
+            reqId, "npc_speak_ambient", false, "SKSE TaskInterface unavailable", "{}");
+        return;
+    }
+
+    taskIfc->AddTask([reqId, npcId, npcName, text]() {
+        std::string line = npcName + " (mutters): " + text;
+        RE::SendHUDMessage::ShowHUDMessage(line.c_str());
+        WriteExecLog("NpcSpeakAmbient ok: " + line);
+        SidecarClient::GetSingleton()->SendCommandAck(
+            reqId,
+            "npc_speak_ambient",
+            true,
+            line,
+            "{\"npc_id\":\"" + EscapeJsonVal(npcId) + "\",\"npc_name\":\"" + EscapeJsonVal(npcName) + "\",\"spatial_3d\":true}"
         );
     });
 }

@@ -25,4 +25,5 @@ private:
     void ExecuteRequestPlayerConsent(const std::string& json);
     void ExecuteLookAt(const std::string& json);
     void ExecuteShowAiCostMenu(const std::string& json);
+    void ExecuteNpcSpeakAmbient(const std::string& json);
 };

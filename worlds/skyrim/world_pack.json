@@ -39,7 +39,7 @@
       "traits": ["loyal", "brave", "proud_nord"],
       "base_lore": "Stormcloak soldier from Riverwood who escaped the dragon attack at Helgen alongside the player.",
       "player_relationship": 15.0,
-      "capabilities": ["give_item", "give_currency", "follow_player", "unfollow", "lead_to_location", "send_async_message", "look_at", "perceive_surroundings", "get_relationship", "adjust_relationship", "schedule_callback", "cancel_callback", "list_callbacks"],
+      "capabilities": ["give_item", "give_currency", "follow_player", "unfollow", "lead_to_location", "send_async_message", "look_at", "perceive_surroundings", "get_relationship", "adjust_relationship", "schedule_callback", "cancel_callback", "list_callbacks", "think_aloud"],
       "voice_profile": {
         "voice_id": "skyrim_nord_male_ralof",
         "race": "Nord",
@@ -270,7 +270,8 @@
     "adjust_relationship",
     "schedule_callback",
     "cancel_callback",
-    "list_callbacks"
+    "list_callbacks",
+    "think_aloud"
   ],
   "quest_mappings": [
     {

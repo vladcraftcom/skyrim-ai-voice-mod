@@ -148,6 +148,16 @@ impl PortableWorldMcpAdapter {
                 "List your currently active scheduled callbacks/timers. Read-only; callable before speaking.",
                 serde_json::json!({ "type": "object", "properties": {} }),
             ),
+            "think_aloud" => (
+                "Speak an unaddressed thought or mutter aloud into the world (to yourself, not directed at the player or any specific listener).",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "thought": { "type": "string", "description": "Short natural 1-sentence thought muttered aloud to yourself." }
+                    },
+                    "required": ["thought"]
+                }),
+            ),
             "start_template_quest" => (
                 "Offer and start a dynamic procedural quest for the player (kill_target, steal_item, persuade_npc, fetch_item, deliver_note).",
                 serde_json::json!({
@@ -316,6 +326,30 @@ impl WorldActionMCPPort for PortableWorldMcpAdapter {
                     npc_id: npc.id.clone(),
                     target_actor_id,
                     angle_offset_deg,
+                })
+            }
+            "think_aloud" => {
+                let thought = call
+                    .arguments
+                    .get("thought")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if thought.is_empty() {
+                    return Err(DomainError::ActionRejected(
+                        "think_aloud requires non-empty 'thought'".into(),
+                    ));
+                }
+                Ok(GameCommand::NpcSpeakAmbient {
+                    request_id: call.id.clone(),
+                    npc_id: npc.id.clone(),
+                    npc_name: npc.name.clone(),
+                    text: thought,
+                    audio_path: None,
+                    duration_ms: 2500,
+                    voice_profile: npc.voice_profile.clone(),
+                    spatial_3d: true,
                 })
             }
             _ => Ok(GameCommand::ExecuteWorldAction {

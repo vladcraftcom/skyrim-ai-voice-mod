@@ -1,4 +1,5 @@
 use crate::model::{EntityId, NpcProfile, SceneContext, SubgraphView};
+use crate::worldview::extract_worldview_opinions;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::RwLock;
@@ -109,6 +110,14 @@ pub fn default_global_blocks() -> Vec<PromptTemplateBlock> {
             enabled: true,
             priority: 40,
             template: "{{speech_style_line}}".into(),
+        },
+        PromptTemplateBlock {
+            id: "global_worldview".into(),
+            kind: PromptBlockKind::Worldview,
+            scope: PromptOverrideScope::Global,
+            enabled: true,
+            priority: 45,
+            template: "{{worldview_line}}".into(),
         },
         PromptTemplateBlock {
             id: "global_recent_events".into(),
@@ -230,6 +239,17 @@ impl PromptTemplateEngine {
         };
         let motivations = npc.motivations.join("; ");
         let live_line = live_perception_summary.unwrap_or("").trim().to_string();
+        let wv_opinions = extract_worldview_opinions(knowledge);
+        let worldview_text = wv_opinions
+            .iter()
+            .map(|n| format!("- {}", n.summary))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let worldview_line = if worldview_text.is_empty() {
+            String::new()
+        } else {
+            format!("Your personal worldview & opinions on recent events:\n{worldview_text}")
+        };
 
         let vars: [(&str, String); 13] = [
             ("{{name}}", npc.name.clone()),
@@ -255,6 +275,8 @@ impl PromptTemplateEngine {
             }
             text = text.replace("{{motivations}}", &motivations);
             text = text.replace("{{live_perception}}", &live_line);
+            text = text.replace("{{worldview}}", &worldview_text);
+            text = text.replace("{{worldview_line}}", &worldview_line);
             let trimmed = text.trim().to_string();
             if !trimmed.is_empty() {
                 rendered_blocks.push(RenderedBlock {

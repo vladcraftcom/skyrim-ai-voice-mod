@@ -2014,4 +2014,63 @@ mod tests {
         let rolled_a = kg.get_relationship(&save_before, &ralof_id, "Alvor").await.unwrap();
         assert_eq!(rolled_a.score, 15.0);
     }
+
+    #[tokio::test]
+    async fn m7_1_worldview_opinions_acl_isolated_and_rollback_on_save_checkout() {
+        let wp = Arc::new(skyrim_world());
+        let kg = SqliteKnowledgeGraph::in_memory()
+            .unwrap()
+            .with_world_pack(wp.clone());
+        let root = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let save_before = kg
+            .append_commit(&root, 10.0, "SaveBeforeWv".into(), Some("SaveBeforeWv".into()), vec![])
+            .await
+            .unwrap();
+
+        let guard = kg
+            .get_npc(&save_before, &"whiterun_guard".into())
+            .await
+            .unwrap()
+            .unwrap();
+        let ev = domain::GraphNode {
+            id: "ev_dragon_1".into(),
+            kind: domain::NodeKind::Event,
+            label: "dragon_slain".into(),
+            summary: "A dragon was slain outside Whiterun!".into(),
+            game_time: 11.0,
+            metadata: HashMap::new(),
+        };
+        let op = domain::RuleBasedWorldviewSynthesizer::synthesize(&guard, &ev, 11.5);
+        let after = kg
+            .append_commit(
+                &save_before,
+                11.5,
+                "Worldview opinion".into(),
+                None,
+                domain::worldview_opinion_to_deltas(&op),
+            )
+            .await
+            .unwrap();
+
+        // Whiterun guard sees own worldview opinion; Riften guard does NOT (strict ACL)
+        let wg_view = kg
+            .query_for_npc(&after, &"whiterun_guard".into(), 12.0)
+            .await
+            .unwrap();
+        assert_eq!(domain::extract_worldview_opinions(&wg_view).len(), 1);
+
+        let rg_view = kg
+            .query_for_npc(&after, &"riften_guard".into(), 12.0)
+            .await
+            .unwrap();
+        assert!(domain::extract_worldview_opinions(&rg_view).is_empty());
+
+        // Checkout earlier save -> worldview opinion rolls back cleanly
+        kg.checkout(&save_before).await.unwrap();
+        let rolled_view = kg
+            .query_for_npc(&save_before, &"whiterun_guard".into(), 12.0)
+            .await
+            .unwrap();
+        assert!(domain::extract_worldview_opinions(&rolled_view).is_empty());
+    }
 }

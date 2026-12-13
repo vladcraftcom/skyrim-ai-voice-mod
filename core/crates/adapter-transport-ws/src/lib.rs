@@ -192,6 +192,55 @@ impl SidecarRuntime {
         Ok(commands)
     }
 
+    /// Runs lazy asynchronous worldview synthesis for a specific NPC or all living named NPCs
+    /// in `location_id`, pushing any emitted `NpcSpeakAmbient` monologues to connected Skyrim WS clients (journal#104, journal#187).
+    pub async fn run_worldview_tick(
+        &self,
+        location_id: Option<&str>,
+        npc_id: Option<&str>,
+        game_time_override: Option<f64>,
+    ) -> DomainResult<domain::WorldviewSynthesisOutcome> {
+        let current_gt = game_time_override.unwrap_or_else(|| {
+            self.current_game_time
+                .lock()
+                .map(|g| *g)
+                .unwrap_or(0.0)
+        });
+        let head = self.ensure_head(current_gt).await?;
+        let cfg = domain::WorldviewSynthesisConfig::default();
+
+        let outcome = if let Some(nid) = npc_id {
+            self.orchestrator
+                .synthesize_worldview_for_npc(&head, &nid.to_string(), current_gt, &cfg)
+                .await?
+        } else if let Some(loc) = location_id {
+            self.orchestrator
+                .synthesize_worldview_for_location(&head, loc, current_gt, &cfg)
+                .await?
+        } else {
+            return Err(DomainError::ActionRejected(
+                "run_worldview_tick requires either npc_id or location_id".into(),
+            ));
+        };
+
+        if !outcome.opinions.is_empty() {
+            self.record_journal(
+                Some(outcome.new_commit_id.clone()),
+                "worldview_synthesized",
+                format!(
+                    "Synthesized {} worldview opinion(s) ({} ambient monologue(s))",
+                    outcome.opinions.len(),
+                    outcome.commands.len()
+                ),
+                serde_json::to_value(&outcome.opinions).unwrap_or_default(),
+            );
+        }
+        for cmd in &outcome.commands {
+            let _ = self.push_game_command(cmd.clone()).await;
+        }
+        Ok(outcome)
+    }
+
     /// Starts a portable template quest (decoupled from KG), emits `quest:template_started`,
     /// and pushes its setup `GameCommand`s to connected game clients (DEV-6).
     pub async fn start_template_quest(
@@ -581,6 +630,7 @@ impl SidecarRuntime {
                             "schedule_callback".into(),
                             "cancel_callback".into(),
                             "list_callbacks".into(),
+                            "think_aloud".into(),
                         ],
                         voice_profile: None,
                         backstory: String::new(),
@@ -816,17 +866,41 @@ impl SidecarRuntime {
             } => {
                 self.bump_game_time(game_time_hours);
                 let head = self.ensure_head(game_time_hours).await?;
-                let (next, cmds) = self
+                let (next, mut cmds) = self
                     .orchestrator
                     .handle_location_entered(&head, &location_id, game_time_hours)
                     .await?;
                 if !cmds.is_empty() {
                     self.record_journal(
-                        Some(next),
+                        Some(next.clone()),
                         "aftermath_materialized",
                         format!("Entered {location_id}: materialized {} aftermath(s)", cmds.len()),
                         serde_json::to_value(&cmds).unwrap_or_default(),
                     );
+                }
+                // Lazy per-settlement worldview synthesis on cell/hold entry (journal#104, journal#187)
+                if let Ok(wv) = self
+                    .orchestrator
+                    .synthesize_worldview_for_location(
+                        &next,
+                        &location_id,
+                        game_time_hours,
+                        &domain::WorldviewSynthesisConfig::default(),
+                    )
+                    .await
+                {
+                    if !wv.opinions.is_empty() {
+                        self.record_journal(
+                            Some(wv.new_commit_id),
+                            "worldview_synthesized",
+                            format!(
+                                "Entered {location_id}: synthesized {} worldview opinion(s)",
+                                wv.opinions.len()
+                            ),
+                            serde_json::to_value(&wv.opinions).unwrap_or_default(),
+                        );
+                    }
+                    cmds.extend(wv.commands);
                 }
                 Ok(cmds)
             }

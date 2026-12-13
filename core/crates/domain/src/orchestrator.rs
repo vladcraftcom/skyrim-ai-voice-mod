@@ -28,6 +28,10 @@ use crate::token_budget::{
 };
 use crate::triggers::format_anomaly_tag;
 use crate::world_pack::WorldPack;
+use crate::worldview::{
+    WorldviewOpinion, WorldviewSynthesisConfig, build_worldview_synthesis_prompt,
+    find_undigested_events, parse_worldview_llm_output, worldview_opinion_to_deltas,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
@@ -57,6 +61,14 @@ pub struct BanterOutcome {
     pub lines: Vec<(EntityId, String)>,
     pub commands: Vec<GameCommand>,
     pub shared_gossip_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorldviewSynthesisOutcome {
+    pub new_commit_id: CommitId,
+    pub opinions: Vec<WorldviewOpinion>,
+    pub skipped_event_ids: Vec<EntityId>,
+    pub commands: Vec<GameCommand>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -190,6 +202,230 @@ impl AgentOrchestrator {
 
     pub fn prompt_engine(&self) -> Arc<PromptTemplateEngine> {
         self.prompt_engine.clone()
+    }
+
+    /// Asynchronously synthesizes individualized subjective worldview opinions for `npc_id`
+    /// over any undigested `WorldEvent`s visible in their ACL subgraph (journal#104, journal#187).
+    ///
+    /// Enforces:
+    /// - `INV-4` death gating (dead NPC/player = 0 LLM calls, 0 ambient speech)
+    /// - Idempotent `(npc_id, event_id)` deduplication (`worldview:skipped_already_digested`)
+    /// - Zero-LLM calm/proximity gating for unaddressed ambient self-talk (`NpcSpeakAmbient`)
+    pub async fn synthesize_worldview_for_npc(
+        &self,
+        commit_id: &CommitId,
+        npc_id: &EntityId,
+        current_game_time: f64,
+        config: &WorldviewSynthesisConfig,
+    ) -> DomainResult<WorldviewSynthesisOutcome> {
+        let npc = self
+            .kg
+            .get_npc(commit_id, npc_id)
+            .await?
+            .ok_or_else(|| DomainError::EntityNotFound(npc_id.clone()))?;
+        self.guard_alive_for_ai(commit_id, &npc, "worldview_synthesis")
+            .await?;
+
+        let knowledge = self
+            .kg
+            .query_for_npc(commit_id, npc_id, current_game_time)
+            .await?;
+        let (undigested, skipped_event_ids) =
+            find_undigested_events(&knowledge, config.max_events_per_tick);
+
+        if !skipped_event_ids.is_empty() && undigested.is_empty() {
+            self.debug_cb
+                .emit(
+                    "worldview:skipped_already_digested",
+                    serde_json::json!({
+                        "npc_id": npc.id,
+                        "event_ids": skipped_event_ids,
+                    }),
+                )
+                .await;
+            return Ok(WorldviewSynthesisOutcome {
+                new_commit_id: commit_id.clone(),
+                opinions: vec![],
+                skipped_event_ids,
+                commands: vec![],
+            });
+        }
+
+        if undigested.is_empty() {
+            return Ok(WorldviewSynthesisOutcome {
+                new_commit_id: commit_id.clone(),
+                opinions: vec![],
+                skipped_event_ids,
+                commands: vec![],
+            });
+        }
+
+        let scene = SceneContext {
+            location_id: npc.current_location.clone(),
+            weather: None,
+            game_time_hours: current_game_time,
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec![],
+            nearby_items: vec![],
+        };
+
+        let mut head = commit_id.clone();
+        let mut opinions = Vec::new();
+        let mut commands = Vec::new();
+
+        for ev in undigested {
+            let (sys_dir, user_msg) = build_worldview_synthesis_prompt(&npc, &ev);
+            let req = LlmRequest {
+                npc: npc.clone(),
+                knowledge: knowledge.clone(),
+                scene: scene.clone(),
+                user_message: user_msg,
+                system_directives: sys_dir,
+                available_tools: vec![],
+                vision_context: None,
+                turn_messages: vec![],
+                state_augmentation: String::new(),
+                rendered_system_prompt: None,
+            };
+            let llm_resp = self.invoke_llm(req, &npc.id).await?;
+            let opinion =
+                parse_worldview_llm_output(&npc, &ev, &llm_resp.reply_text, current_game_time);
+            let deltas = worldview_opinion_to_deltas(&opinion);
+            head = self
+                .kg
+                .append_commit(
+                    &head,
+                    current_game_time,
+                    format!("Worldview opinion by {} on {}", npc.name, ev.label),
+                    None,
+                    deltas,
+                )
+                .await?;
+
+            self.debug_cb
+                .emit(
+                    "worldview:synthesized",
+                    serde_json::json!({
+                        "npc_id": npc.id,
+                        "npc_name": npc.name,
+                        "event_id": opinion.event_id,
+                        "sentiment": opinion.sentiment,
+                        "stance_summary": opinion.stance_summary,
+                        "spoken_thought": opinion.spoken_thought,
+                    }),
+                )
+                .await;
+
+            // Optional unaddressed ambient self-talk ("thoughts spoken aloud into the world", journal#187)
+            if let Some(ref thought) = opinion.spoken_thought {
+                let mut suppress_reason: Option<String> = None;
+                if let Some(obs) = self.live_perception.get_fresh(&npc.id) {
+                    if obs.npc_in_combat || obs.player_in_combat {
+                        suppress_reason = Some("in_combat".into());
+                    } else if obs.distance_to_player_meters > config.ambient_proximity_meters {
+                        suppress_reason = Some(format!(
+                            "player_too_far ({:.1}m > {:.1}m)",
+                            obs.distance_to_player_meters, config.ambient_proximity_meters
+                        ));
+                    }
+                }
+
+                if let Some(reason) = suppress_reason {
+                    self.debug_cb
+                        .emit(
+                            "ambient:monologue_suppressed",
+                            serde_json::json!({
+                                "npc_id": npc.id,
+                                "npc_name": npc.name,
+                                "event_id": opinion.event_id,
+                                "reason": reason,
+                            }),
+                        )
+                        .await;
+                } else {
+                    let voice_profile = self.tts.resolve_voice_profile(&npc);
+                    let tts_res = self.tts.synthesize(thought, &voice_profile).await?;
+                    let req_id = format!("req_amb_{}", Uuid::new_v4().simple());
+                    self.debug_cb
+                        .emit(
+                            "ambient:monologue_emitted",
+                            serde_json::json!({
+                                "request_id": req_id,
+                                "npc_id": npc.id,
+                                "npc_name": npc.name,
+                                "event_id": opinion.event_id,
+                                "text": thought,
+                                "spatial_3d": true,
+                            }),
+                        )
+                        .await;
+                    commands.push(GameCommand::NpcSpeakAmbient {
+                        request_id: req_id,
+                        npc_id: npc.id.clone(),
+                        npc_name: npc.name.clone(),
+                        text: thought.clone(),
+                        audio_path: tts_res.audio_path,
+                        duration_ms: tts_res.duration_ms,
+                        voice_profile: Some(tts_res.voice_profile),
+                        spatial_3d: true,
+                    });
+                }
+            }
+
+            opinions.push(opinion);
+        }
+
+        Ok(WorldviewSynthesisOutcome {
+            new_commit_id: head,
+            opinions,
+            skipped_event_ids,
+            commands,
+        })
+    }
+
+    /// Lazily synthesizes worldview opinions for living named NPCs located in `location_id`
+    /// (called on `LocationEntered` or `/api/sim/worldview-tick`, journal#104).
+    pub async fn synthesize_worldview_for_location(
+        &self,
+        commit_id: &CommitId,
+        location_id: &str,
+        current_game_time: f64,
+        config: &WorldviewSynthesisConfig,
+    ) -> DomainResult<WorldviewSynthesisOutcome> {
+        let mut head = commit_id.clone();
+        let mut all_opinions = Vec::new();
+        let mut all_skipped = Vec::new();
+        let mut all_commands = Vec::new();
+
+        for npc in &self.world_pack.npcs {
+            if npc.current_location != location_id {
+                continue;
+            }
+            match self
+                .synthesize_worldview_for_npc(&head, &npc.id, current_game_time, config)
+                .await
+            {
+                Ok(out) => {
+                    head = out.new_commit_id;
+                    all_opinions.extend(out.opinions);
+                    all_skipped.extend(out.skipped_event_ids);
+                    all_commands.extend(out.commands);
+                }
+                Err(DomainError::ActionRejected(_)) | Err(DomainError::EntityNotFound(_)) => {
+                    // Dead NPC / player (INV-4) or absent NPC: skip cleanly
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        Ok(WorldviewSynthesisOutcome {
+            new_commit_id: head,
+            opinions: all_opinions,
+            skipped_event_ids: all_skipped,
+            commands: all_commands,
+        })
     }
 
     /// Updates or inserts a Prompt Studio template block (journal#166) and emits `prompt:block_updated`.

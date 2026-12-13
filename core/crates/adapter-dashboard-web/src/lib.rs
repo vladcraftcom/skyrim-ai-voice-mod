@@ -164,6 +164,8 @@ pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
         .route("/api/prompts", get(prompts_list_handler))
         .route("/api/prompts/block", post(prompts_upsert_block_handler))
         .route("/api/prompts/preview", post(prompts_preview_handler))
+        .route("/api/worldview/{npc_id}", get(worldview_get_npc_handler))
+        .route("/api/sim/worldview-tick", post(sim_worldview_tick_handler))
         .with_state(runtime)
 }
 
@@ -294,6 +296,74 @@ async fn prompts_preview_handler(
         .prompt_engine()
         .compose(&npc, &knowledge, &scene, &directives, None);
     (StatusCode::OK, Json(rendered)).into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub struct SimWorldviewTickRequest {
+    #[serde(default)]
+    pub npc_id: Option<String>,
+    #[serde(default)]
+    pub location_id: Option<String>,
+    #[serde(default)]
+    pub game_time_hours: Option<f64>,
+}
+
+async fn worldview_get_npc_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Path(npc_id): Path<String>,
+) -> impl IntoResponse {
+    let cid = match rt.kg.head().await {
+        Ok(Some(c)) => c,
+        _ => {
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({ "npc_id": npc_id, "opinions": [] })),
+            )
+                .into_response();
+        }
+    };
+    let view = match rt.kg.query_for_npc(&cid, &npc_id, 9999.0).await {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let opinions = domain::extract_worldview_opinions(&view);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "npc_id": npc_id,
+            "commit_id": cid,
+            "count": opinions.len(),
+            "opinions": opinions,
+        })),
+    )
+        .into_response()
+}
+
+async fn sim_worldview_tick_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(req): Json<SimWorldviewTickRequest>,
+) -> impl IntoResponse {
+    match rt
+        .run_worldview_tick(
+            req.location_id.as_deref(),
+            req.npc_id.as_deref(),
+            req.game_time_hours,
+        )
+        .await
+    {
+        Ok(outcome) => (StatusCode::OK, Json(outcome)).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -1297,5 +1367,28 @@ mod tests {
             .await
             .unwrap();
         assert!(budget["max_context_chars"].as_u64().unwrap() >= 256);
+
+        // M7: Worldview synthesis tick + GET /api/worldview/{npc_id} + idempotency
+        let wv1: serde_json::Value = client
+            .post(format!("http://{addr}/api/sim/worldview-tick"))
+            .json(&serde_json::json!({ "npc_id": "0x0002BF9E", "game_time_hours": 42.5 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!wv1["opinions"].as_array().unwrap().is_empty());
+        assert!(!wv1["commands"].as_array().unwrap().is_empty());
+
+        let wv_list: serde_json::Value = client
+            .get(format!("http://{addr}/api/worldview/0x0002BF9E"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(wv_list["count"].as_u64().unwrap() >= 1);
     }
 }

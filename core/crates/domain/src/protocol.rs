@@ -265,6 +265,22 @@ pub enum GameCommand {
         estimated_usd: f64,
         calls_count: u64,
     },
+    /// Unaddressed ambient self-talk / spoken thought into the world (not directed at player or a specific listener, journal#187).
+    NpcSpeakAmbient {
+        request_id: String,
+        npc_id: EntityId,
+        npc_name: String,
+        text: String,
+        audio_path: Option<String>,
+        duration_ms: u64,
+        voice_profile: Option<VoiceProfile>,
+        #[serde(default = "default_spatial_3d")]
+        spatial_3d: bool,
+    },
+}
+
+fn default_spatial_3d() -> bool {
+    true
 }
 
 fn default_transfer_direction() -> String {
