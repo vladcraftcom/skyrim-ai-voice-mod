@@ -123,9 +123,11 @@ impl ReputationEscalationEngine {
 
                 let sign_tag = if positive { "hero" } else { "outlaw" };
                 let scope_desc = if tier == 1 {
-                    "neighboring holds"
+                    "neighboring regions".to_string()
+                } else if !world_pack.name.trim().is_empty() {
+                    format!("all of {}", world_pack.name.trim())
                 } else {
-                    "all of Skyrim"
+                    "the entire world".to_string()
                 };
                 let summary = if positive {
                     format!(

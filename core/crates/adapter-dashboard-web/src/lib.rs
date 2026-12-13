@@ -34,6 +34,17 @@ pub struct JournalQuery {
     pub commit_id: Option<String>,
 }
 
+#[derive(Deserialize, Default)]
+pub struct DialoguesQuery {
+    pub npc_id: Option<String>,
+    pub commit_id: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct WorldviewQuery {
+    pub commit_id: Option<String>,
+}
+
 #[derive(Serialize)]
 pub struct PipelineStatusResponse {
     pub game_id: String,
@@ -152,6 +163,13 @@ pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
         .route("/api/sim/quest_stage", post(sim_quest_stage_handler))
         .route("/api/sim/radiant_banter", post(sim_radiant_banter_handler))
         .route("/api/sim/gossip_tick", post(sim_gossip_tick_handler))
+        .route("/api/sim/event-catalog", get(sim_event_catalog_handler))
+        .route("/api/sim/catalog-event", post(sim_catalog_event_handler))
+        .route("/api/sim/rumor-waves", get(sim_rumor_waves_handler))
+        .route("/api/sim/world-loop/step", post(sim_world_loop_step_handler))
+        .route("/api/sim/world-loop/start", post(sim_world_loop_start_handler))
+        .route("/api/sim/world-loop/stop", post(sim_world_loop_stop_handler))
+        .route("/api/sim/world-loop/status", get(sim_world_loop_status_handler))
         .route("/api/debug/scheduler", get(debug_scheduler_list_handler))
         .route("/api/sim/tick-scheduler", post(sim_tick_scheduler_handler))
         .route("/api/telemetry/cost", get(telemetry_cost_handler))
@@ -164,6 +182,8 @@ pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
         .route("/api/prompts", get(prompts_list_handler))
         .route("/api/prompts/block", post(prompts_upsert_block_handler))
         .route("/api/prompts/preview", post(prompts_preview_handler))
+        .route("/api/dialogues", get(dialogues_list_handler))
+        .route("/api/worldview", get(worldview_list_all_handler))
         .route("/api/worldview/{npc_id}", get(worldview_get_npc_handler))
         .route("/api/sim/worldview-tick", post(sim_worldview_tick_handler))
         .with_state(runtime)
@@ -308,19 +328,80 @@ pub struct SimWorldviewTickRequest {
     pub game_time_hours: Option<f64>,
 }
 
-async fn worldview_get_npc_handler(
+async fn dialogues_list_handler(
     State(rt): State<Arc<SidecarRuntime>>,
-    Path(npc_id): Path<String>,
+    Query(q): Query<DialoguesQuery>,
 ) -> impl IntoResponse {
-    let cid = match rt.kg.head().await {
-        Ok(Some(c)) => c,
-        _ => {
+    let traces = rt
+        .orchestrator
+        .dialogue_traces()
+        .list(q.npc_id.as_deref(), q.commit_id.as_deref());
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "count": traces.len(),
+            "dialogues": traces,
+        })),
+    )
+        .into_response()
+}
+
+async fn worldview_list_all_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Query(q): Query<WorldviewQuery>,
+) -> impl IntoResponse {
+    let cid = match q.commit_id {
+        Some(c) => c,
+        None => match rt.kg.head().await {
+            Ok(Some(c)) => c,
+            _ => {
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "count": 0, "opinions": [] })),
+                )
+                    .into_response();
+            }
+        },
+    };
+    let full = match rt.kg.query_full(&cid).await {
+        Ok(v) => v,
+        Err(e) => {
             return (
-                StatusCode::OK,
-                Json(serde_json::json!({ "npc_id": npc_id, "opinions": [] })),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
             )
                 .into_response();
         }
+    };
+    let opinions = domain::extract_worldview_opinions(&full);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "commit_id": cid,
+            "count": opinions.len(),
+            "opinions": opinions,
+        })),
+    )
+        .into_response()
+}
+
+async fn worldview_get_npc_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Path(npc_id): Path<String>,
+    Query(q): Query<WorldviewQuery>,
+) -> impl IntoResponse {
+    let cid = match q.commit_id {
+        Some(c) => c,
+        None => match rt.kg.head().await {
+            Ok(Some(c)) => c,
+            _ => {
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "npc_id": npc_id, "opinions": [] })),
+                )
+                    .into_response();
+            }
+        },
     };
     let view = match rt.kg.query_for_npc(&cid, &npc_id, 9999.0).await {
         Ok(v) => v,
@@ -409,6 +490,186 @@ async fn sim_tick_scheduler_handler(
         )
             .into_response(),
     }
+}
+
+#[derive(Deserialize)]
+pub struct CatalogEventRequest {
+    pub event_kind: String,
+    pub location_id: String,
+    #[serde(default)]
+    pub witness_mode: Option<String>,
+    #[serde(default)]
+    pub game_time_hours: Option<f64>,
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct RumorWavesQuery {
+    pub commit_id: Option<String>,
+    pub game_time: Option<f64>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct WorldLoopStepRequest {
+    #[serde(default)]
+    pub hours_step: Option<f64>,
+    #[serde(default)]
+    pub events_per_step: Option<usize>,
+    #[serde(default)]
+    pub player_location: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct WorldLoopStartRequest {
+    #[serde(default)]
+    pub interval_ms: Option<u64>,
+    #[serde(default)]
+    pub hours_step: Option<f64>,
+    #[serde(default)]
+    pub events_per_step: Option<usize>,
+    #[serde(default)]
+    pub player_location: Option<String>,
+}
+
+async fn sim_event_catalog_handler() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "count": domain::SKYRIM_EVENT_CATALOG.len(),
+            "events": domain::SKYRIM_EVENT_CATALOG,
+        })),
+    )
+        .into_response()
+}
+
+async fn sim_catalog_event_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(req): Json<CatalogEventRequest>,
+) -> impl IntoResponse {
+    let gt = req.game_time_hours.unwrap_or_else(|| rt.current_game_time());
+    let Some(ev) = domain::build_catalog_world_event(
+        &rt.world_pack,
+        &req.event_kind,
+        &req.location_id,
+        gt,
+        req.witness_mode.as_deref(),
+        req.summary.as_deref(),
+    ) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": format!("unknown event_kind '{}'", req.event_kind) })),
+        )
+            .into_response();
+    };
+    let ev_clone = ev.clone();
+    match rt.process_game_event(GameEvent::WorldEventOccurred(ev)).await {
+        Ok(_) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "event": ev_clone,
+                "head_commit_id": rt.kg.head().await.ok().flatten(),
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn sim_rumor_waves_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Query(q): Query<RumorWavesQuery>,
+) -> impl IntoResponse {
+    let cid = match q.commit_id {
+        Some(c) => c,
+        None => match rt.kg.head().await {
+            Ok(Some(c)) => c,
+            _ => {
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "game_time_hours": rt.current_game_time(),
+                        "total_npcs": rt.world_pack.npcs.len(),
+                        "count": 0,
+                        "waves": []
+                    })),
+                )
+                    .into_response();
+            }
+        },
+    };
+    let events = match rt.kg.list_world_events(&cid).await {
+        Ok(e) => e,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let gt = q.game_time.unwrap_or_else(|| rt.current_game_time());
+    let waves = domain::compute_rumor_waves(&rt.world_pack, &events, gt);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "commit_id": cid,
+            "game_time_hours": gt,
+            "total_npcs": rt.world_pack.npcs.len(),
+            "count": waves.len(),
+            "waves": waves,
+        })),
+    )
+        .into_response()
+}
+
+async fn sim_world_loop_step_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    payload: Option<Json<WorldLoopStepRequest>>,
+) -> impl IntoResponse {
+    let req = payload.map(|Json(p)| p).unwrap_or_default();
+    let hours_step = req.hours_step.unwrap_or(4.0);
+    let events_per_step = req.events_per_step.unwrap_or(1);
+    let player_location = req.player_location.unwrap_or_else(|| "whiterun".into());
+    match rt
+        .run_world_loop_step(hours_step, events_per_step, &player_location)
+        .await
+    {
+        Ok(outcome) => (StatusCode::OK, Json(outcome)).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn sim_world_loop_start_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    payload: Option<Json<WorldLoopStartRequest>>,
+) -> impl IntoResponse {
+    let req = payload.map(|Json(p)| p).unwrap_or_default();
+    let status = rt.start_world_loop(
+        req.interval_ms.unwrap_or(2500),
+        req.hours_step.unwrap_or(4.0),
+        req.events_per_step.unwrap_or(1),
+        req.player_location.unwrap_or_else(|| "whiterun".into()),
+    );
+    (StatusCode::OK, Json(status)).into_response()
+}
+
+async fn sim_world_loop_stop_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
+    let status = rt.stop_world_loop();
+    (StatusCode::OK, Json(status)).into_response()
+}
+
+async fn sim_world_loop_status_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
+    (StatusCode::OK, Json(rt.world_loop_status())).into_response()
 }
 
 async fn index_handler() -> Html<&'static str> {
@@ -1390,5 +1651,221 @@ mod tests {
             .await
             .unwrap();
         assert!(wv_list["count"].as_u64().unwrap() >= 1);
+
+        // M8-1: GET /api/worldview (all NPCs) + GET /api/dialogues (all + filtered by npc_id)
+        let wv_all: serde_json::Value = client
+            .get(format!("http://{addr}/api/worldview"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(wv_all["count"].as_u64().unwrap() >= 1);
+
+        let dlg_all: serde_json::Value = client
+            .get(format!("http://{addr}/api/dialogues"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(dlg_all["count"].as_u64().unwrap() >= 1);
+
+        let dlg_ralof: serde_json::Value = client
+            .get(format!("http://{addr}/api/dialogues?npc_id=0x0002BF9E"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(dlg_ralof["count"].as_u64().unwrap() >= 1);
+        assert_eq!(
+            dlg_ralof["dialogues"][0]["npc_id"].as_str().unwrap(),
+            "0x0002BF9E"
+        );
+
+        // M8-2: Verify embedded Dashboard HTML exposes Dialogues, Worldview, and Active KG Highlight controls
+        let html = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(html.contains("id=\"dialoguesPanel\""));
+        assert!(html.contains("id=\"worldviewPanel\""));
+        assert!(html.contains("id=\"canvasStats\""));
+        assert!(html.contains("id=\"btnClearHighlight\""));
+        assert!(html.contains("id=\"btnWorldviewTick\""));
+        // M9-3: Full-Skyrim scalable map, searchable NPC picker, Rumors tab & Event Launcher
+        assert!(html.contains("id=\"rumorsPanel\""));
+        assert!(html.contains("id=\"npcSearch\""));
+        assert!(html.contains("id=\"btnStepWorldLoop\""));
+        assert!(html.contains("id=\"btnToggleAutoSim\""));
+        assert!(html.contains("id=\"eventCatalogSelect\""));
+        assert!(html.contains("id=\"btnEmitCatalogEvent\""));
+    }
+
+    #[tokio::test]
+    async fn m9_2_zero_llm_offline_world_loop_catalog_and_rumor_waves() {
+        let wp_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../worlds/skyrim/world_pack.json");
+        let raw = std::fs::read_to_string(&wp_path).expect("read worlds/skyrim/world_pack.json");
+        let wp: Arc<WorldPack> = Arc::new(serde_json::from_str(&raw).expect("valid world_pack"));
+
+        let debug_cb: Arc<dyn domain::DebugCallbackPort> =
+            Arc::new(adapter_transport_ws::EnvHttpDebugCallback::from_env());
+        let kg = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone())
+                .with_debug_callback(debug_cb.clone()),
+        );
+        kg.init_from_world_pack(&wp, 0.0).await.unwrap();
+
+        let orchestrator = Arc::new(
+            AgentOrchestrator::new(
+                wp.clone(),
+                kg.clone(),
+                Arc::new(GraphDistancePropagator),
+                Arc::new(MockLlmAdapter),
+                Arc::new(ProfileStubTtsAdapter),
+                Arc::new(PortableWorldMcpAdapter::new(wp.supported_tools.clone())),
+            )
+            .with_debug_callback(debug_cb.clone()),
+        );
+
+        let rt = Arc::new(SidecarRuntime::new(wp.clone(), kg, orchestrator, debug_cb));
+        let app = dashboard_router(rt);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+
+        // 1. Catalog exposes all 26 Skyrim world events
+        let catalog: serde_json::Value = client
+            .get(format!("http://{addr}/api/sim/event-catalog"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(catalog["count"].as_u64().unwrap(), 26);
+
+        // 2. Silent theft (0 witnesses — INV-1) creates 0 informed NPCs
+        let silent: serde_json::Value = client
+            .post(format!("http://{addr}/api/sim/catalog-event"))
+            .json(&serde_json::json!({
+                "event_kind": "silent_theft",
+                "location_id": "whiterun",
+                "game_time_hours": 1.0
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(silent["ok"], true);
+        assert!(silent["event"]["witnesses"].as_array().unwrap().is_empty());
+
+        // 3. Witnessed Dragon Slain in Whiterun
+        let dragon: serde_json::Value = client
+            .post(format!("http://{addr}/api/sim/catalog-event"))
+            .json(&serde_json::json!({
+                "event_kind": "dragon_slain",
+                "location_id": "whiterun",
+                "game_time_hours": 1.0
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(dragon["ok"], true);
+        assert!(!dragon["event"]["witnesses"].as_array().unwrap().is_empty());
+
+        // 4. Run 3 Zero-LLM Offline World-Loop steps (+6h each = 18h elapsed)
+        let mut total_rumor_grants = 0u64;
+        for _ in 0..3 {
+            let step: serde_json::Value = client
+                .post(format!("http://{addr}/api/sim/world-loop/step"))
+                .json(&serde_json::json!({
+                    "hours_step": 6.0,
+                    "events_per_step": 1,
+                    "player_location": "whiterun"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(step["llm_calls"].as_u64().unwrap(), 0, "Zero-LLM guarantee violated!");
+            assert_eq!(step["events_generated"].as_array().unwrap().len(), 1);
+            total_rumor_grants += step["new_rumor_grants"].as_u64().unwrap();
+        }
+        assert!(total_rumor_grants > 0, "expected rumor grants across Skyrim holds");
+
+        // 5. Inspect Rumor Waves: silent theft has 0 informed NPCs, dragon_slain spread to > 100 off-screen NPCs across multiple holds!
+        let waves: serde_json::Value = client
+            .get(format!("http://{addr}/api/sim/rumor-waves"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let wave_arr = waves["waves"].as_array().unwrap();
+        let silent_wave = wave_arr
+            .iter()
+            .find(|w| w["event_kind"] == "silent_theft")
+            .unwrap();
+        assert_eq!(silent_wave["informed_npc_count"].as_u64().unwrap(), 0);
+
+        let dragon_wave = wave_arr
+            .iter()
+            .find(|w| w["event_kind"] == "dragon_slain")
+            .unwrap();
+        assert!(
+            dragon_wave["reached_settlements"].as_array().unwrap().len() >= 3,
+            "dragon rumor should reach multiple Skyrim holds by t=18h"
+        );
+        assert!(
+            dragon_wave["informed_npc_count"].as_u64().unwrap() >= 100,
+            "hundreds of off-screen Skyrim NPCs should hear the dragon rumor"
+        );
+
+        // 6. Auto-loop start / status / stop lifecycle
+        let started: serde_json::Value = client
+            .post(format!("http://{addr}/api/sim/world-loop/start"))
+            .json(&serde_json::json!({ "interval_ms": 5000, "hours_step": 2.0, "events_per_step": 1 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(started["running"], true);
+        assert_eq!(started["llm_calls"], 0);
+
+        let stopped: serde_json::Value = client
+            .post(format!("http://{addr}/api/sim/world-loop/stop"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stopped["running"], false);
     }
 }

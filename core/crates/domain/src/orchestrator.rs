@@ -22,9 +22,12 @@ use crate::scheduler::{
     ScheduledCallback, current_wall_ms,
 };
 use crate::simulation::{DefaultWorldSimulationEngine, run_gossip_tick};
-use crate::telemetry::AiCostTracker;
+use crate::telemetry::{AiCostTracker, estimate_cost_usd};
 use crate::token_budget::{
     TokenBudgetStore, compact_turn_messages, prune_tool_observation, trim_knowledge_nodes,
+};
+use crate::trace::{
+    DialogueStepTrace, DialogueTraceKind, DialogueTraceRecord, DialogueTraceStore,
 };
 use crate::triggers::format_anomaly_tag;
 use crate::world_pack::WorldPack;
@@ -117,6 +120,7 @@ pub struct AgentOrchestrator {
     cost_tracker: Arc<AiCostTracker>,
     token_budget: Arc<TokenBudgetStore>,
     prompt_engine: Arc<PromptTemplateEngine>,
+    dialogue_traces: Arc<DialogueTraceStore>,
     prewarm_cache: RwLock<HashMap<EntityId, PrewarmedContext>>,
     summarize_every_turns: u32,
     turn_counters: RwLock<HashMap<EntityId, u32>>,
@@ -149,6 +153,7 @@ impl AgentOrchestrator {
             cost_tracker: Arc::new(AiCostTracker::new(initial_model)),
             token_budget: Arc::new(TokenBudgetStore::default()),
             prompt_engine: Arc::new(PromptTemplateEngine::default()),
+            dialogue_traces: Arc::new(DialogueTraceStore::default()),
             prewarm_cache: RwLock::new(HashMap::new()),
             summarize_every_turns: 4,
             turn_counters: RwLock::new(HashMap::new()),
@@ -202,6 +207,30 @@ impl AgentOrchestrator {
 
     pub fn prompt_engine(&self) -> Arc<PromptTemplateEngine> {
         self.prompt_engine.clone()
+    }
+
+    pub fn dialogue_traces(&self) -> Arc<DialogueTraceStore> {
+        self.dialogue_traces.clone()
+    }
+
+    async fn record_trace(&self, record: DialogueTraceRecord) {
+        self.debug_cb
+            .emit(
+                "dashboard:trace_recorded",
+                serde_json::json!({
+                    "id": record.id,
+                    "npc_id": record.npc_id,
+                    "npc_name": record.npc_name,
+                    "kind": record.kind,
+                    "commit_id": record.commit_id,
+                    "active_node_count": record.active_node_ids.len(),
+                    "prompt_blocks": record.prompt_blocks.len(),
+                    "pasm_steps": record.pasm_steps.len(),
+                    "reply_len": record.reply_text.len(),
+                }),
+            )
+            .await;
+        self.dialogue_traces.push(record);
     }
 
     /// Asynchronously synthesizes individualized subjective worldview opinions for `npc_id`
@@ -276,12 +305,13 @@ impl AgentOrchestrator {
 
         for ev in undigested {
             let (sys_dir, user_msg) = build_worldview_synthesis_prompt(&npc, &ev);
+            let model = self.llm.active_model();
             let req = LlmRequest {
                 npc: npc.clone(),
                 knowledge: knowledge.clone(),
                 scene: scene.clone(),
-                user_message: user_msg,
-                system_directives: sys_dir,
+                user_message: user_msg.clone(),
+                system_directives: sys_dir.clone(),
                 available_tools: vec![],
                 vision_context: None,
                 turn_messages: vec![],
@@ -289,6 +319,11 @@ impl AgentOrchestrator {
                 rendered_system_prompt: None,
             };
             let llm_resp = self.invoke_llm(req, &npc.id).await?;
+            let (prompt_tokens, completion_tokens, estimated_usd) = llm_resp
+                .usage
+                .as_ref()
+                .map(|u| (u.prompt_tokens, u.completion_tokens, estimate_cost_usd(&model, u)))
+                .unwrap_or((0, 0, 0.0));
             let opinion =
                 parse_worldview_llm_output(&npc, &ev, &llm_resp.reply_text, current_game_time);
             let deltas = worldview_opinion_to_deltas(&opinion);
@@ -318,6 +353,7 @@ impl AgentOrchestrator {
                 .await;
 
             // Optional unaddressed ambient self-talk ("thoughts spoken aloud into the world", journal#187)
+            let mut ambient_emitted = false;
             if let Some(ref thought) = opinion.spoken_thought {
                 let mut suppress_reason: Option<String> = None;
                 if let Some(obs) = self.live_perception.get_fresh(&npc.id) {
@@ -344,6 +380,7 @@ impl AgentOrchestrator {
                         )
                         .await;
                 } else {
+                    ambient_emitted = true;
                     let voice_profile = self.tts.resolve_voice_profile(&npc);
                     let tts_res = self.tts.synthesize(thought, &voice_profile).await?;
                     let req_id = format!("req_amb_{}", Uuid::new_v4().simple());
@@ -372,6 +409,36 @@ impl AgentOrchestrator {
                     });
                 }
             }
+
+            let trace_kind = if ambient_emitted {
+                DialogueTraceKind::AmbientMonologue
+            } else {
+                DialogueTraceKind::WorldviewSynthesis
+            };
+            let reply_display = opinion
+                .spoken_thought
+                .clone()
+                .unwrap_or_else(|| opinion.stance_summary.clone());
+            self.record_trace(DialogueTraceRecord {
+                id: format!("tr_{}", Uuid::new_v4().simple()),
+                timestamp_ms: current_wall_ms(),
+                commit_id: head.clone(),
+                game_time: current_game_time,
+                npc_id: npc.id.clone(),
+                npc_name: npc.name.clone(),
+                kind: trace_kind,
+                input_text: format!("[Event: {}] {}", ev.label, ev.summary),
+                reply_text: reply_display,
+                rendered_system_prompt: format!("{sys_dir}\n\n{user_msg}"),
+                prompt_blocks: vec![],
+                pasm_steps: vec![],
+                active_node_ids: vec![ev.id.clone(), npc.id.clone()],
+                model,
+                prompt_tokens,
+                completion_tokens,
+                estimated_usd,
+            })
+            .await;
 
             opinions.push(opinion);
         }
@@ -1323,6 +1390,64 @@ impl AgentOrchestrator {
             },
         ];
 
+        let trace_model = self.llm.active_model();
+        let (pt_a, ct_a, usd_a) = resp_a
+            .usage
+            .as_ref()
+            .map(|u| (u.prompt_tokens, u.completion_tokens, estimate_cost_usd(&trace_model, u)))
+            .unwrap_or((0, 0, 0.0));
+        self.record_trace(DialogueTraceRecord {
+            id: format!("tr_{}", Uuid::new_v4().simple()),
+            timestamp_ms: current_wall_ms(),
+            commit_id: next_commit.clone(),
+            game_time: current_game_time,
+            npc_id: npc_a.id.clone(),
+            npc_name: npc_a.name.clone(),
+            kind: DialogueTraceKind::RadiantBanter,
+            input_text: format!("Radiant banter -> {} @ {}", npc_b.name, location_id),
+            reply_text: resp_a.reply_text.clone(),
+            rendered_system_prompt: format!(
+                "Short 1-2 sentence radiant banter with {} in {}.",
+                npc_b.name, location_id
+            ),
+            prompt_blocks: vec![],
+            pasm_steps: vec![],
+            active_node_ids: view_a.nodes.iter().map(|n| n.id.clone()).collect(),
+            model: trace_model.clone(),
+            prompt_tokens: pt_a,
+            completion_tokens: ct_a,
+            estimated_usd: usd_a,
+        })
+        .await;
+        let (pt_b, ct_b, usd_b) = resp_b
+            .usage
+            .as_ref()
+            .map(|u| (u.prompt_tokens, u.completion_tokens, estimate_cost_usd(&trace_model, u)))
+            .unwrap_or((0, 0, 0.0));
+        self.record_trace(DialogueTraceRecord {
+            id: format!("tr_{}", Uuid::new_v4().simple()),
+            timestamp_ms: current_wall_ms(),
+            commit_id: next_commit.clone(),
+            game_time: current_game_time,
+            npc_id: npc_b.id.clone(),
+            npc_name: npc_b.name.clone(),
+            kind: DialogueTraceKind::RadiantBanter,
+            input_text: format!("{} says: \"{}\"", npc_a.name, resp_a.reply_text),
+            reply_text: resp_b.reply_text.clone(),
+            rendered_system_prompt: format!(
+                "Short 1-2 sentence radiant banter reply to {} in {}.",
+                npc_a.name, location_id
+            ),
+            prompt_blocks: vec![],
+            pasm_steps: vec![],
+            active_node_ids: view_b.nodes.iter().map(|n| n.id.clone()).collect(),
+            model: trace_model,
+            prompt_tokens: pt_b,
+            completion_tokens: ct_b,
+            estimated_usd: usd_b,
+        })
+        .await;
+
         Ok(BanterOutcome {
             new_commit_id: next_commit,
             lines: vec![
@@ -1794,6 +1919,13 @@ impl AgentOrchestrator {
             )
             .await;
 
+        let model = self.llm.active_model();
+        let active_node_ids: Vec<EntityId> =
+            knowledge.nodes.iter().map(|n| n.id.clone()).collect();
+        let prompt_blocks = rendered_prompt.blocks.clone();
+        let prompt_full_text = rendered_prompt.full_text.clone();
+        let state_aug_for_trace = state_augmentation.clone();
+
         let req = LlmRequest {
             npc: npc.clone(),
             knowledge,
@@ -1811,6 +1943,11 @@ impl AgentOrchestrator {
         };
 
         let llm_resp = self.invoke_llm(req, &npc.id).await?;
+        let (prompt_tokens, completion_tokens, estimated_usd) = llm_resp
+            .usage
+            .as_ref()
+            .map(|u| (u.prompt_tokens, u.completion_tokens, estimate_cost_usd(&model, u)))
+            .unwrap_or((0, 0, 0.0));
         let reply_text = if llm_resp.reply_text.trim().is_empty() {
             "...".to_string()
         } else {
@@ -1856,6 +1993,33 @@ impl AgentOrchestrator {
                 deltas,
             )
             .await?;
+
+        self.record_trace(DialogueTraceRecord {
+            id: format!("tr_{}", Uuid::new_v4().simple()),
+            timestamp_ms: current_wall_ms(),
+            commit_id: next_commit.clone(),
+            game_time: current_game_time,
+            npc_id: npc.id.clone(),
+            npc_name: npc.name.clone(),
+            kind: DialogueTraceKind::ProactiveCallback,
+            input_text: format!("[Callback '{}'] {}", cb.label, cb.reason),
+            reply_text: reply_text.clone(),
+            rendered_system_prompt: prompt_full_text,
+            prompt_blocks,
+            pasm_steps: vec![DialogueStepTrace {
+                step: 1,
+                phase: phase.as_str().into(),
+                state_augmentation: state_aug_for_trace,
+                tool_calls: llm_resp.tool_calls.iter().map(|c| c.name.clone()).collect(),
+                reply_excerpt: reply_text.chars().take(160).collect(),
+            }],
+            active_node_ids,
+            model,
+            prompt_tokens,
+            completion_tokens,
+            estimated_usd,
+        })
+        .await;
 
         Ok(TurnOutcome {
             new_commit_id: next_commit,
@@ -2028,6 +2192,13 @@ impl AgentOrchestrator {
         let mut executed_side_effect_tools: usize = 0;
         let mut relationship_delta: Option<f32> = None;
         let mut new_trait: Option<String> = None;
+        let mut pasm_steps_trace: Vec<DialogueStepTrace> = Vec::new();
+        let mut trace_prompt_tokens: u64 = 0;
+        let mut trace_completion_tokens: u64 = 0;
+        let mut trace_estimated_usd: f64 = 0.0;
+        let trace_model = self.llm.active_model();
+        let active_node_ids: Vec<EntityId> =
+            knowledge.nodes.iter().map(|n| n.id.clone()).collect();
 
         for step in 1..=max_iteration_steps {
             let (compacted_msgs, dropped_msgs) =
@@ -2075,6 +2246,12 @@ impl AgentOrchestrator {
             };
 
             let llm_resp = self.invoke_llm(request, &npc.id).await?;
+            if let Some(usage) = llm_resp.usage {
+                trace_prompt_tokens = trace_prompt_tokens.saturating_add(usage.prompt_tokens);
+                trace_completion_tokens =
+                    trace_completion_tokens.saturating_add(usage.completion_tokens);
+                trace_estimated_usd += estimate_cost_usd(&trace_model, &usage);
+            }
             if relationship_delta.is_none() {
                 relationship_delta = llm_resp.relationship_delta;
             }
@@ -2085,6 +2262,14 @@ impl AgentOrchestrator {
             let reply_trimmed = llm_resp.reply_text.trim();
             let called_names: Vec<String> =
                 llm_resp.tool_calls.iter().map(|c| c.name.clone()).collect();
+
+            pasm_steps_trace.push(DialogueStepTrace {
+                step,
+                phase: current_phase.as_str().into(),
+                state_augmentation: state_augmentation.clone(),
+                tool_calls: called_names.clone(),
+                reply_excerpt: reply_trimmed.chars().take(160).collect(),
+            });
 
             self.debug_cb
                 .emit(
@@ -2525,6 +2710,27 @@ impl AgentOrchestrator {
                 deltas,
             )
             .await?;
+
+        self.record_trace(DialogueTraceRecord {
+            id: format!("tr_{}", Uuid::new_v4().simple()),
+            timestamp_ms: current_wall_ms(),
+            commit_id: new_commit_id.clone(),
+            game_time: scene.game_time_hours,
+            npc_id: npc.id.clone(),
+            npc_name: npc.name.clone(),
+            kind: DialogueTraceKind::PlayerDialogue,
+            input_text: text.to_string(),
+            reply_text: final_reply_text.clone(),
+            rendered_system_prompt: rendered_prompt.full_text,
+            prompt_blocks: rendered_prompt.blocks,
+            pasm_steps: pasm_steps_trace,
+            active_node_ids,
+            model: trace_model,
+            prompt_tokens: trace_prompt_tokens,
+            completion_tokens: trace_completion_tokens,
+            estimated_usd: trace_estimated_usd,
+        })
+        .await;
 
         Ok(TurnOutcome {
             npc_id: npc.id,

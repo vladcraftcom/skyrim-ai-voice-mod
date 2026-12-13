@@ -85,7 +85,7 @@ pub fn default_global_blocks() -> Vec<PromptTemplateBlock> {
             scope: PromptOverrideScope::Global,
             enabled: true,
             priority: 10,
-            template: "You are {{name}} ({{race}} {{gender}}).\nLocation: {{location}}\nTraits: {{traits}}".into(),
+            template: "You are {{name}} ({{race}} {{gender}}).\nLocation: {{location}}{{birthsign_line}}\nTraits: {{traits}}".into(),
         },
         PromptTemplateBlock {
             id: "global_relationships".into(),
@@ -232,6 +232,12 @@ impl PromptTemplateEngine {
         } else {
             format!("\nBackstory: {}", npc.backstory.trim())
         };
+        let birthsign_val = npc.birthsign.as_deref().unwrap_or("").trim().to_string();
+        let birthsign_line = if birthsign_val.is_empty() {
+            String::new()
+        } else {
+            format!("\nBirthsign: {birthsign_val}")
+        };
         let speech_style_line = if npc.speech_style.trim().is_empty() {
             String::new()
         } else {
@@ -274,6 +280,8 @@ impl PromptTemplateEngine {
                 text = text.replace(k, v);
             }
             text = text.replace("{{motivations}}", &motivations);
+            text = text.replace("{{birthsign}}", &birthsign_val);
+            text = text.replace("{{birthsign_line}}", &birthsign_line);
             text = text.replace("{{live_perception}}", &live_line);
             text = text.replace("{{worldview}}", &worldview_text);
             text = text.replace("{{worldview_line}}", &worldview_line);
@@ -328,6 +336,7 @@ mod tests {
             knowledge_boundaries: vec![],
             quest_archetypes: vec![],
             is_dead: false,
+            birthsign: Some("The Warrior".into()),
         };
         let knowledge = SubgraphView {
             commit_id: "c1".into(),
@@ -359,6 +368,8 @@ mod tests {
         });
         let r1 = engine.compose(&npc, &knowledge, &scene, "Stay in character.", None);
         assert!(r1.full_text.contains("Defiant Stormcloak pride"));
+        assert!(r1.full_text.contains("Birthsign: The Warrior"));
+        assert_eq!(crate::model::SKYRIM_BIRTHSIGNS.len(), 13);
 
         // NPC-specific override beats Faction override
         engine.upsert_block(PromptTemplateBlock {

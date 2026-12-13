@@ -112,7 +112,27 @@ pub struct NpcProfile {
     /// INV-4 (journal#91): DAG-versioned life state; dead NPCs are hard-blocked from AI/LLM calls.
     #[serde(default)]
     pub is_dead: bool,
+    /// Elder Scrolls Birthsign / Standing Stone under which this NPC was born (M10-1, journal#226).
+    #[serde(default)]
+    pub birthsign: Option<String>,
 }
+
+/// The 13 Elder Scrolls Birthsigns / Standing Stones (M10-1, journal#226).
+pub const SKYRIM_BIRTHSIGNS: &[(&str, &str)] = &[
+    ("The Warrior", "Guardian constellation of strength, arms, and steadfast courage."),
+    ("The Mage", "Guardian constellation of arcane aptitude, scholarship, and magicka."),
+    ("The Thief", "Guardian constellation of agility, fortune, and quick wits."),
+    ("The Lover", "Graceful sign of passion, charm, and rapid mastery of all arts."),
+    ("The Lord", "Resolute sign of endurance, shield-bearing, and resistance to harm."),
+    ("The Lady", "Gentle sign of vitality, composure, and rapid recovery."),
+    ("The Steed", "Restless sign of speed, travel, and tireless stride."),
+    ("The Apprentice", "Volatile sign of potent magicka tempered by vulnerability to spells."),
+    ("The Atronach", "Rare sign of spell absorption and deep arcane reserves."),
+    ("The Ritual", "Solemn sign of communion with spirits and the turning of the undead."),
+    ("The Shadow", "Secretive sign of stealth, concealment, and unseen movement."),
+    ("The Tower", "Methodical sign of craft, locks, and unveiling hidden paths."),
+    ("The Serpent", "Wandering, unpredictable sign of venom, fate, and defiance."),
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

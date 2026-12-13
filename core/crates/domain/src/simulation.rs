@@ -5,10 +5,386 @@ use crate::model::{
 };
 use crate::ports::{SimulatedOutcome, SimulationPolicyPort};
 use crate::world_pack::WorldPack;
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-/// Expanded offline simulation event catalog (journal#42, journal#43).
+/// Structured Skyrim world event template shared by the Zero-LLM Offline Simulation Engine
+/// and the Dashboard Interactive Event Launcher (journal#211, journal#216).
+#[derive(Debug, Clone, Serialize)]
+pub struct SkyrimEventTemplate {
+    pub event_kind: &'static str,
+    pub category: &'static str,
+    pub label: &'static str,
+    pub summary_template: &'static str,
+    pub default_significance: f32,
+    pub default_reputation_delta: f32,
+    pub default_propagation: PropagationRadius,
+    pub default_witnessless: bool,
+    pub involved_factions: &'static [&'static str],
+}
+
+/// Complete unified catalog of 26 Skyrim world events (journal#216).
+pub const SKYRIM_EVENT_CATALOG: &[SkyrimEventTemplate] = &[
+    // --- Dragons & Supernatural ---
+    SkyrimEventTemplate {
+        event_kind: "dragon_slain",
+        category: "dragons_supernatural",
+        label: "Dragon Slain",
+        summary_template: "A dragon was slain outside {location}!",
+        default_significance: 1.0,
+        default_reputation_delta: 35.0,
+        default_propagation: PropagationRadius::Unbounded,
+        default_witnessless: false,
+        involved_factions: &[],
+    },
+    SkyrimEventTemplate {
+        event_kind: "dragon_attack",
+        category: "dragons_supernatural",
+        label: "Dragon Attack",
+        summary_template: "A dragon swooped down and scorched the outer towers of {location}!",
+        default_significance: 0.95,
+        default_reputation_delta: 0.0,
+        default_propagation: PropagationRadius::Unbounded,
+        default_witnessless: false,
+        involved_factions: &[],
+    },
+    SkyrimEventTemplate {
+        event_kind: "vampire_attack",
+        category: "dragons_supernatural",
+        label: "Vampire Night Raid",
+        summary_template: "Vampires struck {location} after dusk before the guards drove them back.",
+        default_significance: 0.8,
+        default_reputation_delta: 0.0,
+        default_propagation: PropagationRadius::MaxHops(2),
+        default_witnessless: false,
+        involved_factions: &["vigilants_of_stendarr"],
+    },
+    SkyrimEventTemplate {
+        event_kind: "daedric_omen",
+        category: "dragons_supernatural",
+        label: "Daedric Omen",
+        summary_template: "Eerie Daedric whispers and strange lights unsettled the citizens of {location}.",
+        default_significance: 0.75,
+        default_reputation_delta: -5.0,
+        default_propagation: PropagationRadius::MaxHops(2),
+        default_witnessless: false,
+        involved_factions: &["vigilants_of_stendarr", "college_of_winterhold"],
+    },
+    SkyrimEventTemplate {
+        event_kind: "draugr_awakening",
+        category: "dragons_supernatural",
+        label: "Draugr Awakening",
+        summary_template: "Restless draugr spilled from a nearby barrow outside {location}.",
+        default_significance: 0.7,
+        default_reputation_delta: 0.0,
+        default_propagation: PropagationRadius::MaxHops(1),
+        default_witnessless: false,
+        involved_factions: &["companions"],
+    },
+    // --- Civil War & Factions ---
+    SkyrimEventTemplate {
+        event_kind: "faction_skirmish",
+        category: "civil_war_factions",
+        label: "Civil War Skirmish",
+        summary_template: "Stormcloak and Imperial patrols clashed on the road outside {location}.",
+        default_significance: 0.85,
+        default_reputation_delta: 0.0,
+        default_propagation: PropagationRadius::Unbounded,
+        default_witnessless: false,
+        involved_factions: &["stormcloaks", "imperial_legion"],
+    },
+    SkyrimEventTemplate {
+        event_kind: "fort_captured",
+        category: "civil_war_factions",
+        label: "Fort Captured",
+        summary_template: "A strategic fort near {location} changed hands in a fierce siege!",
+        default_significance: 0.95,
+        default_reputation_delta: 15.0,
+        default_propagation: PropagationRadius::Unbounded,
+        default_witnessless: false,
+        involved_factions: &["stormcloaks", "imperial_legion"],
+    },
+    SkyrimEventTemplate {
+        event_kind: "jarl_decree",
+        category: "civil_war_factions",
+        label: "Jarl's Decree",
+        summary_template: "The Jarl of {location} issued an urgent decree tightening city patrols.",
+        default_significance: 0.75,
+        default_reputation_delta: 0.0,
+        default_propagation: PropagationRadius::MaxHops(2),
+        default_witnessless: false,
+        involved_factions: &[],
+    },
+    SkyrimEventTemplate {
+        event_kind: "thalmor_patrol",
+        category: "civil_war_factions",
+        label: "Thalmor Justiciar Patrol",
+        summary_template: "Thalmor Justiciars marched through {location} questioning locals about Talos.",
+        default_significance: 0.7,
+        default_reputation_delta: -5.0,
+        default_propagation: PropagationRadius::MaxHops(2),
+        default_witnessless: false,
+        involved_factions: &["thalmor", "stormcloaks"],
+    },
+    SkyrimEventTemplate {
+        event_kind: "companions_hunt",
+        category: "civil_war_factions",
+        label: "Companions Beast Hunt",
+        summary_template: "Warriors of the Companions rode out near {location} to slay a giant threat.",
+        default_significance: 0.65,
+        default_reputation_delta: 10.0,
+        default_propagation: PropagationRadius::MaxHops(2),
+        default_witnessless: false,
+        involved_factions: &["companions"],
+    },
+    // --- Crimes & Law ---
+    SkyrimEventTemplate {
+        event_kind: "silent_theft",
+        category: "crimes_law",
+        label: "Silent Theft (0w INV-1)",
+        summary_template: "An unseen theft occurred in {location} with zero witnesses (INV-1).",
+        default_significance: 0.85,
+        default_reputation_delta: -35.0,
+        default_propagation: PropagationRadius::MaxHops(1),
+        default_witnessless: true,
+        involved_factions: &["thieves_guild"],
+    },
+    SkyrimEventTemplate {
+        event_kind: "witnessed_theft",
+        category: "crimes_law",
+        label: "Witnessed Theft",
+        summary_template: "A brazen theft was spotted in the market of {location}!",
+        default_significance: 0.6,
+        default_reputation_delta: -18.0,
+        default_propagation: PropagationRadius::MaxHops(0),
+        default_witnessless: false,
+        involved_factions: &["thieves_guild"],
+    },
+    SkyrimEventTemplate {
+        event_kind: "witnessed_murder",
+        category: "crimes_law",
+        label: "Witnessed Murder",
+        summary_template: "A cold-blooded murder was witnessed in {location}!",
+        default_significance: 0.9,
+        default_reputation_delta: -40.0,
+        default_propagation: PropagationRadius::MaxHops(1),
+        default_witnessless: false,
+        involved_factions: &["dark_brotherhood"],
+    },
+    SkyrimEventTemplate {
+        event_kind: "public_brawl",
+        category: "crimes_law",
+        label: "Tavern Brawl",
+        summary_template: "A loud tavern brawl erupted in {location}, drawing a crowd.",
+        default_significance: 0.45,
+        default_reputation_delta: -8.0,
+        default_propagation: PropagationRadius::MaxHops(0),
+        default_witnessless: false,
+        involved_factions: &[],
+    },
+    SkyrimEventTemplate {
+        event_kind: "jailbreak",
+        category: "crimes_law",
+        label: "Dungeon Jailbreak",
+        summary_template: "A prisoner broke out of the {location} barracks in the dead of night!",
+        default_significance: 0.75,
+        default_reputation_delta: -20.0,
+        default_propagation: PropagationRadius::MaxHops(2),
+        default_witnessless: false,
+        involved_factions: &["thieves_guild"],
+    },
+    SkyrimEventTemplate {
+        event_kind: "bounty_completed",
+        category: "crimes_law",
+        label: "Bounty Completed",
+        summary_template: "A wanted bandit leader near {location} was brought down for the Jarl's bounty.",
+        default_significance: 0.7,
+        default_reputation_delta: 20.0,
+        default_propagation: PropagationRadius::MaxHops(1),
+        default_witnessless: false,
+        involved_factions: &[],
+    },
+    // --- Roads, Economy & Settlements ---
+    SkyrimEventTemplate {
+        event_kind: "bandit_ambush",
+        category: "roads_economy",
+        label: "Bandit Road Ambush",
+        summary_template: "Bandits ambushed travelers on the road near {location}.",
+        default_significance: 0.65,
+        default_reputation_delta: 0.0,
+        default_propagation: PropagationRadius::MaxHops(2),
+        default_witnessless: false,
+        involved_factions: &[],
+    },
+    SkyrimEventTemplate {
+        event_kind: "lost_caravan",
+        category: "roads_economy",
+        label: "Lost Merchant Caravan",
+        summary_template: "A merchant caravan went missing en route to {location}.",
+        default_significance: 0.65,
+        default_reputation_delta: 0.0,
+        default_propagation: PropagationRadius::MaxHops(2),
+        default_witnessless: false,
+        involved_factions: &[],
+    },
+    SkyrimEventTemplate {
+        event_kind: "merchant_shortage",
+        category: "roads_economy",
+        label: "Trade Supply Shortage",
+        summary_template: "Smiths and traders in {location} reported a sharp shortage of iron and grain.",
+        default_significance: 0.55,
+        default_reputation_delta: 0.0,
+        default_propagation: PropagationRadius::MaxHops(1),
+        default_witnessless: false,
+        involved_factions: &[],
+    },
+    SkyrimEventTemplate {
+        event_kind: "monster_raid",
+        category: "roads_economy",
+        label: "Beast Farm Raid",
+        summary_template: "Beasts raided the outer farms of {location} overnight.",
+        default_significance: 0.65,
+        default_reputation_delta: 0.0,
+        default_propagation: PropagationRadius::MaxHops(2),
+        default_witnessless: false,
+        involved_factions: &[],
+    },
+    SkyrimEventTemplate {
+        event_kind: "missing_scout",
+        category: "roads_economy",
+        label: "Missing Scout",
+        summary_template: "A local scout vanished in the wilds outside {location}.",
+        default_significance: 0.55,
+        default_reputation_delta: 0.0,
+        default_propagation: PropagationRadius::MaxHops(1),
+        default_witnessless: false,
+        involved_factions: &[],
+    },
+    SkyrimEventTemplate {
+        event_kind: "kidnapping",
+        category: "roads_economy",
+        label: "Citizen Kidnapping",
+        summary_template: "A resident of {location} was abducted by unknown assailants.",
+        default_significance: 0.75,
+        default_reputation_delta: -5.0,
+        default_propagation: PropagationRadius::MaxHops(2),
+        default_witnessless: false,
+        involved_factions: &[],
+    },
+    // --- Quests & Exploration ---
+    SkyrimEventTemplate {
+        event_kind: "quest_milestone",
+        category: "quests_exploration",
+        label: "Major Quest Milestone",
+        summary_template: "A historic heroic deed was accomplished in {location}, stirring all of Skyrim!",
+        default_significance: 0.9,
+        default_reputation_delta: 25.0,
+        default_propagation: PropagationRadius::Unbounded,
+        default_witnessless: false,
+        involved_factions: &[],
+    },
+    SkyrimEventTemplate {
+        event_kind: "artifact_discovery",
+        category: "quests_exploration",
+        label: "Ancient Artifact Found",
+        summary_template: "An ancient relic was unearthed in ruins near {location}.",
+        default_significance: 0.7,
+        default_reputation_delta: 10.0,
+        default_propagation: PropagationRadius::MaxHops(2),
+        default_witnessless: false,
+        involved_factions: &["college_of_winterhold"],
+    },
+    SkyrimEventTemplate {
+        event_kind: "heroic_rescue",
+        category: "quests_exploration",
+        label: "Heroic Rescue",
+        summary_template: "Captured travelers were rescued from raiders outside {location}!",
+        default_significance: 0.75,
+        default_reputation_delta: 22.0,
+        default_propagation: PropagationRadius::MaxHops(2),
+        default_witnessless: false,
+        involved_factions: &[],
+    },
+    SkyrimEventTemplate {
+        event_kind: "bard_song_rumor",
+        category: "quests_exploration",
+        label: "Bard Ballad & Rumor",
+        summary_template: "Bards in {location} began singing a new ballad spreading tales across the holds.",
+        default_significance: 0.8,
+        default_reputation_delta: 12.0,
+        default_propagation: PropagationRadius::Unbounded,
+        default_witnessless: false,
+        involved_factions: &["bards_college"],
+    },
+];
+
+/// Builds a `WorldEvent` from `SKYRIM_EVENT_CATALOG` for a target settlement (Zero-LLM).
+pub fn build_catalog_world_event(
+    world_pack: &WorldPack,
+    event_kind: &str,
+    location_id: &str,
+    game_time: f64,
+    witness_mode: Option<&str>,
+    custom_summary: Option<&str>,
+) -> Option<WorldEvent> {
+    let tpl = SKYRIM_EVENT_CATALOG
+        .iter()
+        .find(|t| t.event_kind == event_kind)?;
+    let loc = world_pack
+        .locations
+        .iter()
+        .find(|l| l.id == location_id)
+        .or_else(|| world_pack.locations.first())?;
+
+    let force_silent = witness_mode
+        .map(|m| m.eq_ignore_ascii_case("silent") || m.eq_ignore_ascii_case("zero"))
+        .unwrap_or(tpl.default_witnessless);
+
+    let witnesses: Vec<EntityId> = if force_silent {
+        Vec::new()
+    } else {
+        let mut local: Vec<EntityId> = world_pack
+            .npcs
+            .iter()
+            .filter(|n| n.current_location == loc.id)
+            .take(3)
+            .map(|n| n.id.clone())
+            .collect();
+        if local.is_empty() {
+            local.push(format!("witness_{}", loc.id));
+        }
+        local
+    };
+
+    let short = &Uuid::new_v4().simple().to_string()[..8];
+    let summary = custom_summary
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| tpl.summary_template.replace("{location}", &loc.name));
+
+    Some(WorldEvent {
+        id: format!("ev_{}_{short}", tpl.event_kind),
+        event_kind: tpl.event_kind.to_string(),
+        actor_id: if tpl.category == "crimes_law" || tpl.event_kind == "dragon_slain" {
+            "player".to_string()
+        } else {
+            "world_sim".to_string()
+        },
+        location_id: loc.id.clone(),
+        game_time,
+        summary,
+        significance: tpl.default_significance,
+        perception_radius_meters: 40.0,
+        perception_channel: PerceptionChannel::Sight,
+        propagation_radius: tpl.default_propagation,
+        reputation_delta: tpl.default_reputation_delta,
+        witnesses,
+        involved_factions: tpl.involved_factions.iter().map(|f| (*f).to_string()).collect(),
+    })
+}
+
+/// Expanded offline simulation event catalog (journal#42, journal#43, journal#213, journal#216).
 pub const OFFLINE_EVENT_ARCHETYPES: &[&str] = &[
     "bandit_ambush",
     "missing_scout",
@@ -17,6 +393,17 @@ pub const OFFLINE_EVENT_ARCHETYPES: &[&str] = &[
     "lost_caravan",
     "artifact_discovery",
     "kidnapping",
+    "witnessed_theft",
+    "public_brawl",
+    "heroic_rescue",
+    "bounty_completed",
+    "vampire_attack",
+    "fort_captured",
+    "jailbreak",
+    "dragon_attack",
+    "thalmor_patrol",
+    "companions_hunt",
+    "bard_song_rumor",
 ];
 
 /// Default game-agnostic offline world simulation engine ("Offline Life Simulation" in Skyrim,
@@ -51,12 +438,13 @@ impl SimulationPolicyPort for DefaultWorldSimulationEngine {
         let aftermath_id = format!("aft_{archetype}_{short}");
         let quest_id = format!("quest_{archetype}_{short}");
 
-        // Pick surviving witnesses from the target settlement (or fallback to a named survivor scout)
-        // so INV-1 is respected and news can propagate from actual witnesses.
+        // Pick up to 4 surviving witnesses from the target settlement (or fallback to a named survivor scout)
+        // so INV-1 is respected and news can propagate from actual witnesses (including off-screen NPCs).
         let mut witnesses: Vec<EntityId> = world_pack
             .npcs
             .iter()
             .filter(|n| n.current_location == loc.id)
+            .take(4)
             .map(|n| n.id.clone())
             .collect();
         if witnesses.is_empty() {
@@ -172,24 +560,45 @@ impl SimulationPolicyPort for DefaultWorldSimulationEngine {
                 ),
             };
 
+        let catalog_tpl = SKYRIM_EVENT_CATALOG
+            .iter()
+            .find(|t| t.event_kind == archetype);
+        let final_summary = catalog_tpl
+            .map(|t| t.summary_template.replace("{location}", &loc.name))
+            .unwrap_or(summary);
+        let final_prop = catalog_tpl
+            .map(|t| t.default_propagation)
+            .unwrap_or(prop_radius);
+        let final_sig = catalog_tpl
+            .map(|t| t.default_significance)
+            .unwrap_or(if archetype == "faction_skirmish" { 0.85 } else { 0.65 });
+        let final_rep_delta = catalog_tpl
+            .map(|t| t.default_reputation_delta)
+            .unwrap_or(0.0);
+        let final_factions: Vec<EntityId> = catalog_tpl
+            .map(|t| t.involved_factions.iter().map(|f| (*f).to_string()).collect())
+            .unwrap_or_else(|| {
+                if archetype == "faction_skirmish" {
+                    vec!["stormcloaks".into(), "imperial_legion".into()]
+                } else {
+                    vec![]
+                }
+            });
+
         let event = WorldEvent {
             id: event_id.clone(),
             event_kind: archetype.to_string(),
             actor_id: "world_sim".to_string(),
             location_id: loc.id.clone(),
             game_time: current_game_time,
-            summary,
-            significance: if archetype == "faction_skirmish" { 0.85 } else { 0.65 },
+            summary: final_summary,
+            significance: final_sig,
             perception_radius_meters: 40.0,
             perception_channel: PerceptionChannel::Sight,
-            propagation_radius: prop_radius,
-            reputation_delta: 0.0,
+            propagation_radius: final_prop,
+            reputation_delta: final_rep_delta,
             witnesses,
-            involved_factions: if archetype == "faction_skirmish" {
-                vec!["stormcloaks".into(), "imperial_legion".into()]
-            } else {
-                vec![]
-            },
+            involved_factions: final_factions,
         };
 
         let aftermath = PendingWorldAftermath {

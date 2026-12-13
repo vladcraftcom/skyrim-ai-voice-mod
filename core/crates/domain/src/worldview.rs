@@ -327,6 +327,7 @@ mod tests {
             knowledge_boundaries: vec![],
             quest_archetypes: vec![],
             is_dead: false,
+            birthsign: None,
         }
     }
 

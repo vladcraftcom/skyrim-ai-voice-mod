@@ -470,6 +470,7 @@ mod tests {
                 knowledge_boundaries: vec![],
                 quest_archetypes: vec![],
                 is_dead: false,
+                birthsign: None,
             },
             knowledge: SubgraphView {
                 commit_id: "c1".into(),
@@ -571,6 +572,7 @@ mod tests {
                 knowledge_boundaries: vec![],
                 quest_archetypes: vec![],
                 is_dead: false,
+                birthsign: None,
             },
             knowledge: SubgraphView {
                 commit_id: "c1".into(),
@@ -678,6 +680,7 @@ mod tests {
                 knowledge_boundaries: vec![],
                 quest_archetypes: vec![],
                 is_dead: false,
+                birthsign: None,
             },
             knowledge: domain::SubgraphView {
                 commit_id: "c1".into(),

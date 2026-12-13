@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Skyrim AI World — Knowledge Graph Dashboard</title>
+<title>Skyrim AI World — Full-Skyrim Knowledge Graph &amp; Zero-LLM Offline Sim</title>
 <style>
   :root {
     --bg: #0b0f17;
@@ -14,11 +14,14 @@
     --muted: #94a3b8;
     --accent: #38bdf8;
     --npc: #f59e0b;
+    --npc-nonquest: #fde68a;
     --loc: #22d3ee;
     --faction: #a855f7;
     --event: #f43f5e;
     --lore: #60a5fa;
     --mem: #10b981;
+    --worldview: #14b8a6;
+    --active-glow: #34d399;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
@@ -27,86 +30,130 @@
     height: 100vh; display: flex; flex-direction: column; overflow: hidden;
   }
   header {
-    height: 52px; padding: 0 16px; border-bottom: 1px solid var(--border);
-    background: var(--panel); display: flex; align-items: center; gap: 14px;
+    height: 52px; padding: 0 14px; border-bottom: 1px solid var(--border);
+    background: var(--panel); display: flex; align-items: center; gap: 10px;
   }
-  header h1 { font-size: 15px; font-weight: 600; letter-spacing: 0.3px; }
+  header h1 { font-size: 14.5px; font-weight: 600; letter-spacing: 0.25px; white-space: nowrap; }
   .badge {
-    font-size: 11px; padding: 2px 8px; border-radius: 999px;
+    font-size: 10.5px; padding: 2px 7px; border-radius: 999px;
     background: #1e293b; border: 1px solid var(--border); color: var(--accent);
+    display: inline-block; white-space: nowrap;
   }
-  .controls { margin-left: auto; display: flex; align-items: center; gap: 10px; }
-  select, input, button {
+  .badge-pos { color: #34d399; border-color: rgba(52,211,153,0.45); background: rgba(16,185,129,0.12); }
+  .badge-neg { color: #fb7185; border-color: rgba(251,113,133,0.45); background: rgba(244,63,94,0.12); }
+  .badge-uneasy { color: #fbbf24; border-color: rgba(251,191,36,0.45); background: rgba(245,158,11,0.12); }
+  .badge-ambient { color: #2dd4bf; border-color: rgba(45,212,191,0.45); background: rgba(20,184,166,0.14); }
+  .badge-tool { color: #c084fc; border-color: rgba(192,132,252,0.45); background: rgba(168,85,247,0.14); }
+  .controls { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+  select, input, button, textarea {
     background: var(--panel2); color: var(--text); border: 1px solid var(--border);
-    border-radius: 6px; padding: 5px 10px; font-size: 12px;
+    border-radius: 6px; padding: 5px 9px; font-size: 12px; font-family: inherit;
   }
   button { cursor: pointer; font-weight: 500; }
   button:hover { border-color: var(--accent); }
-  main { flex: 1; display: grid; grid-template-columns: 280px 1fr 340px; min-height: 0; }
+  button.btn-sm { padding: 3px 8px; font-size: 11px; }
+  button.btn-accent { border-color: var(--accent); color: var(--accent); background: rgba(56,189,248,0.1); }
+  button.btn-active { border-color: var(--active-glow); color: var(--active-glow); background: rgba(16,185,129,0.14); }
+  button.btn-danger { border-color: #fb7185; color: #fb7185; background: rgba(244,63,94,0.12); }
+  main { flex: 1; display: grid; grid-template-columns: 230px 1fr 450px; min-height: 0; }
   aside {
     background: var(--panel); border-right: 1px solid var(--border);
     display: flex; flex-direction: column; min-height: 0;
   }
   aside.right { border-right: none; border-left: 1px solid var(--border); }
   .pane-title {
-    padding: 10px 12px; font-size: 12px; font-weight: 600; text-transform: uppercase;
+    padding: 9px 12px; font-size: 11.5px; font-weight: 600; text-transform: uppercase;
     letter-spacing: 0.6px; color: var(--muted); border-bottom: 1px solid var(--border);
     display: flex; justify-content: space-between; align-items: center;
   }
   .scroll { flex: 1; overflow-y: auto; padding: 8px; }
   .commit-item {
-    padding: 8px 10px; border-radius: 6px; border: 1px solid transparent;
-    margin-bottom: 6px; cursor: pointer; background: rgba(255,255,255,0.02);
+    padding: 7px 9px; border-radius: 6px; border: 1px solid transparent;
+    margin-bottom: 5px; cursor: pointer; background: rgba(255,255,255,0.02);
   }
   .commit-item:hover { border-color: var(--border); }
   .commit-item.active { border-color: var(--accent); background: rgba(56,189,248,0.08); }
-  .commit-top { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; }
-  .commit-sub { font-size: 11px; color: var(--muted); margin-top: 3px; }
-  .canvas-wrap { position: relative; background: radial-gradient(circle at center, #111827 0%, #0b0f17 80%); }
-  canvas { width: 100%; height: 100%; display: block; }
+  .commit-top { display: flex; justify-content: space-between; font-size: 11.5px; font-weight: 600; }
+  .commit-sub { font-size: 10.5px; color: var(--muted); margin-top: 2px; word-break: break-word; }
+  .canvas-wrap { position: relative; background: radial-gradient(circle at center, #111827 0%, #0b0f17 85%); overflow: hidden; }
+  canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+  canvas.dragging { cursor: grabbing; }
   .legend {
-    position: absolute; top: 10px; left: 10px; display: flex; gap: 10px; flex-wrap: wrap;
-    background: rgba(18,24,38,0.88); padding: 6px 10px; border-radius: 8px;
+    position: absolute; top: 10px; left: 10px; display: flex; gap: 8px; flex-wrap: wrap; max-width: 56%;
+    background: rgba(18,24,38,0.9); padding: 6px 10px; border-radius: 8px;
+    border: 1px solid var(--border); font-size: 10.5px; pointer-events: none;
+  }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; }
+  .top-right-hud {
+    position: absolute; top: 10px; right: 10px; display: flex; flex-direction: column;
+    align-items: flex-end; gap: 6px; max-width: 44%;
+  }
+  .rep-bar, .canvas-stats, .map-tools {
+    display: flex; gap: 7px; flex-wrap: wrap; align-items: center;
+    background: rgba(18,24,38,0.92); padding: 5px 9px; border-radius: 8px;
     border: 1px solid var(--border); font-size: 11px;
   }
-  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; }
-  .rep-bar {
-    position: absolute; top: 10px; right: 10px; display: none; gap: 8px; flex-wrap: wrap;
-    background: rgba(18,24,38,0.92); padding: 6px 10px; border-radius: 8px;
-    border: 1px solid var(--accent); font-size: 11px;
-  }
-  .tabs { display: flex; border-bottom: 1px solid var(--border); }
+  .rep-bar { display: none; border-color: var(--accent); }
+  .canvas-stats { border-color: rgba(52,211,153,0.45); }
+  .tabs { display: flex; flex-wrap: wrap; border-bottom: 1px solid var(--border); background: rgba(255,255,255,0.015); }
   .tab-btn {
-    flex: 1; background: transparent; border: none; border-radius: 0;
-    padding: 8px; font-size: 11px; text-transform: uppercase; color: var(--muted);
+    flex: 1 1 auto; background: transparent; border: none; border-radius: 0;
+    padding: 7px 5px; font-size: 10px; text-transform: uppercase; color: var(--muted);
+    white-space: nowrap;
   }
-  .tab-btn.active { color: var(--accent); border-bottom: 2px solid var(--accent); }
+  .tab-btn.active { color: var(--accent); border-bottom: 2px solid var(--accent); background: rgba(56,189,248,0.06); }
   .inspector {
-    position: absolute; bottom: 12px; left: 12px; right: 12px; max-height: 150px;
-    overflow-y: auto; background: rgba(18,24,38,0.94); border: 1px solid var(--border);
+    position: absolute; bottom: 12px; left: 12px; right: 12px; max-height: 175px;
+    overflow-y: auto; background: rgba(18,24,38,0.96); border: 1px solid var(--accent);
     border-radius: 8px; padding: 10px 12px; font-size: 12px; display: none;
   }
   .journal-entry {
-    padding: 8px; border-radius: 6px; border: 1px solid var(--border);
-    margin-bottom: 6px; background: var(--panel2); font-size: 12px;
+    padding: 9px 10px; border-radius: 7px; border: 1px solid var(--border);
+    margin-bottom: 8px; background: var(--panel2); font-size: 12px;
   }
-  .journal-kind { font-size: 10px; color: var(--accent); text-transform: uppercase; font-weight: 600; }
+  .journal-entry.highlighted-card { border-color: var(--active-glow); box-shadow: 0 0 0 1px rgba(52,211,153,0.28); }
+  .journal-kind { font-size: 10px; color: var(--accent); text-transform: uppercase; font-weight: 600; display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .bubble-in { margin-top: 6px; padding: 6px 8px; border-radius: 6px; background: rgba(148,163,184,0.1); border-left: 2px solid var(--muted); font-size: 12px; }
+  .bubble-out { margin-top: 5px; padding: 6px 8px; border-radius: 6px; background: rgba(56,189,248,0.1); border-left: 2px solid var(--accent); font-size: 12px; }
+  .bubble-thought { margin-top: 5px; padding: 6px 8px; border-radius: 6px; background: rgba(20,184,166,0.12); border-left: 2px solid var(--worldview); font-style: italic; font-size: 12px; color: #ccfbf1; }
+  .card-actions { margin-top: 7px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .prompt-drawer {
+    margin-top: 8px; padding: 8px; border-radius: 6px; background: #0c1220;
+    border: 1px solid var(--border); display: none;
+  }
+  .prompt-block-card {
+    margin-bottom: 6px; padding: 6px 8px; border-radius: 5px;
+    background: rgba(255,255,255,0.03); border: 1px solid var(--border); font-size: 11px;
+  }
+  .prompt-block-card pre, .prompt-raw {
+    white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 10.5px; color: #cbd5e1; margin-top: 4px; max-height: 220px; overflow-y: auto;
+  }
+  .progress-bar { height: 6px; border-radius: 999px; background: #0f172a; overflow: hidden; margin-top: 6px; border: 1px solid var(--border); }
+  .progress-fill { height: 100%; background: linear-gradient(90deg, #22d3ee, #34d399); transition: width 0.25s ease; }
+  .hold-chips { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 6px; }
+  .hold-chip { font-size: 10px; padding: 2px 6px; border-radius: 5px; background: rgba(34,211,238,0.1); border: 1px solid rgba(34,211,238,0.35); color: #a5f3fc; }
+  .launcher-box { padding: 8px; border-radius: 7px; border: 1px solid rgba(56,189,248,0.4); background: rgba(56,189,248,0.06); margin-bottom: 8px; }
+  .launcher-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 6px; }
+  .empty-hint { color: var(--muted); font-size: 12px; padding: 14px 8px; text-align: center; }
   .sim-bar {
-    padding: 8px 12px; border-top: 1px solid var(--border); background: var(--panel);
-    display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+    padding: 7px 12px; border-top: 1px solid var(--border); background: var(--panel);
+    display: flex; gap: 7px; align-items: center; flex-wrap: wrap;
   }
 </style>
 </head>
 <body>
 <header>
-  <h1>Skyrim AI World — Knowledge Graph</h1>
+  <h1>Skyrim AI World — Full-Skyrim KG &amp; Offline Sim</h1>
   <span class="badge" id="statusBadge">Connecting...</span>
+  <span class="badge badge-pos" id="simClockBadge">t=0.0h • 0 LLM calls</span>
   <div class="controls">
-    <div style="display:flex;align-items:center;gap:8px;padding:4px 10px;border-radius:8px;border:1px solid var(--accent);background:rgba(56,189,248,0.1)">
-      <label for="npcFilter" style="font-size:12px;font-weight:600;color:var(--accent)">👁 View as NPC (ACL):</label>
-      <select id="npcFilter" style="border-color:var(--accent)"><option value="">Full World (Omniscient)</option></select>
+    <div style="display:flex;align-items:center;gap:6px;padding:3px 8px;border-radius:8px;border:1px solid var(--accent);background:rgba(56,189,248,0.08)">
+      <label for="npcFilter" style="font-size:11.5px;font-weight:600;color:var(--accent)">👁 View as NPC:</label>
+      <input id="npcSearch" placeholder="Search NPC / FormID..." style="width:145px;padding:3px 7px;font-size:11.5px" />
+      <select id="npcFilter" style="border-color:var(--accent);max-width:220px"><option value="">Full World (Omniscient)</option></select>
     </div>
-    <button id="btnRefresh">Refresh</button>
+    <button id="btnRefresh" class="btn-sm">Refresh</button>
   </div>
 </header>
 
@@ -118,92 +165,239 @@
 
   <section class="canvas-wrap">
     <div class="legend">
-      <span><i class="dot" style="background:var(--loc)"></i>Settlement Hub</span>
-      <span><i class="dot" style="background:var(--npc)"></i>NPC</span>
+      <span><i class="dot" style="background:var(--loc)"></i>Hold / Village</span>
+      <span><i class="dot" style="background:var(--npc)"></i>Quest NPC</span>
+      <span><i class="dot" style="background:var(--npc-nonquest)"></i>Non-Quest NPC</span>
       <span><i class="dot" style="background:var(--faction)"></i>Faction</span>
       <span><i class="dot" style="background:var(--event)"></i>Event</span>
-      <span><i class="dot" style="background:#eab308"></i>Quest</span>
-      <span><i class="dot" style="background:var(--lore)"></i>Lore</span>
-      <span><i class="dot" style="background:#ec4899"></i>Personal</span>
-      <span><i class="dot" style="background:#c084fc"></i>Gossip</span>
+      <span><i class="dot" style="background:var(--worldview)"></i>Worldview</span>
       <span style="color:#f43f5e">━ blast_radius</span>
+      <span style="color:var(--active-glow)">◎ Highlighted / Reached</span>
     </div>
-    <div class="rep-bar" id="repBar"></div>
+    <div class="top-right-hud">
+      <div class="rep-bar" id="repBar"></div>
+      <div class="canvas-stats" id="canvasStats">
+        <span id="canvasStatsText">Visible: 0 nodes</span>
+        <button id="btnClearHighlight" class="btn-sm" style="display:none">Clear Highlight</button>
+      </div>
+      <div class="map-tools">
+        <label style="font-size:11px;display:flex;align-items:center;gap:4px;cursor:pointer">
+          <input type="checkbox" id="chkShowAllNpcs" checked /> Show All NPCs
+        </label>
+        <button id="btnZoomIn" class="btn-sm">+</button>
+        <button id="btnZoomOut" class="btn-sm">−</button>
+        <button id="btnResetView" class="btn-sm">Reset Map</button>
+      </div>
+    </div>
     <canvas id="graphCanvas"></canvas>
     <div class="inspector" id="inspector"></div>
   </section>
 
   <aside class="right">
     <div class="tabs">
-      <button class="tab-btn active" data-tab="journal">Journal (<span id="journalCount">0</span>)</button>
+      <button class="tab-btn active" data-tab="rumors">Rumors (<span id="rumorCount">0</span>)</button>
+      <button class="tab-btn" data-tab="dialogues">Dialogues (<span id="dialogueCount">0</span>)</button>
+      <button class="tab-btn" data-tab="worldview">Worldview (<span id="worldviewCount">0</span>)</button>
+      <button class="tab-btn" data-tab="studio">Studio</button>
+      <button class="tab-btn" data-tab="journal">Journal (<span id="journalCount">0</span>)</button>
+      <button class="tab-btn" data-tab="awareness">Live (<span id="awarenessCount">0</span>)</button>
+      <button class="tab-btn" data-tab="gossip">Memory (<span id="gossipCount">0</span>)</button>
       <button class="tab-btn" data-tab="quests">Quests (<span id="questCount">0</span>)</button>
       <button class="tab-btn" data-tab="aftermath">Aftermath (<span id="aftermathCount">0</span>)</button>
-      <button class="tab-btn" data-tab="gossip">Memory (<span id="gossipCount">0</span>)</button>
-      <button class="tab-btn" data-tab="awareness">Live (<span id="awarenessCount">0</span>)</button>
-      <button class="tab-btn" data-tab="studio">Studio</button>
     </div>
-    <div class="scroll" id="journalList"></div>
-    <div class="scroll" id="questList" style="display:none"></div>
-    <div class="scroll" id="aftermathList" style="display:none"></div>
-    <div class="scroll" id="gossipList" style="display:none"></div>
-    <div class="scroll" id="awarenessList" style="display:none"></div>
+
+    <div class="scroll" id="rumorsPanel">
+      <div class="journal-entry" style="border-color:rgba(52,211,153,0.4);background:rgba(16,185,129,0.06)">
+        <div class="journal-kind">
+          <span>Zero-LLM Offline World Simulation</span>
+          <span id="loopStatusBadge" class="badge badge-pos">IDLE • 0 LLM calls</span>
+        </div>
+        <div id="loopStatsLine" style="font-size:11.5px;color:var(--muted);margin-top:4px">
+          Pure Knowledge Graph machinery — off-screen NPCs &amp; holds receive rumors with 0 GPT calls.
+        </div>
+        <div class="card-actions">
+          <button id="btnStepWorldLoop" class="btn-sm btn-active">⏭ Step +4h (Zero-LLM)</button>
+          <button id="btnStep12h" class="btn-sm">⏭ Step +12h</button>
+          <button id="btnToggleAutoSim" class="btn-sm btn-accent">▶ Auto-Sim</button>
+        </div>
+      </div>
+
+      <div class="launcher-box">
+        <div class="journal-kind">
+          <span>⚡ Skyrim World Event Launcher (26 Events)</span>
+          <span class="badge">Catalog</span>
+        </div>
+        <div style="margin-top:6px">
+          <select id="eventCatalogSelect" style="width:100%"></select>
+        </div>
+        <div class="launcher-grid">
+          <select id="eventHoldSelect"></select>
+          <select id="eventWitnessMode">
+            <option value="local">Local Hold Witnesses</option>
+            <option value="silent">0 Witnesses (Silent INV-1)</option>
+          </select>
+        </div>
+        <div class="card-actions">
+          <button id="btnEmitCatalogEvent" class="btn-sm btn-accent" style="width:100%">⚡ Emit Skyrim World Event</button>
+        </div>
+      </div>
+
+      <div id="rumorWaveList"></div>
+    </div>
+
+    <div class="scroll" id="dialoguesPanel" style="display:none"></div>
+    <div class="scroll" id="worldviewPanel" style="display:none"></div>
     <div class="scroll" id="studioPanel" style="display:none">
       <div class="journal-entry">
-        <div class="journal-kind">AI Cost Control &amp; OpenAI Model Selector</div>
+        <div class="journal-kind"><span>AI Cost Control &amp; OpenAI Model Selector</span></div>
         <div id="costSummary" style="margin:6px 0;font-size:12px">Loading...</div>
-        <div style="display:flex;gap:6px;align-items:center">
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
           <select id="modelSelect"></select>
-          <button id="btnSwitchModel">Switch Model</button>
-          <button id="btnResetCost">Reset</button>
+          <button id="btnSwitchModel" class="btn-sm btn-accent">Switch Model</button>
+          <button id="btnResetCost" class="btn-sm">Reset</button>
         </div>
       </div>
       <div class="journal-entry">
-        <div class="journal-kind">Modular Prompt Studio</div>
-        <div id="promptBlocks" style="margin:6px 0"></div>
-        <button id="btnPreviewPrompt">Preview Prompt for Selected NPC</button>
-        <pre id="promptPreview" style="white-space:pre-wrap;font-size:11px;margin-top:6px;color:#cbd5e1"></pre>
+        <div class="journal-kind">
+          <span>Modular Prompt Studio</span>
+          <span id="studioTargetNpc" class="badge">NPC: auto</span>
+        </div>
+        <div id="promptBlocks" style="margin:8px 0"></div>
+        <button id="btnPreviewPrompt" class="btn-sm btn-accent">Preview Composed Prompt</button>
+        <div id="promptPreviewBlocks" style="margin-top:8px"></div>
+        <details style="margin-top:6px">
+          <summary style="font-size:11px;color:var(--muted);cursor:pointer">Raw Composed System Prompt</summary>
+          <pre id="promptPreview" class="prompt-raw"></pre>
+        </details>
       </div>
     </div>
+    <div class="scroll" id="journalList" style="display:none"></div>
+    <div class="scroll" id="awarenessList" style="display:none"></div>
+    <div class="scroll" id="gossipList" style="display:none"></div>
+    <div class="scroll" id="questList" style="display:none"></div>
+    <div class="scroll" id="aftermathList" style="display:none"></div>
   </aside>
 </main>
 
 <div class="sim-bar">
-  <select id="simNpc"></select>
+  <select id="simNpc" style="max-width:165px"></select>
   <select id="simMode">
     <option value="speech">Speech</option>
     <option value="interact">Interact</option>
   </select>
-  <input id="simText" style="flex:1;min-width:140px" placeholder="Say something or narrate an action..." />
-  <button id="btnSend">Send</button>
+  <input id="simText" style="flex:1;min-width:150px" placeholder="Say something or narrate an action (LLM dialogue)..." />
+  <button id="btnSend" class="btn-accent">Send</button>
   <button id="btnDragon">+ Dragon</button>
-  <button id="btnQuestStage">+ Quest (MQ104)</button>
+  <button id="btnWorldviewTick">+ Worldview</button>
   <button id="btnSilentCrime">Silent Crime (0w)</button>
   <button id="btnWitnessCrime">Witnessed Crime</button>
-  <button id="btnOfflineSim">+ Offline Sim</button>
-  <button id="btnEnterLoc">Enter Loc</button>
-  <button id="btnGossipTick">+ Gossip Tick</button>
-  <button id="btnRadiantBanter">+ Radiant Banter</button>
+  <button id="btnQuestStage">+ Quest (MQ104)</button>
+  <button id="btnGossipTick">+ Gossip</button>
   <button id="btnTime">+6h</button>
   <button id="btnSave">Save</button>
 </div>
 
 <script>
 const COLORS = {
-  location: '#22d3ee', npc: '#f59e0b', faction: '#a855f7',
+  location: '#22d3ee', npc: '#f59e0b', npc_nonquest: '#fde68a', faction: '#a855f7',
   event: '#f43f5e', lore: '#60a5fa', memory_summary: '#10b981',
+  worldview_opinion: '#14b8a6',
   personal_fact: '#ec4899', gossip: '#c084fc',
   player: '#ffffff', quest: '#eab308', item: '#94a3b8'
 };
-let state = { commits: [], head: null, selectedCommit: null, viewNpc: '', graph: null, positions: {}, gameTime: 1.0, simSeed: 1, lastAftermathLoc: 'riverwood' };
+
+// Geographic layout of all 32 Skyrim + Dawnguard + Solstheim settlements (normalized 0..1 map coordinates)
+const SKYRIM_GEO = {
+  // Dawnguard NW Sea
+  castle_volkihar:    { x: 0.07, y: 0.15 },
+  // Northern Mainland
+  solitude:           { x: 0.21, y: 0.19 },
+  dragon_bridge:      { x: 0.15, y: 0.30 },
+  morthal:            { x: 0.29, y: 0.28 },
+  stonehills:         { x: 0.36, y: 0.22 },
+  dawnstar:           { x: 0.44, y: 0.16 },
+  angas_mill:         { x: 0.54, y: 0.27 },
+  winterhold:         { x: 0.63, y: 0.17 },
+  // Western & Central Mainland
+  karthwasten:        { x: 0.12, y: 0.43 },
+  markarth:           { x: 0.07, y: 0.56 },
+  left_hand_mine:     { x: 0.14, y: 0.66 },
+  old_hroldan:        { x: 0.21, y: 0.57 },
+  rorikstead:         { x: 0.25, y: 0.46 },
+  whiterun:           { x: 0.42, y: 0.46 },
+  windhelm:           { x: 0.65, y: 0.37 },
+  kynesgrove:         { x: 0.66, y: 0.49 },
+  mixwater_mill:      { x: 0.58, y: 0.54 },
+  darkwater_crossing: { x: 0.60, y: 0.64 },
+  // Southern Mainland
+  riverwood:          { x: 0.41, y: 0.62 },
+  half_moon_mill:     { x: 0.31, y: 0.72 },
+  falkreath:          { x: 0.27, y: 0.85 },
+  helgen:             { x: 0.40, y: 0.81 },
+  high_hrothgar:      { x: 0.48, y: 0.66 },
+  ivarstead:          { x: 0.53, y: 0.74 },
+  heartwood_mill:     { x: 0.63, y: 0.77 },
+  shors_stone:        { x: 0.70, y: 0.68 },
+  riften:             { x: 0.75, y: 0.82 },
+  // Dawnguard SE Pass
+  fort_dawnguard:     { x: 0.89, y: 0.85 },
+  // Dragonborn DLC — Solstheim Island (NE Sea Inset)
+  skaal_village:      { x: 0.91, y: 0.20 },
+  raven_rock:         { x: 0.83, y: 0.34 },
+  thirsk_mead_hall:   { x: 0.93, y: 0.34 },
+  tel_mithryn:        { x: 0.90, y: 0.48 }
+};
+
+const SEA_ROUTE_PAIRS = new Set([
+  'windhelm|raven_rock', 'raven_rock|windhelm',
+  'solitude|castle_volkihar', 'castle_volkihar|solitude',
+  'dawnstar|castle_volkihar', 'castle_volkihar|dawnstar'
+]);
+
+let state = {
+  commits: [],
+  head: null,
+  selectedCommit: null,
+  viewNpc: '',
+  activeTab: 'rumors',
+  graph: null,
+  allNpcs: [],
+  allLocations: [],
+  eventCatalog: [],
+  rumorWaves: [],
+  worldLoopStatus: null,
+  dialogues: [],
+  worldviewOpinions: [],
+  highlightedNodes: new Set(),
+  highlightedWaveEventId: null,
+  highlightedTraceId: null,
+  positions: {},
+  gameTime: 0.0,
+  simSeed: 1,
+  lastAftermathLoc: 'riverwood',
+  showAllNpcs: true,
+  cam: { x: 0, y: 0, zoom: 1.0 },
+  dragging: false,
+  dragStart: { x: 0, y: 0 },
+  dragMoved: false
+};
 
 const canvas = document.getElementById('graphCanvas');
 const ctx = canvas.getContext('2d');
+
+function esc(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
 
 function resize() {
   const r = canvas.parentElement.getBoundingClientRect();
   canvas.width = r.width * devicePixelRatio;
   canvas.height = r.height * devicePixelRatio;
-  ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+  layoutNodes();
   drawGraph();
 }
 window.addEventListener('resize', resize);
@@ -212,6 +406,240 @@ async function fetchJson(url, opts) {
   const res = await fetch(url, opts);
   return res.json();
 }
+
+function getSelectedNpcId() {
+  return state.viewNpc || document.getElementById('simNpc').value || '0x0002BF9E';
+}
+
+function setHighlightedNodes(nodeIds, opts = {}) {
+  state.highlightedNodes = new Set((nodeIds || []).filter(Boolean));
+  state.highlightedTraceId = opts.traceId || null;
+  state.highlightedWaveEventId = opts.waveEventId || null;
+  updateCanvasStats();
+  drawGraph();
+  if (state.activeTab === 'dialogues') renderDialogues();
+  if (state.activeTab === 'rumors') renderRumorWaves();
+}
+
+function updateCanvasStats() {
+  const nodes = state.graph?.nodes || [];
+  const npcCount = nodes.filter(n => n.kind === 'npc').length;
+  const eventCount = nodes.filter(n => n.kind === 'event').length;
+  const opinionsCount = nodes.filter(n => n.label === 'worldview_opinion').length;
+  const activeCount = nodes.filter(n => state.highlightedNodes.has(n.id)).length;
+  const statsEl = document.getElementById('canvasStatsText');
+  const clearBtn = document.getElementById('btnClearHighlight');
+  statsEl.innerHTML = `Nodes: <b>${nodes.length}</b> (NPCs: <b>${npcCount}</b>, Events: <b>${eventCount}</b>) • Highlighted: <b style="color:var(--active-glow)">${activeCount}</b> • Opinions: <b style="color:var(--worldview)">${opinionsCount}</b>`;
+  clearBtn.style.display = state.highlightedNodes.size > 0 ? 'inline-block' : 'none';
+}
+
+document.getElementById('btnClearHighlight').onclick = () => setHighlightedNodes([], {});
+
+// --- Zoom & Pan Controls ---
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  const rect = canvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  const factor = e.deltaY < 0 ? 1.15 : 0.87;
+  const newZoom = Math.max(0.45, Math.min(5.0, state.cam.zoom * factor));
+  const ratio = newZoom / state.cam.zoom;
+  state.cam.x = mx - (mx - state.cam.x) * ratio;
+  state.cam.y = my - (my - state.cam.y) * ratio;
+  state.cam.zoom = newZoom;
+  drawGraph();
+}, { passive: false });
+
+canvas.addEventListener('mousedown', e => {
+  state.dragging = true;
+  state.dragMoved = false;
+  state.dragStart = { x: e.clientX - state.cam.x, y: e.clientY - state.cam.y };
+  canvas.classList.add('dragging');
+});
+window.addEventListener('mousemove', e => {
+  if (!state.dragging) return;
+  const nx = e.clientX - state.dragStart.x;
+  const ny = e.clientY - state.dragStart.y;
+  if (Math.hypot(nx - state.cam.x, ny - state.cam.y) > 3) state.dragMoved = true;
+  state.cam.x = nx;
+  state.cam.y = ny;
+  drawGraph();
+});
+window.addEventListener('mouseup', () => {
+  state.dragging = false;
+  canvas.classList.remove('dragging');
+});
+
+document.getElementById('btnZoomIn').onclick = () => { state.cam.zoom = Math.min(5.0, state.cam.zoom * 1.25); drawGraph(); };
+document.getElementById('btnZoomOut').onclick = () => { state.cam.zoom = Math.max(0.45, state.cam.zoom * 0.8); drawGraph(); };
+document.getElementById('btnResetView').onclick = () => { state.cam = { x: 0, y: 0, zoom: 1.0 }; drawGraph(); };
+document.getElementById('chkShowAllNpcs').onchange = e => { state.showAllNpcs = e.target.checked; drawGraph(); };
+
+async function loadEventCatalog() {
+  if (state.eventCatalog.length) return;
+  const data = await fetchJson('/api/sim/event-catalog');
+  state.eventCatalog = data.events || [];
+  const byCat = {};
+  state.eventCatalog.forEach(ev => { (byCat[ev.category] ||= []).push(ev); });
+  const catNames = {
+    dragons_supernatural: '🐉 Dragons & Supernatural',
+    civil_war_factions: '⚔️ Civil War & Factions',
+    crimes_law: '🗡️ Crimes & Law',
+    roads_economy: '🛒 Roads, Economy & Settlements',
+    quests_exploration: '📜 Quests & Exploration'
+  };
+  const sel = document.getElementById('eventCatalogSelect');
+  sel.innerHTML = Object.entries(byCat).map(([cat, list]) =>
+    `<optgroup label="${esc(catNames[cat] || cat)}">` +
+    list.map(ev => {
+      const rep = ev.default_reputation_delta ? ` (rep ${ev.default_reputation_delta > 0 ? '+' : ''}${ev.default_reputation_delta})` : '';
+      return `<option value="${esc(ev.event_kind)}">${esc(ev.label)}${esc(rep)}</option>`;
+    }).join('') +
+    `</optgroup>`
+  ).join('');
+}
+
+async function loadWorldLoopStatus() {
+  try {
+    const st = await fetchJson('/api/sim/world-loop/status');
+    state.worldLoopStatus = st;
+    if (typeof st.game_time_hours === 'number') state.gameTime = st.game_time_hours;
+    document.getElementById('simClockBadge').textContent =
+      `t=${Number(st.game_time_hours || 0).toFixed(1)}h • ${st.llm_calls || 0} LLM calls`;
+    const badge = document.getElementById('loopStatusBadge');
+    const toggleBtn = document.getElementById('btnToggleAutoSim');
+    if (st.running) {
+      badge.textContent = `RUNNING • ${st.llm_calls || 0} LLM calls`;
+      badge.className = 'badge badge-pos';
+      toggleBtn.textContent = '⏸ Stop Sim';
+      toggleBtn.className = 'btn-sm btn-danger';
+    } else {
+      badge.textContent = `IDLE • ${st.llm_calls || 0} LLM calls`;
+      badge.className = 'badge';
+      toggleBtn.textContent = '▶ Auto-Sim';
+      toggleBtn.className = 'btn-sm btn-accent';
+    }
+    document.getElementById('loopStatsLine').textContent =
+      `Steps: ${st.steps_completed || 0} • Offline Events: ${st.total_events_generated || 0} • Clock: t=${Number(st.game_time_hours || 0).toFixed(1)}h • LLM Calls: ${st.llm_calls || 0} ($0.0000)`;
+  } catch (_) {}
+}
+
+async function loadRumorWaves() {
+  const q = new URLSearchParams();
+  if (state.selectedCommit) q.set('commit_id', state.selectedCommit);
+  const data = await fetchJson('/api/sim/rumor-waves' + (q.toString() ? '?' + q.toString() : ''));
+  state.rumorWaves = data.waves || [];
+  document.getElementById('rumorCount').textContent = state.rumorWaves.length;
+  renderRumorWaves();
+}
+
+function renderRumorWaves() {
+  const el = document.getElementById('rumorWaveList');
+  if (!state.rumorWaves.length) {
+    el.innerHTML = `<div class="empty-hint">No world events or rumor waves yet.<br/>Click <b>⏭ Step +4h (Zero-LLM)</b> or emit any Skyrim event above to watch rumors spread across all 16 holds &amp; 860+ NPCs!</div>`;
+    return;
+  }
+  el.innerHTML = state.rumorWaves.map(w => {
+    const isHot = state.highlightedWaveEventId === w.event_id;
+    const pct = w.total_npc_count > 0 ? Math.round((w.informed_npc_count / w.total_npc_count) * 100) : 0;
+    const isSilent = w.direct_witness_count === 0;
+    const repBadge = w.reputation_delta > 0
+      ? `<span class="badge badge-pos">Rep +${w.reputation_delta.toFixed(0)}</span>`
+      : (w.reputation_delta < 0 ? `<span class="badge badge-neg">Rep ${w.reputation_delta.toFixed(0)}</span>` : '');
+    const radiusLabel = w.propagation_radius?.kind === 'unbounded'
+      ? 'Skyrim-wide'
+      : (w.propagation_radius?.kind === 'max_hops' ? `MaxHops(${w.propagation_radius.hops})` : 'WitnessesOnly');
+    const chips = (w.reached_settlements || []).map(s =>
+      `<span class="hold-chip">${esc(s.location_name)} • ${Math.round(s.certainty * 100)}% (${s.hops}h, ${s.npc_count} NPCs)</span>`
+    ).join('');
+    return `
+      <div class="journal-entry ${isHot ? 'highlighted-card' : ''}">
+        <div class="journal-kind">
+          <span><span class="badge">${esc(w.event_kind)}</span> <b>${esc(w.origin_location_name)}</b> ${repBadge} ${isSilent ? '<span class="badge badge-uneasy">SILENT 0w (INV-1)</span>' : ''}</span>
+          <span style="color:var(--muted)">t=${Number(w.event_game_time || 0).toFixed(1)}h • ${esc(radiusLabel)}</span>
+        </div>
+        <div style="margin-top:5px">${esc(w.summary)}</div>
+        <div style="margin-top:6px;display:flex;justify-content:space-between;font-size:11px;color:var(--muted)">
+          <span>Informed NPCs: <b style="color:var(--active-glow)">${w.informed_npc_count} / ${w.total_npc_count}</b> (${pct}%)</span>
+          <span>Witnesses: ${w.direct_witness_count} • Holds: ${(w.reached_settlements || []).length}</span>
+        </div>
+        <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
+        ${chips ? `<div class="hold-chips">${chips}</div>` : '<div style="font-size:10.5px;color:var(--muted);margin-top:5px">No settlements reached yet (0 witnesses or traveling along roads).</div>'}
+        <div class="card-actions">
+          <button class="btn-sm ${isHot ? 'btn-active' : ''}" onclick="highlightRumorWave('${esc(w.event_id)}')">
+            🌊 Highlight Wave Reach on Map
+          </button>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+window.highlightRumorWave = (eventId) => {
+  if (state.highlightedWaveEventId === eventId) {
+    setHighlightedNodes([], {});
+    return;
+  }
+  const w = state.rumorWaves.find(x => x.event_id === eventId);
+  if (!w) return;
+  const reachedLocIds = new Set((w.reached_settlements || []).map(s => s.location_id));
+  const ids = [w.event_id, ...w.direct_witness_ids, ...reachedLocIds];
+  // Also highlight all informed NPCs residing in reached settlements!
+  if (state.graph?.nodes) {
+    for (const n of state.graph.nodes) {
+      if (n.kind === 'npc' && reachedLocIds.has(n.metadata?.location)) {
+        ids.push(n.id);
+      }
+    }
+  }
+  setHighlightedNodes(ids, { waveEventId: eventId });
+};
+
+function populateNpcSelects(searchTerm = '') {
+  const q = searchTerm.trim().toLowerCase();
+  const filterEl = document.getElementById('npcFilter');
+  const prevFilter = state.viewNpc || filterEl.value;
+  const matched = q
+    ? state.allNpcs.filter(n =>
+        n.label.toLowerCase().includes(q) ||
+        n.id.toLowerCase().includes(q) ||
+        String(n.metadata?.location || '').toLowerCase().includes(q) ||
+        String(n.metadata?.birthsign || '').toLowerCase().includes(q)
+      )
+    : state.allNpcs;
+
+  const limit = q ? 200 : 120;
+  const opts = [`<option value="">Full World (Omniscient — ${state.allNpcs.length} NPCs)</option>`];
+  matched.slice(0, limit).forEach(n => {
+    const loc = n.metadata?.location || '?';
+    const sign = n.metadata?.birthsign ? ` • ⭐ ${n.metadata.birthsign}` : '';
+    opts.push(`<option value="${esc(n.id)}">${esc(n.label)} [${esc(loc)}${esc(sign)}] (${esc(n.id)})</option>`);
+  });
+  if (matched.length > limit) {
+    opts.push(`<option value="" disabled>...type in search to filter ${matched.length - limit} more NPCs...</option>`);
+  }
+  filterEl.innerHTML = opts.join('');
+  if (prevFilter && matched.some(n => n.id === prevFilter)) {
+    filterEl.value = prevFilter;
+  } else if (state.viewNpc) {
+    const cur = state.allNpcs.find(n => n.id === state.viewNpc);
+    if (cur) {
+      filterEl.innerHTML += `<option value="${esc(cur.id)}" selected>${esc(cur.label)} (${esc(cur.id)})</option>`;
+      filterEl.value = cur.id;
+    }
+  }
+
+  // Keep simNpc populated with top/priority NPCs
+  const simEl = document.getElementById('simNpc');
+  if (!simEl.options.length && state.allNpcs.length) {
+    simEl.innerHTML = state.allNpcs.slice(0, 60).map(n =>
+      `<option value="${esc(n.id)}">${esc(n.label)} (${esc(n.metadata?.location || '')})</option>`
+    ).join('');
+  }
+}
+
+document.getElementById('npcSearch').oninput = e => {
+  populateNpcSelects(e.target.value);
+};
 
 async function loadAll() {
   const st = await fetchJson('/api/pipeline/status');
@@ -223,32 +651,39 @@ async function loadAll() {
     state.selectedCommit = state.head || (state.commits.at(-1)?.commit_id ?? null);
   }
   renderCommits();
-  await loadGraph();
-  await loadJournal();
-  await loadQuestsAndAftermath();
+  await Promise.all([
+    loadEventCatalog(),
+    loadWorldLoopStatus(),
+    loadGraph(),
+    loadRumorWaves(),
+    loadDialogues(),
+    loadWorldview(),
+    loadJournal(),
+    loadQuestsAndAftermath(),
+    loadAwareness()
+  ]);
+  if (state.activeTab === 'studio') await loadStudio();
 }
 
 function renderCommits() {
   document.getElementById('commitCount').textContent = state.commits.length;
   const el = document.getElementById('commitList');
   el.innerHTML = '';
-  [...state.commits].reverse().forEach(c => {
+  [...state.commits].reverse().slice(0, 80).forEach(c => {
     const div = document.createElement('div');
     div.className = 'commit-item' + (c.commit_id === state.selectedCommit ? ' active' : '');
     const isHead = c.commit_id === state.head;
     div.innerHTML = `
       <div class="commit-top">
-        <span>${c.save_label ? '💾 ' + c.save_label : c.commit_id.slice(0, 8)}</span>
-        <span style="color:var(--accent)">${isHead ? 'HEAD' : 't=' + c.game_time.toFixed(1) + 'h'}</span>
+        <span>${c.save_label ? '💾 ' + esc(c.save_label) : esc(c.commit_id.slice(0, 8))}</span>
+        <span style="color:var(--accent)">${isHead ? 'HEAD' : 't=' + Number(c.game_time || 0).toFixed(1) + 'h'}</span>
       </div>
-      <div class="commit-sub">${c.summary}</div>
-      <div class="commit-sub">parent: ${c.parent_id ? c.parent_id.slice(0, 8) : 'root'}</div>
+      <div class="commit-sub">${esc(c.summary)}</div>
     `;
     div.onclick = async () => {
       state.selectedCommit = c.commit_id;
       renderCommits();
-      await loadGraph();
-      await loadJournal();
+      await Promise.all([loadGraph(), loadRumorWaves(), loadWorldview(), loadJournal(), loadQuestsAndAftermath()]);
     };
     el.appendChild(div);
   });
@@ -260,34 +695,194 @@ async function loadGraph() {
   if (state.viewNpc) q.set('view_as_npc', state.viewNpc);
   state.graph = await fetchJson('/api/graph?' + q.toString());
 
-  // Populate NPC dropdowns from full graph when not filtered
   if (!state.viewNpc && state.graph.nodes) {
-    const npcs = state.graph.nodes.filter(n => n.kind === 'npc');
-    const filterEl = document.getElementById('npcFilter');
-    const simEl = document.getElementById('simNpc');
-    const prevFilter = filterEl.value;
-    const prevSim = simEl.value;
-    filterEl.innerHTML = '<option value="">Full World (Omniscient)</option>';
-    simEl.innerHTML = '';
-    npcs.forEach(n => {
-      filterEl.innerHTML += `<option value="${n.id}">${n.label} (${n.id})</option>`;
-      simEl.innerHTML += `<option value="${n.id}">${n.label}</option>`;
-    });
-    filterEl.value = prevFilter;
-    if (prevSim) simEl.value = prevSim;
+    state.allNpcs = state.graph.nodes.filter(n => n.kind === 'npc');
+    state.allLocations = state.graph.nodes.filter(n => n.kind === 'location');
+    populateNpcSelects(document.getElementById('npcSearch').value);
+    const holdSel = document.getElementById('eventHoldSelect');
+    if (!holdSel.options.length && state.allLocations.length) {
+      holdSel.innerHTML = state.allLocations
+        .slice()
+        .sort((a, b) => a.label.localeCompare(b.label))
+        .map(l => `<option value="${esc(l.id)}" ${l.id === 'whiterun' ? 'selected' : ''}>${esc(l.label)}</option>`)
+        .join('');
+    }
   }
   if (state.graph.reputation) {
     const r = state.graph.reputation;
-    const fStr = Object.entries(r.factions || {}).map(([k, v]) => `${k}:${v.toFixed(1)}`).join(', ') || 'none';
+    const fStr = Object.entries(r.factions || {}).map(([k, v]) => `${esc(k)}:${Number(v).toFixed(1)}`).join(', ') || 'none';
     const bar = document.getElementById('repBar');
     bar.style.display = 'flex';
-    bar.innerHTML = `<span><b>Personal:</b> ${r.personal.toFixed(1)}</span><span><b>Local:</b> ${r.local.toFixed(1)}</span><span><b>Factions:</b> ${fStr}</span><span><b>Global:</b> ${r.global.toFixed(1)}</span>`;
+    bar.innerHTML = `<span><b>Personal:</b> ${Number(r.personal).toFixed(1)}</span><span><b>Local:</b> ${Number(r.local).toFixed(1)}</span><span><b>Factions:</b> ${fStr}</span><span><b>Global:</b> ${Number(r.global).toFixed(1)}</span>`;
   } else {
     document.getElementById('repBar').style.display = 'none';
   }
   layoutNodes();
+  updateCanvasStats();
   drawGraph();
 }
+
+async function loadDialogues() {
+  const q = new URLSearchParams();
+  if (state.viewNpc) q.set('npc_id', state.viewNpc);
+  const data = await fetchJson('/api/dialogues' + (q.toString() ? '?' + q.toString() : ''));
+  state.dialogues = data.dialogues || [];
+  document.getElementById('dialogueCount').textContent = state.dialogues.length;
+  renderDialogues();
+}
+
+function kindBadge(kind) {
+  const map = {
+    player_dialogue: ['PLAYER DIALOGUE', 'badge'],
+    ambient_monologue: ['AMBIENT SELF-TALK', 'badge badge-ambient'],
+    worldview_synthesis: ['WORLDVIEW SYNTHESIS', 'badge badge-pos'],
+    proactive_callback: ['PROACTIVE CALLBACK', 'badge badge-uneasy'],
+    radiant_banter: ['RADIANT BANTER', 'badge badge-tool']
+  };
+  const [label, cls] = map[kind] || [String(kind || 'AI').toUpperCase(), 'badge'];
+  return `<span class="${cls}">${label}</span>`;
+}
+
+function renderDialogues() {
+  const el = document.getElementById('dialoguesPanel');
+  if (!state.dialogues.length) {
+    el.innerHTML = `<div class="empty-hint">No LLM dialogue or ambient self-talk traces yet${state.viewNpc ? ' for this NPC' : ''}.<br/>Zero-LLM offline simulation uses <b>0 LLM calls</b>!</div>`;
+    return;
+  }
+  el.innerHTML = state.dialogues.map(tr => {
+    const isHighlighted = state.highlightedTraceId === tr.id;
+    const isAmbient = tr.kind === 'ambient_monologue' || tr.kind === 'worldview_synthesis';
+    const stepsHtml = (tr.pasm_steps || []).map(s => {
+      const tools = (s.tool_calls || []).map(t => `<span class="badge badge-tool">🔧 ${esc(t)}</span>`).join(' ');
+      return `<span class="badge">Step ${s.step}: ${esc(s.phase)}</span> ${tools}`;
+    }).join(' ');
+    const blocksHtml = (tr.prompt_blocks || []).map(b => `
+      <div class="prompt-block-card">
+        <div class="journal-kind"><span>${esc(b.id)} (${esc(b.kind)})</span><span>${b.text.length} chars</span></div>
+        <pre>${esc(b.text)}</pre>
+      </div>
+    `).join('');
+    const tokenInfo = (tr.prompt_tokens || tr.completion_tokens)
+      ? `${tr.prompt_tokens}in/${tr.completion_tokens}out • $${Number(tr.estimated_usd || 0).toFixed(5)}`
+      : `${(tr.rendered_system_prompt || '').length} prompt chars`;
+    return `
+      <div class="journal-entry ${isHighlighted ? 'highlighted-card' : ''}" data-trace-id="${esc(tr.id)}">
+        <div class="journal-kind">
+          <span>${kindBadge(tr.kind)} <b>${esc(tr.npc_name)}</b> <span style="color:var(--muted)">(${esc(tr.npc_id)})</span></span>
+          <span style="color:var(--muted)">t=${Number(tr.game_time || 0).toFixed(1)}h • ${esc(tr.model)}</span>
+        </div>
+        <div class="bubble-in"><b style="color:var(--muted)">Input:</b> ${esc(tr.input_text)}</div>
+        <div class="${isAmbient ? 'bubble-thought' : 'bubble-out'}"><b>${esc(tr.npc_name)}:</b> ${esc(tr.reply_text)}</div>
+        ${stepsHtml ? `<div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap">${stepsHtml}</div>` : ''}
+        <div style="margin-top:5px;font-size:10.5px;color:var(--muted)">${esc(tokenInfo)}</div>
+        <div class="card-actions">
+          <button class="btn-sm ${isHighlighted ? 'btn-active' : ''}" onclick="highlightTrace('${esc(tr.id)}')">
+            ⚡ Highlight Used KG Nodes (${(tr.active_node_ids || []).length})
+          </button>
+          <button class="btn-sm" onclick="togglePromptDrawer('${esc(tr.id)}')">
+            📄 Prompt Sent (${(tr.prompt_blocks || []).length} blocks)
+          </button>
+        </div>
+        <div class="prompt-drawer" id="promptDrawer_${esc(tr.id)}">
+          ${blocksHtml || '<div style="font-size:11px;color:var(--muted);margin-bottom:4px">Direct Synthesis Prompt</div>'}
+          <details ${blocksHtml ? '' : 'open'}>
+            <summary style="font-size:11px;color:var(--accent);cursor:pointer">Full System Prompt (${(tr.rendered_system_prompt || '').length} chars)</summary>
+            <pre class="prompt-raw">${esc(tr.rendered_system_prompt || '')}</pre>
+          </details>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+window.highlightTrace = (traceId) => {
+  const tr = state.dialogues.find(d => d.id === traceId);
+  if (!tr) return;
+  if (state.highlightedTraceId === traceId) {
+    setHighlightedNodes([], {});
+  } else {
+    setHighlightedNodes(tr.active_node_ids || [], { traceId });
+  }
+};
+
+window.togglePromptDrawer = (traceId) => {
+  const el = document.getElementById('promptDrawer_' + traceId);
+  if (!el) return;
+  el.style.display = el.style.display === 'block' ? 'none' : 'block';
+};
+
+async function loadWorldview() {
+  const q = new URLSearchParams();
+  if (state.selectedCommit) q.set('commit_id', state.selectedCommit);
+  const url = state.viewNpc
+    ? `/api/worldview/${encodeURIComponent(state.viewNpc)}?${q.toString()}`
+    : `/api/worldview?${q.toString()}`;
+  const data = await fetchJson(url);
+  state.worldviewOpinions = data.opinions || [];
+  document.getElementById('worldviewCount').textContent = state.worldviewOpinions.length;
+  renderWorldview();
+}
+
+function sentimentBadge(s) {
+  const lower = String(s || 'neutral').toLowerCase();
+  if (lower === 'positive' || lower === 'hopeful' || lower === 'proud') return `<span class="badge badge-pos">${esc(lower)}</span>`;
+  if (lower === 'negative' || lower === 'hostile' || lower === 'angry') return `<span class="badge badge-neg">${esc(lower)}</span>`;
+  if (lower === 'uneasy' || lower === 'cautious' || lower === 'fearful') return `<span class="badge badge-uneasy">${esc(lower)}</span>`;
+  return `<span class="badge">${esc(lower)}</span>`;
+}
+
+function renderWorldview() {
+  const el = document.getElementById('worldviewPanel');
+  const targetLabel = getSelectedNpcId();
+  let html = `
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;padding:6px 8px;background:rgba(20,184,166,0.08);border:1px solid rgba(20,184,166,0.35);border-radius:6px">
+      <span style="font-size:11px;color:#99f6e4">Per-NPC Subjective Worldview Opinions</span>
+      <button class="btn-sm btn-active" onclick="triggerWorldviewTick()">✨ Synthesize (${esc(targetLabel)})</button>
+    </div>
+  `;
+  if (!state.worldviewOpinions.length) {
+    html += `<div class="empty-hint">No worldview opinions synthesized yet${state.viewNpc ? ' for this NPC' : ''}.</div>`;
+    el.innerHTML = html;
+    return;
+  }
+  html += state.worldviewOpinions.map(op => {
+    const m = op.metadata || {};
+    const npcName = m.npc_name || m.npc_id || 'NPC';
+    const eventId = m.event_id || '';
+    const sentiment = m.sentiment || 'neutral';
+    const spoken = m.spoken_thought || '';
+    return `
+      <div class="journal-entry">
+        <div class="journal-kind">
+          <span><b>${esc(npcName)}</b> ${sentimentBadge(sentiment)}</span>
+          <span style="color:var(--muted)">t=${Number(op.game_time || 0).toFixed(1)}h</span>
+        </div>
+        <div style="margin-top:5px">${esc(op.summary)}</div>
+        ${spoken ? `<div class="bubble-thought">💬 "${esc(spoken)}"</div>` : ''}
+        <div class="card-actions">
+          <button class="btn-sm" onclick="highlightOpinion('${esc(op.id)}', '${esc(eventId)}', '${esc(m.npc_id || '')}')">
+            🎯 Highlight Event &amp; Opinion on Graph
+          </button>
+        </div>
+      </div>
+    `;
+  }).join('');
+  el.innerHTML = html;
+}
+
+window.highlightOpinion = (opinionId, eventId, npcId) => {
+  setHighlightedNodes([opinionId, eventId, npcId].filter(Boolean), {});
+};
+
+window.triggerWorldviewTick = async () => {
+  const npc_id = getSelectedNpcId();
+  await fetchJson('/api/sim/worldview-tick', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ npc_id, game_time_hours: state.gameTime })
+  });
+  state.selectedCommit = null;
+  await loadAll();
+};
 
 async function loadQuestsAndAftermath() {
   if (!state.selectedCommit) return;
@@ -303,20 +898,20 @@ async function loadQuestsAndAftermath() {
   const ql = document.getElementById('questList');
   ql.innerHTML = '';
   (quests || []).forEach(item => {
-    ql.innerHTML += `<div class="journal-entry"><div class="journal-kind">${item.delivery} • ${item.status} • ${item.reward_gold}g</div><div style="font-weight:600;margin-top:2px">${item.title}</div><div style="color:var(--muted);margin-top:2px">${item.micro_story}</div></div>`;
+    ql.innerHTML += `<div class="journal-entry"><div class="journal-kind">${esc(item.delivery)} • ${esc(item.status)} • ${item.reward_gold}g</div><div style="font-weight:600;margin-top:2px">${esc(item.title)}</div><div style="color:var(--muted);margin-top:2px">${esc(item.micro_story)}</div></div>`;
   });
   const al = document.getElementById('aftermathList');
   al.innerHTML = '';
   (aftermath || []).forEach(item => {
     if (!item.materialized) state.lastAftermathLoc = item.location_id;
-    al.innerHTML += `<div class="journal-entry"><div class="journal-kind">${item.template} @ ${item.location_id} • ${item.materialized ? 'MATERIALIZED' : 'PENDING'}</div><div style="margin-top:2px">${item.description}</div></div>`;
+    al.innerHTML += `<div class="journal-entry"><div class="journal-kind">${esc(item.template)} @ ${esc(item.location_id)} • ${item.materialized ? 'MATERIALIZED' : 'PENDING'}</div><div style="margin-top:2px">${esc(item.description)}</div></div>`;
   });
   const gl = document.getElementById('gossipList');
   gl.innerHTML = '';
   (gossip.nodes || []).forEach(n => {
     const holders = (gossip.grants || []).filter(g => g.node_id === n.id)
       .map(g => `${g.scope.target_id || 'all'} (${Math.round(g.certainty * 100)}%)`).join(', ');
-    gl.innerHTML += `<div class="journal-entry"><div class="journal-kind">${n.kind} • known by: ${holders || 'none'}</div><div style="margin-top:2px">${n.summary}</div></div>`;
+    gl.innerHTML += `<div class="journal-entry"><div class="journal-kind">${esc(n.kind)} • known by: ${esc(holders || 'none')}</div><div style="margin-top:2px">${esc(n.summary)}</div></div>`;
   });
 }
 
@@ -329,13 +924,9 @@ async function loadAwareness() {
     (items || []).forEach(a => {
       const sight = a.can_see_player ? '👁 SEES player' : '🙈 blind to player';
       const hear = a.can_hear_player ? `👂 HEARS (det ${a.detection_level})` : '🔇 silent';
-      const seenList = (a.seen_entities || []).map(s => `${s.label}(${s.kind},${s.distance_meters.toFixed(1)}m)`).join(', ');
-      const heardList = (a.heard_signals || []).map(h => `${h.signal_kind}${h.muffled_by_wall ? '[wall]' : ''}`).join(', ');
       el.innerHTML += `<div class="journal-entry">
-        <div class="journal-kind">${a.npc_name} (${a.npc_id}) • ${a.distance_to_player_meters.toFixed(1)}m @ ${a.location_id}</div>
+        <div class="journal-kind">${esc(a.npc_name)} (${esc(a.npc_id)}) • ${a.distance_to_player_meters.toFixed(1)}m @ ${esc(a.location_id)}</div>
         <div style="margin-top:2px">${sight} • ${hear}${a.npc_in_combat ? ' • ⚔ COMBAT' : ''}${a.player_is_sneaking ? ' • 🥷 SNEAK' : ''}</div>
-        ${seenList ? `<div style="color:var(--muted);font-size:11px;margin-top:2px">Sight: ${seenList}</div>` : ''}
-        ${heardList ? `<div style="color:var(--muted);font-size:11px;margin-top:2px">Hearing: ${heardList}</div>` : ''}
       </div>`;
     });
   } catch (_) {}
@@ -346,96 +937,334 @@ async function loadJournal() {
   document.getElementById('journalCount').textContent = entries.length;
   const el = document.getElementById('journalList');
   el.innerHTML = '';
-  [...entries].reverse().forEach(e => {
+  [...entries].reverse().slice(0, 100).forEach(e => {
     const div = document.createElement('div');
     div.className = 'journal-entry';
     div.innerHTML = `
-      <div class="journal-kind">${e.kind} • ${e.commit_id ? e.commit_id.slice(0,8) : ''}</div>
-      <div style="margin-top:3px">${e.summary}</div>
+      <div class="journal-kind"><span>${esc(e.kind)}</span><span>${e.commit_id ? esc(e.commit_id.slice(0,8)) : ''}</span></div>
+      <div style="margin-top:3px">${esc(e.summary)}</div>
     `;
     el.appendChild(div);
   });
 }
 
+// --- Geographic Skyrim Hold Layout + Orbiting NPC Clusters ---
 function layoutNodes() {
   if (!state.graph) return;
-  const w = canvas.clientWidth || 800;
-  const h = canvas.clientHeight || 500;
-  const cx = w / 2, cy = h / 2;
-  const groups = { location: 120, npc: 210, faction: 280, event: 165, lore: 320, memory_summary: 245 };
-  const byKind = {};
-  state.graph.nodes.forEach(n => { (byKind[n.kind] ||= []).push(n); });
-  Object.entries(byKind).sort(([a], [b]) => a.localeCompare(b)).forEach(([kind, list]) => {
+  const w = canvas.clientWidth || 900;
+  const h = canvas.clientHeight || 600;
+  const padX = 72, padY = 68;
+  const usableW = Math.max(200, w - padX * 2);
+  const usableH = Math.max(200, h - padY * 2);
+  state.positions = {};
+
+  // 1. Place all 16 Skyrim settlements geographically
+  const locNodes = state.graph.nodes.filter(n => n.kind === 'location');
+  locNodes.forEach((n, idx) => {
+    const geo = SKYRIM_GEO[n.id];
+    if (geo) {
+      state.positions[n.id] = { x: padX + geo.x * usableW, y: padY + geo.y * usableH };
+    } else {
+      const a = (idx / Math.max(locNodes.length, 1)) * Math.PI * 2;
+      state.positions[n.id] = { x: w / 2 + Math.cos(a) * usableW * 0.3, y: h / 2 + Math.sin(a) * usableH * 0.3 };
+    }
+  });
+
+  // 2. Orbit NPCs cleanly around their home Hold / Village in concentric rings
+  const npcsByLoc = {};
+  state.graph.nodes.filter(n => n.kind === 'npc').forEach(n => {
+    const loc = n.metadata?.location || 'whiterun';
+    (npcsByLoc[loc] ||= []).push(n);
+  });
+  Object.entries(npcsByLoc).forEach(([locId, list]) => {
+    const center = state.positions[locId] || { x: w / 2, y: h / 2 };
     list.sort((a, b) => a.id.localeCompare(b.id));
-    const r = Math.min(w, h) * 0.42 * ((groups[kind] || 200) / 320);
+    const goldenAngle = 2.399963229728653;
     list.forEach((n, i) => {
-      const a = (i / Math.max(list.length, 1)) * Math.PI * 2 + (kind.length * 0.4);
-      state.positions[n.id] = { x: cx + Math.cos(a) * r, y: cy + Math.sin(a) * r };
+      const r = 14 + Math.sqrt(i + 1) * 4.4;
+      const a = i * goldenAngle;
+      state.positions[n.id] = { x: center.x + Math.cos(a) * r, y: center.y + Math.sin(a) * r };
     });
+  });
+
+  // 3. Place Events near their origin Hold
+  const eventsByLoc = {};
+  state.graph.nodes.filter(n => n.kind === 'event').forEach(n => {
+    const loc = n.metadata?.location_id || 'whiterun';
+    (eventsByLoc[loc] ||= []).push(n);
+  });
+  Object.entries(eventsByLoc).forEach(([locId, list]) => {
+    const center = state.positions[locId] || { x: w / 2, y: h / 2 };
+    list.forEach((n, i) => {
+      const a = -Math.PI / 2 + (i - (list.length - 1) / 2) * 0.55;
+      const r = 46 + Math.floor(i / 6) * 18;
+      state.positions[n.id] = { x: center.x + Math.cos(a) * r, y: center.y + Math.sin(a) * r };
+    });
+  });
+
+  // 4. Place Factions along the top edge, Lore & Worldview/Other along bottom-left
+  const factions = state.graph.nodes.filter(n => n.kind === 'faction');
+  factions.forEach((n, i) => {
+    const t = (i + 0.5) / Math.max(factions.length, 1);
+    state.positions[n.id] = { x: padX + t * usableW, y: 46 };
+  });
+
+  const others = state.graph.nodes.filter(n => !state.positions[n.id]);
+  others.forEach((n, i) => {
+    const t = (i + 0.5) / Math.max(others.length, 1);
+    state.positions[n.id] = { x: padX + t * usableW, y: h - 36 };
   });
 }
 
 function drawGraph() {
   const w = canvas.clientWidth, h = canvas.clientHeight;
+  ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
   ctx.clearRect(0, 0, w, h);
   if (!state.graph) return;
 
-  // Draw edges (highlight settlement-centric blast_radius links!)
+  ctx.save();
+  ctx.translate(state.cam.x, state.cam.y);
+  ctx.scale(state.cam.zoom, state.cam.zoom);
+
+  const npcCount = state.graph.nodes.filter(n => n.kind === 'npc').length;
+  const denseMode = npcCount > 60;
+
+  // 0. Draw subtle Solstheim Island inset frame (NE Sea) when Solstheim settlements are present
+  const padX = 72, padY = 68;
+  const usableW = Math.max(200, w - padX * 2);
+  const usableH = Math.max(200, h - padY * 2);
+  if (state.positions.raven_rock || state.positions.skaal_village) {
+    ctx.save();
+    const sx = padX + 0.78 * usableW;
+    const sy = padY + 0.13 * usableH;
+    const sw = 0.21 * usableW;
+    const sh = 0.42 * usableH;
+    ctx.fillStyle = 'rgba(34,211,238,0.045)';
+    ctx.strokeStyle = 'rgba(34,211,238,0.32)';
+    ctx.lineWidth = 1.2;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    ctx.roundRect(sx, sy, sw, sh, 12);
+    ctx.fill();
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = 'rgba(165,243,252,0.85)';
+    ctx.font = 'bold 10.5px system-ui';
+    ctx.textAlign = 'left';
+    ctx.fillText('SOLSTHEIM (Dragonborn DLC)', sx + 8, sy + 15);
+    ctx.restore();
+  }
+
+  // 1. Draw Edges (always draw roads, sea routes, blast_radius, worldview, and highlighted edges)
   state.graph.edges.forEach(e => {
+    if (denseMode && e.relation === 'located_in' && !state.highlightedNodes.has(e.from)) return;
     const a = state.positions[e.from], b = state.positions[e.to];
     if (!a || !b) return;
+    const isHot = state.highlightedNodes.has(e.from) && state.highlightedNodes.has(e.to);
+    const isSea = e.relation === 'road' && SEA_ROUTE_PAIRS.has(`${e.from}|${e.to}`);
     ctx.save();
-    if (e.relation === 'blast_radius') {
-      ctx.strokeStyle = 'rgba(244,63,94,0.85)';
-      ctx.lineWidth = 1.2 + (e.weight || 0.5) * 2.5;
+    if (isHot) {
+      ctx.strokeStyle = 'rgba(52,211,153,0.92)';
+      ctx.lineWidth = 2.4 / Math.sqrt(state.cam.zoom);
+    } else if (e.relation === 'blast_radius') {
+      ctx.strokeStyle = 'rgba(244,63,94,0.82)';
+      ctx.lineWidth = (1.1 + (e.weight || 0.5) * 2.2) / Math.sqrt(state.cam.zoom);
     } else if (e.relation === 'witnessed_by') {
-      ctx.strokeStyle = 'rgba(245,158,11,0.75)';
-      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = 'rgba(245,158,11,0.55)';
+      ctx.lineWidth = 1.1 / Math.sqrt(state.cam.zoom);
       ctx.setLineDash([4, 3]);
+    } else if (isSea) {
+      ctx.strokeStyle = 'rgba(56,189,248,0.52)';
+      ctx.lineWidth = 1.6 / Math.sqrt(state.cam.zoom);
+      ctx.setLineDash([6, 5]);
     } else if (e.relation === 'road') {
-      ctx.strokeStyle = 'rgba(34,211,238,0.35)';
-      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = 'rgba(34,211,238,0.28)';
+      ctx.lineWidth = 1.5 / Math.sqrt(state.cam.zoom);
     } else {
-      ctx.strokeStyle = 'rgba(148,163,184,0.28)';
-      ctx.lineWidth = 1.1;
+      ctx.strokeStyle = 'rgba(148,163,184,0.22)';
+      ctx.lineWidth = 0.9 / Math.sqrt(state.cam.zoom);
     }
     ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
     ctx.restore();
   });
 
-  // Draw nodes (settlements are larger master hub nodes)
+  // Count NPCs per location for Settlement Hub badges
+  const npcCountByLoc = {};
   state.graph.nodes.forEach(n => {
+    if (n.kind === 'npc' && n.metadata?.location) {
+      npcCountByLoc[n.metadata.location] = (npcCountByLoc[n.metadata.location] || 0) + 1;
+    }
+  });
+
+  // 2. Draw NPCs first (underneath Hubs & Events)
+  if (state.showAllNpcs || !denseMode) {
+    state.graph.nodes.forEach(n => {
+      if (n.kind !== 'npc') return;
+      const p = state.positions[n.id];
+      if (!p) return;
+      const isActive = state.highlightedNodes.has(n.id);
+      const isNonQuest = (n.metadata?.traits || []).includes('non_quest_npc');
+      const r = denseMode ? (isActive ? 4.2 : 2.9) : (isActive ? 8.5 : 7.0);
+      if (isActive) {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, r + 3.2, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(52,211,153,0.28)';
+        ctx.fill();
+      }
+      ctx.fillStyle = isActive ? '#34d399' : (isNonQuest ? COLORS.npc_nonquest : COLORS.npc);
+      ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, Math.PI * 2); ctx.fill();
+      if (!denseMode || state.cam.zoom >= 1.9) {
+        ctx.fillStyle = isActive ? '#6ee7b7' : '#cbd5e1';
+        ctx.font = `${Math.max(8, 10 / Math.sqrt(state.cam.zoom))}px system-ui`;
+        ctx.textAlign = 'center';
+        ctx.fillText(n.label, p.x, p.y + r + 9);
+      }
+    });
+  }
+
+  // 3. Draw Hubs, Events, Factions, Worldview & Other nodes on top
+  state.graph.nodes.forEach(n => {
+    if (n.kind === 'npc') return;
     const p = state.positions[n.id];
     if (!p) return;
-    const color = COLORS[n.kind] || '#cbd5e1';
-    const radius = n.kind === 'location' ? 12 : (n.kind === 'event' ? 10 : 8);
+    const isWorldview = n.label === 'worldview_opinion';
+    const isActive = state.highlightedNodes.has(n.id);
+    const color = isWorldview ? COLORS.worldview_opinion : (COLORS[n.kind] || '#cbd5e1');
+    const radius = n.kind === 'location' ? 11 : (n.kind === 'event' ? 8.5 : (isWorldview ? 8 : 6.5));
+
+    if (isActive) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, radius + 7, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(52,211,153,0.24)';
+      ctx.fill();
+      ctx.strokeStyle = '#34d399';
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+      ctx.restore();
+    }
+
     ctx.fillStyle = color;
-    ctx.beginPath(); ctx.arc(p.x, p.y, radius, 0, Math.PI * 2); ctx.fill();
-    ctx.strokeStyle = '#0b0f17'; ctx.lineWidth = 2; ctx.stroke();
-    ctx.fillStyle = '#e2e8f0'; ctx.font = n.kind === 'location' ? 'bold 11px system-ui' : '11px system-ui'; ctx.textAlign = 'center';
-    ctx.fillText(n.label, p.x, p.y + radius + 12);
+    if (isWorldview) {
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y - radius - 1);
+      ctx.lineTo(p.x + radius + 1, p.y);
+      ctx.lineTo(p.x, p.y + radius + 1);
+      ctx.lineTo(p.x - radius - 1, p.y);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = '#0b0f17'; ctx.lineWidth = 1.8; ctx.stroke();
+    } else {
+      ctx.beginPath(); ctx.arc(p.x, p.y, radius, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = '#0b0f17'; ctx.lineWidth = 2; ctx.stroke();
+    }
+
+    const label = n.kind === 'location'
+      ? `${n.label} (${npcCountByLoc[n.id] || 0})`
+      : (isWorldview ? `💭 ${n.metadata?.npc_name || 'opinion'}` : n.label);
+    ctx.fillStyle = isActive ? '#6ee7b7' : (n.kind === 'location' ? '#ffffff' : '#e2e8f0');
+    ctx.font = n.kind === 'location' ? 'bold 11.5px system-ui' : '10.5px system-ui';
+    ctx.textAlign = 'center';
+    ctx.fillText(label, p.x, p.y + radius + 12);
   });
+
+  ctx.restore();
 }
 
 canvas.addEventListener('click', ev => {
-  if (!state.graph) return;
+  if (state.dragMoved || !state.graph) return;
   const rect = canvas.getBoundingClientRect();
-  const x = ev.clientX - rect.left, y = ev.clientY - rect.top;
-  const hit = state.graph.nodes.find(n => {
+  const wx = (ev.clientX - rect.left - state.cam.x) / state.cam.zoom;
+  const wy = (ev.clientY - rect.top - state.cam.y) / state.cam.zoom;
+  // Prefer Hubs & Events over tiny NPC dots if overlapping
+  const candidates = [...state.graph.nodes].sort((a, b) => (a.kind === 'npc' ? 1 : 0) - (b.kind === 'npc' ? 1 : 0));
+  const hit = candidates.find(n => {
     const p = state.positions[n.id];
-    return p && Math.hypot(p.x - x, p.y - y) < 14;
+    const tol = (n.kind === 'npc' ? 7 : 14) / Math.sqrt(state.cam.zoom);
+    return p && Math.hypot(p.x - wx, p.y - wy) < tol;
   });
   const insp = document.getElementById('inspector');
   if (!hit) { insp.style.display = 'none'; return; }
-  const grants = state.graph.grants.filter(g => g.node_id === hit.id);
+  const grants = (state.graph.grants || []).filter(g => g.node_id === hit.id);
+  const m = hit.metadata || {};
+  const isWv = hit.label === 'worldview_opinion';
   insp.style.display = 'block';
-  insp.innerHTML = `<strong>${hit.label}</strong> <span class="badge">${hit.kind}</span>
-    <p style="margin:4px 0;color:var(--muted)">${hit.summary}</p>
-    <div style="font-size:11px">ACL Grants (${grants.length}): ${grants.map(g => JSON.stringify(g.scope) + ' (' + Math.round(g.certainty*100) + '%)').join(', ')}</div>`;
+  insp.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <div><strong>${esc(hit.label)}</strong> <span class="badge">${esc(hit.kind)}</span> ${m.location ? `<span class="badge">@ ${esc(m.location)}</span>` : ''} ${m.birthsign ? `<span class="badge badge-tool">⭐ Born under ${esc(m.birthsign)}</span>` : ''} ${state.highlightedNodes.has(hit.id) ? '<span class="badge badge-pos">⚡ Highlighted</span>' : ''} ${isWv ? sentimentBadge(m.sentiment) : ''}</div>
+      <span style="font-size:11px;color:var(--muted)">id: ${esc(hit.id)}</span>
+    </div>
+    <p style="margin:5px 0;color:var(--text)">${esc(hit.summary)}</p>
+    ${m.spoken_thought ? `<div class="bubble-thought">💬 "${esc(m.spoken_thought)}"</div>` : ''}
+    ${hit.kind === 'npc' ? `<div class="card-actions"><button class="btn-sm btn-accent" onclick="viewAsNpc('${esc(hit.id)}')">👁 View World as ${esc(hit.label)}</button></div>` : ''}
+    <div style="font-size:11px;color:var(--muted);margin-top:5px">ACL Grants (${grants.length}): ${grants.slice(0, 8).map(g => esc(JSON.stringify(g.scope)) + ' (' + Math.round(g.certainty*100) + '%)').join(', ') || 'none'}</div>
+  `;
 });
 
-document.getElementById('npcFilter').onchange = async e => { state.viewNpc = e.target.value; await loadGraph(); };
+window.viewAsNpc = async (npcId) => {
+  state.viewNpc = npcId;
+  populateNpcSelects(document.getElementById('npcSearch').value);
+  await Promise.all([loadGraph(), loadRumorWaves(), loadDialogues(), loadWorldview()]);
+  if (state.activeTab === 'studio') await loadStudio();
+};
+
+document.getElementById('npcFilter').onchange = async e => {
+  state.viewNpc = e.target.value;
+  if (state.viewNpc) {
+    const simEl = document.getElementById('simNpc');
+    if ([...simEl.options].some(o => o.value === state.viewNpc)) simEl.value = state.viewNpc;
+  }
+  await Promise.all([loadGraph(), loadRumorWaves(), loadDialogues(), loadWorldview()]);
+  if (state.activeTab === 'studio') await loadStudio();
+};
+
 document.getElementById('btnRefresh').onclick = loadAll;
+
+// --- Zero-LLM World-Loop & Event Launcher Actions ---
+document.getElementById('btnStepWorldLoop').onclick = async () => {
+  await fetchJson('/api/sim/world-loop/step', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ hours_step: 4.0, events_per_step: 1, player_location: 'whiterun' })
+  });
+  state.selectedCommit = null;
+  await loadAll();
+};
+
+document.getElementById('btnStep12h').onclick = async () => {
+  await fetchJson('/api/sim/world-loop/step', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ hours_step: 12.0, events_per_step: 2, player_location: 'whiterun' })
+  });
+  state.selectedCommit = null;
+  await loadAll();
+};
+
+document.getElementById('btnToggleAutoSim').onclick = async () => {
+  const running = state.worldLoopStatus?.running;
+  if (running) {
+    await fetchJson('/api/sim/world-loop/stop', { method: 'POST' });
+  } else {
+    await fetchJson('/api/sim/world-loop/start', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ interval_ms: 2500, hours_step: 4.0, events_per_step: 1, player_location: 'whiterun' })
+    });
+  }
+  await loadWorldLoopStatus();
+};
+
+document.getElementById('btnEmitCatalogEvent').onclick = async () => {
+  const event_kind = document.getElementById('eventCatalogSelect').value;
+  const location_id = document.getElementById('eventHoldSelect').value || 'whiterun';
+  const witness_mode = document.getElementById('eventWitnessMode').value;
+  if (!event_kind) return;
+  await fetchJson('/api/sim/catalog-event', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ event_kind, location_id, witness_mode, game_time_hours: state.gameTime })
+  });
+  state.selectedCommit = null;
+  await loadAll();
+};
+
 document.getElementById('btnSend').onclick = async () => {
   const npc_id = document.getElementById('simNpc').value;
   const mode = document.getElementById('simMode').value;
@@ -449,52 +1278,72 @@ document.getElementById('btnSend').onclick = async () => {
   state.selectedCommit = null;
   await loadAll();
 };
+
+document.getElementById('btnWorldviewTick').onclick = () => window.triggerWorldviewTick();
+
 document.getElementById('btnDragon').onclick = async () => {
-  await fetchJson('/api/sim/world_event', {
+  await fetchJson('/api/sim/catalog-event', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      event_kind: 'dragon_slain', location_id: 'whiterun', game_time: state.gameTime,
-      summary: 'Player slew a dragon outside Whiterun!', significance: 1.0, witnesses: ['0x0001A677'],
-      reputation_delta: 40.0
-    })
+    body: JSON.stringify({ event_kind: 'dragon_slain', location_id: 'whiterun', witness_mode: 'local', game_time_hours: state.gameTime })
   });
   state.selectedCommit = null;
   await loadAll();
 };
+
+const TAB_MAP = {
+  rumors: 'rumorsPanel',
+  dialogues: 'dialoguesPanel',
+  worldview: 'worldviewPanel',
+  studio: 'studioPanel',
+  journal: 'journalList',
+  awareness: 'awarenessList',
+  gossip: 'gossipList',
+  quests: 'questList',
+  aftermath: 'aftermathList'
+};
+
 document.querySelectorAll('.tab-btn').forEach(btn => {
-  btn.onclick = () => {
+  btn.onclick = async () => {
     document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
     const tab = btn.dataset.tab;
-    document.getElementById('journalList').style.display = tab === 'journal' ? 'block' : 'none';
-    document.getElementById('questList').style.display = tab === 'quests' ? 'block' : 'none';
-    document.getElementById('aftermathList').style.display = tab === 'aftermath' ? 'block' : 'none';
-    document.getElementById('gossipList').style.display = tab === 'gossip' ? 'block' : 'none';
-    document.getElementById('awarenessList').style.display = tab === 'awareness' ? 'block' : 'none';
-    document.getElementById('studioPanel').style.display = tab === 'studio' ? 'block' : 'none';
-    if (tab === 'awareness') loadAwareness();
-    if (tab === 'studio') loadStudio();
+    state.activeTab = tab;
+    Object.entries(TAB_MAP).forEach(([k, id]) => {
+      document.getElementById(id).style.display = k === tab ? 'block' : 'none';
+    });
+    if (tab === 'rumors') { await loadWorldLoopStatus(); await loadRumorWaves(); }
+    if (tab === 'dialogues') await loadDialogues();
+    if (tab === 'worldview') await loadWorldview();
+    if (tab === 'awareness') await loadAwareness();
+    if (tab === 'studio') await loadStudio();
   };
 });
 
 async function loadStudio() {
+  const targetNpc = getSelectedNpcId();
+  document.getElementById('studioTargetNpc').textContent = `NPC: ${targetNpc}`;
   const cost = await fetchJson('/api/telemetry/cost');
   document.getElementById('costSummary').innerHTML =
-    `Model: <strong>${cost.active_model}</strong> | Calls: ${cost.total_calls} | Tokens: ${cost.total_tokens} (in ${cost.prompt_tokens} / out ${cost.completion_tokens}) | Est: <strong>$${cost.estimated_usd.toFixed(4)}</strong>`;
+    `Model: <strong>${esc(cost.active_model)}</strong> | Calls: <strong>${cost.total_calls}</strong> | Tokens: ${cost.total_tokens} (in ${cost.prompt_tokens} / out ${cost.completion_tokens}) | Est: <strong>$${Number(cost.estimated_usd || 0).toFixed(4)}</strong>`;
   const sel = document.getElementById('modelSelect');
-  sel.innerHTML = cost.available_models.map(m =>
-    `<option value="${m}" ${m === cost.active_model ? 'selected' : ''}>${m}</option>`
+  sel.innerHTML = (cost.available_models || []).map(m =>
+    `<option value="${esc(m)}" ${m === cost.active_model ? 'selected' : ''}>${esc(m)}</option>`
   ).join('');
   const pr = await fetchJson('/api/prompts');
-  document.getElementById('promptBlocks').innerHTML = pr.blocks.map(b =>
-    `<div style="margin-bottom:6px;padding:6px;border:1px solid var(--border);border-radius:4px">
-      <strong>${b.id}</strong> <span class="badge">${b.kind}</span>
-      <label style="float:right;font-size:11px"><input type="checkbox" ${b.enabled ? 'checked' : ''} onchange="togglePromptBlock('${b.id}', this.checked)"> enabled</label>
-      <div style="font-size:11px;color:var(--muted);margin-top:3px">${b.template.slice(0, 120)}</div>
-    </div>`
-  ).join('');
-  window._promptBlocks = pr.blocks;
+  window._promptBlocks = pr.blocks || [];
+  document.getElementById('promptBlocks').innerHTML = window._promptBlocks.map(b => `
+    <div style="margin-bottom:6px;padding:6px;border:1px solid var(--border);border-radius:4px">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <div><strong>${esc(b.id)}</strong> <span class="badge">${esc(b.kind)}</span></div>
+        <label style="font-size:11px"><input type="checkbox" ${b.enabled ? 'checked' : ''} onchange="togglePromptBlock('${esc(b.id)}', this.checked)"> enabled</label>
+      </div>
+      <textarea id="tpl_${esc(b.id)}" rows="2" style="width:100%;margin-top:4px;font-size:11px">${esc(b.template)}</textarea>
+      <div style="margin-top:4px;text-align:right"><button class="btn-sm" onclick="savePromptBlock('${esc(b.id)}')">Save Template</button></div>
+    </div>
+  `).join('');
+  await previewStudioPrompt();
 }
+
 window.togglePromptBlock = async (id, enabled) => {
   const blk = (window._promptBlocks || []).find(b => b.id === id);
   if (!blk) return;
@@ -504,6 +1353,38 @@ window.togglePromptBlock = async (id, enabled) => {
   });
   await loadStudio();
 };
+
+window.savePromptBlock = async (id) => {
+  const blk = (window._promptBlocks || []).find(b => b.id === id);
+  const ta = document.getElementById('tpl_' + id);
+  if (!blk || !ta) return;
+  await fetchJson('/api/prompts/block', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...blk, template: ta.value })
+  });
+  await loadStudio();
+};
+
+async function previewStudioPrompt() {
+  const npc_id = getSelectedNpcId();
+  const prev = await fetchJson('/api/prompts/preview', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ npc_id, commit_id: state.selectedCommit, game_time_hours: state.gameTime })
+  });
+  const blocksEl = document.getElementById('promptPreviewBlocks');
+  if (prev.blocks && prev.blocks.length) {
+    blocksEl.innerHTML = prev.blocks.map(b => `
+      <div class="prompt-block-card">
+        <div class="journal-kind"><span>${esc(b.id)} • ${esc(b.kind)}</span><span>${b.text.length} chars</span></div>
+        <pre>${esc(b.text)}</pre>
+      </div>
+    `).join('');
+  } else {
+    blocksEl.innerHTML = `<div class="empty-hint">${esc(prev.error || 'No rendered blocks')}</div>`;
+  }
+  document.getElementById('promptPreview').textContent = prev.full_text || JSON.stringify(prev, null, 2);
+}
+
 document.getElementById('btnSwitchModel').onclick = async () => {
   const model = document.getElementById('modelSelect').value;
   await fetchJson('/api/telemetry/model', {
@@ -516,50 +1397,21 @@ document.getElementById('btnResetCost').onclick = async () => {
   await fetchJson('/api/telemetry/reset', { method: 'POST' });
   await loadStudio();
 };
-document.getElementById('btnPreviewPrompt').onclick = async () => {
-  const npc_id = document.getElementById('simNpc').value || '0x0002BF9E';
-  const prev = await fetchJson('/api/prompts/preview', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ npc_id, game_time_hours: state.gameTime })
-  });
-  document.getElementById('promptPreview').textContent = prev.full_text || JSON.stringify(prev, null, 2);
-};
-setInterval(loadAwareness, 2000);
+document.getElementById('btnPreviewPrompt').onclick = previewStudioPrompt;
+
+setInterval(loadAwareness, 3500);
+
 document.getElementById('btnSilentCrime').onclick = async () => {
-  await fetchJson('/api/sim/world_event', {
+  await fetchJson('/api/sim/catalog-event', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      event_kind: 'theft', location_id: 'whiterun', game_time: state.gameTime,
-      summary: 'Silent unseen theft in Whiterun (0 witnesses — INV-1)',
-      significance: 0.9, witnesses: [], reputation_delta: -40.0
-    })
+    body: JSON.stringify({ event_kind: 'silent_theft', location_id: 'whiterun', witness_mode: 'silent', game_time_hours: state.gameTime })
   });
   state.selectedCommit = null; await loadAll();
 };
 document.getElementById('btnWitnessCrime').onclick = async () => {
-  await fetchJson('/api/sim/world_event', {
+  await fetchJson('/api/sim/catalog-event', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      event_kind: 'murder', location_id: 'whiterun', game_time: state.gameTime,
-      summary: 'Witnessed guard kill in Whiterun (MaxHops(0))',
-      significance: 0.9, witnesses: ['0x0001A677'],
-      propagation_radius: { kind: 'max_hops', hops: 0 }, reputation_delta: -35.0
-    })
-  });
-  state.selectedCommit = null; await loadAll();
-};
-document.getElementById('btnOfflineSim').onclick = async () => {
-  state.simSeed += 1;
-  await fetchJson('/api/sim/offline_tick', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ player_location: 'whiterun', game_time_hours: state.gameTime, seed: state.simSeed })
-  });
-  state.selectedCommit = null; await loadAll();
-};
-document.getElementById('btnEnterLoc').onclick = async () => {
-  await fetchJson('/api/sim/enter_location', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ location_id: state.lastAftermathLoc, game_time_hours: state.gameTime })
+    body: JSON.stringify({ event_kind: 'witnessed_murder', location_id: 'whiterun', witness_mode: 'local', game_time_hours: state.gameTime })
   });
   state.selectedCommit = null; await loadAll();
 };
@@ -574,16 +1426,6 @@ document.getElementById('btnGossipTick').onclick = async () => {
   await fetchJson('/api/sim/gossip_tick', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ game_time_hours: state.gameTime })
-  });
-  state.selectedCommit = null; await loadAll();
-};
-document.getElementById('btnRadiantBanter').onclick = async () => {
-  await fetchJson('/api/sim/radiant_banter', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      npc_a: '0x00013482', npc_b: '0x0001A677', location_id: 'whiterun',
-      game_time_hours: state.gameTime, witnesses: ['0x0002BFA2']
-    })
   });
   state.selectedCommit = null; await loadAll();
 };

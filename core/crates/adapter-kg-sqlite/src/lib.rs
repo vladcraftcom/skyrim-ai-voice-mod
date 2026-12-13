@@ -18,9 +18,10 @@ pub struct SqliteKnowledgeGraph {
     world_pack: RwLock<Option<Arc<WorldPack>>>,
     propagator: Arc<dyn PropagationPolicyPort>,
     debug_cb: Arc<dyn DebugCallbackPort>,
+    materialized_cache: RwLock<HashMap<CommitId, Arc<MaterializedState>>>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct MaterializedState {
     nodes: BTreeMap<EntityId, GraphNode>,
     edges: Vec<GraphEdge>,
@@ -43,6 +44,7 @@ impl SqliteKnowledgeGraph {
             world_pack: RwLock::new(None),
             propagator: Arc::new(GraphDistancePropagator),
             debug_cb: Arc::new(NoopDebugCallback),
+            materialized_cache: RwLock::new(HashMap::new()),
         };
         graph.init_schema()?;
         Ok(graph)
@@ -56,6 +58,7 @@ impl SqliteKnowledgeGraph {
             world_pack: RwLock::new(None),
             propagator: Arc::new(GraphDistancePropagator),
             debug_cb: Arc::new(NoopDebugCallback),
+            materialized_cache: RwLock::new(HashMap::new()),
         };
         graph.init_schema()?;
         Ok(graph)
@@ -253,27 +256,54 @@ impl SqliteKnowledgeGraph {
         Ok(chain)
     }
 
-    fn materialize(conn: &Connection, commit_id: &CommitId) -> DomainResult<MaterializedState> {
-        let chain = Self::ancestor_chain(conn, commit_id)?;
-        let mut state = MaterializedState::default();
-
-        let mut stmt = conn
-            .prepare("SELECT payload_json FROM commit_deltas WHERE commit_id = ?1 ORDER BY seq ASC")
-            .map_err(|e| DomainError::GraphError(e.to_string()))?;
-
-        for cid in chain {
-            let rows = stmt
-                .query_map(params![cid], |row| row.get::<_, String>(0))
-                .map_err(|e| DomainError::GraphError(e.to_string()))?;
-
-            for row in rows {
-                let json = row.map_err(|e| DomainError::GraphError(e.to_string()))?;
-                let delta: GraphDelta = serde_json::from_str(&json)
-                    .map_err(|e| DomainError::GraphError(e.to_string()))?;
-                Self::apply_delta(&mut state, delta);
-            }
+    fn materialize_cached(&self, commit_id: &CommitId) -> DomainResult<Arc<MaterializedState>> {
+        if let Ok(cache) = self.materialized_cache.read()
+            && let Some(hit) = cache.get(commit_id)
+        {
+            return Ok(hit.clone());
         }
-
+        let state = {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| DomainError::GraphError(e.to_string()))?;
+            let chain = Self::ancestor_chain(&conn, commit_id)?;
+            // Walk backwards to find the nearest cached ancestor so we only replay new commits!
+            let mut start_idx = 0;
+            let mut state = MaterializedState::default();
+            if let Ok(cache) = self.materialized_cache.read() {
+                for (i, cid) in chain.iter().enumerate().rev() {
+                    if let Some(cached) = cache.get(cid) {
+                        state = (**cached).clone();
+                        start_idx = i + 1;
+                        break;
+                    }
+                }
+            }
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT payload_json FROM commit_deltas WHERE commit_id = ?1 ORDER BY seq ASC",
+                )
+                .map_err(|e| DomainError::GraphError(e.to_string()))?;
+            for cid in &chain[start_idx..] {
+                let rows = stmt
+                    .query_map(params![cid], |row| row.get::<_, String>(0))
+                    .map_err(|e| DomainError::GraphError(e.to_string()))?;
+                for row in rows {
+                    let json = row.map_err(|e| DomainError::GraphError(e.to_string()))?;
+                    let delta: GraphDelta = serde_json::from_str(&json)
+                        .map_err(|e| DomainError::GraphError(e.to_string()))?;
+                    Self::apply_delta(&mut state, delta);
+                }
+            }
+            Arc::new(state)
+        };
+        if let Ok(mut cache) = self.materialized_cache.write() {
+            if cache.len() >= 32 {
+                cache.clear();
+            }
+            cache.insert(commit_id.clone(), state.clone());
+        }
         Ok(state)
     }
 
@@ -314,6 +344,7 @@ impl SqliteKnowledgeGraph {
                             serde_json::json!(npc.speech_style),
                         ),
                         ("is_dead".to_string(), serde_json::json!(npc.is_dead)),
+                        ("birthsign".to_string(), serde_json::json!(npc.birthsign)),
                     ]),
                 };
                 state.nodes.insert(npc.id.clone(), npc_node);
@@ -584,31 +615,43 @@ impl SqliteKnowledgeGraph {
         )
         .map_err(|e| DomainError::GraphError(e.to_string()))?;
 
-        for delta in deltas {
-            let payload_json = serde_json::to_string(delta)
+        {
+            let mut stmt_delta = tx
+                .prepare_cached(
+                    "INSERT INTO commit_deltas (commit_id, op_type, payload_json) VALUES (?1, ?2, ?3)",
+                )
                 .map_err(|e| DomainError::GraphError(e.to_string()))?;
-            tx.execute(
-                "INSERT INTO commit_deltas (commit_id, op_type, payload_json) VALUES (?1, ?2, ?3)",
-                params![commit_id, Self::delta_op_name(delta), payload_json],
-            )
-            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+            let mut stmt_fts = tx
+                .prepare_cached(
+                    "INSERT INTO nodes_fts (commit_id, node_id, label, summary) VALUES (?1, ?2, ?3, ?4)",
+                )
+                .map_err(|e| DomainError::GraphError(e.to_string()))?;
 
-            match delta {
-                GraphDelta::UpsertNode(n) => {
-                    tx.execute(
-                        "INSERT INTO nodes_fts (commit_id, node_id, label, summary) VALUES (?1, ?2, ?3, ?4)",
-                        params![commit_id, n.id, n.label, n.summary],
-                    )
+            for delta in deltas {
+                let payload_json = serde_json::to_string(delta)
                     .map_err(|e| DomainError::GraphError(e.to_string()))?;
-                }
-                GraphDelta::AddMemorySummary(m) => {
-                    tx.execute(
-                        "INSERT INTO nodes_fts (commit_id, node_id, label, summary) VALUES (?1, ?2, ?3, ?4)",
-                        params![commit_id, m.id, format!("memory:{}", m.npc_id), m.summary],
-                    )
+                stmt_delta
+                    .execute(params![commit_id, Self::delta_op_name(delta), payload_json])
                     .map_err(|e| DomainError::GraphError(e.to_string()))?;
+
+                match delta {
+                    GraphDelta::UpsertNode(n) => {
+                        stmt_fts
+                            .execute(params![commit_id, n.id, n.label, n.summary])
+                            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+                    }
+                    GraphDelta::AddMemorySummary(m) => {
+                        stmt_fts
+                            .execute(params![
+                                commit_id,
+                                m.id,
+                                format!("memory:{}", m.npc_id),
+                                m.summary
+                            ])
+                            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
 
@@ -869,17 +912,16 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
     }
 
     async fn query_full(&self, commit_id: &CommitId) -> DomainResult<SubgraphView> {
-        let (state, commit_time) = {
+        let commit_time = {
             let conn = self
                 .conn
                 .lock()
                 .map_err(|e| DomainError::GraphError(e.to_string()))?;
-            let ct = Self::commit_game_time(&conn, commit_id)?;
-            let st = Self::materialize(&conn, commit_id)?;
-            (st, ct)
+            Self::commit_game_time(&conn, commit_id)?
         };
+        let state = self.materialize_cached(commit_id)?;
 
-        let mut edges = state.edges;
+        let mut edges = state.edges.clone();
         if let Some(wp) = self.world_pack.read().ok().and_then(|g| g.clone()) {
             let blast_edges =
                 self.propagator
@@ -895,9 +937,9 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
             commit_id: commit_id.clone(),
             viewed_as_npc: None,
             npc_profile: None,
-            nodes: state.nodes.into_values().collect(),
+            nodes: state.nodes.values().cloned().collect(),
             edges,
-            grants: state.grants,
+            grants: state.grants.clone(),
             reputation: None,
         })
     }
@@ -908,13 +950,7 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
         npc_id: &EntityId,
         current_game_time: f64,
     ) -> DomainResult<SubgraphView> {
-        let state = {
-            let conn = self
-                .conn
-                .lock()
-                .map_err(|e| DomainError::GraphError(e.to_string()))?;
-            Self::materialize(&conn, commit_id)?
-        };
+        let state = self.materialize_cached(commit_id)?;
         let npc = state
             .npcs
             .get(npc_id)
@@ -935,7 +971,7 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
             let event_ids: HashSet<&str> = state.events.iter().map(|e| e.id.as_str()).collect();
             let mut combined: Vec<AclGrant> = state
                 .grants
-                .into_iter()
+                .iter()
                 .filter(|g| !event_ids.contains(g.node_id.as_str()))
                 .filter(|g| match &g.scope {
                     AclScope::Global => true,
@@ -943,6 +979,7 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
                     AclScope::Location(loc) => loc == &npc.current_location,
                     AclScope::Faction(f) => factions.contains(f.as_str()),
                 })
+                .cloned()
                 .collect();
             combined.extend(dynamic_grants);
             let br_edges =
@@ -952,13 +989,14 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
         } else {
             let static_grants: Vec<AclGrant> = state
                 .grants
-                .into_iter()
+                .iter()
                 .filter(|g| match &g.scope {
                     AclScope::Global => true,
                     AclScope::Npc(id) => id == &npc.id,
                     AclScope::Location(loc) => loc == &npc.current_location,
                     AclScope::Faction(f) => factions.contains(f.as_str()),
                 })
+                .cloned()
                 .collect();
             let fallback_rep = ReputationSnapshot {
                 personal: npc.player_relationship,
@@ -976,17 +1014,19 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
 
         let nodes: Vec<GraphNode> = state
             .nodes
-            .into_values()
+            .values()
             .filter(|n| visible_ids.contains(n.id.as_str()) || n.id == npc.id)
+            .cloned()
             .collect();
 
         let mut edges: Vec<GraphEdge> = state
             .edges
-            .into_iter()
+            .iter()
             .filter(|e| {
                 (visible_ids.contains(e.from.as_str()) || e.from == npc.id)
                     && (visible_ids.contains(e.to.as_str()) || e.to == npc.id)
             })
+            .cloned()
             .collect();
         for e in blast_edges {
             if (visible_ids.contains(e.from.as_str()) || e.from == npc.id)
@@ -1021,35 +1061,27 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
     }
 
     async fn list_world_events(&self, commit_id: &CommitId) -> DomainResult<Vec<WorldEvent>> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| DomainError::GraphError(e.to_string()))?;
-        Ok(Self::materialize(&conn, commit_id)?.events)
+        Ok(self.materialize_cached(commit_id)?.events.clone())
     }
 
     async fn list_pending_aftermath(
         &self,
         commit_id: &CommitId,
     ) -> DomainResult<Vec<PendingWorldAftermath>> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| DomainError::GraphError(e.to_string()))?;
-        Ok(Self::materialize(&conn, commit_id)?
+        Ok(self
+            .materialize_cached(commit_id)?
             .aftermath
-            .into_values()
+            .values()
+            .cloned()
             .collect())
     }
 
     async fn list_quests(&self, commit_id: &CommitId) -> DomainResult<Vec<DynamicQuest>> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| DomainError::GraphError(e.to_string()))?;
-        Ok(Self::materialize(&conn, commit_id)?
+        Ok(self
+            .materialize_cached(commit_id)?
             .quests
-            .into_values()
+            .values()
+            .cloned()
             .collect())
     }
 
@@ -1057,13 +1089,11 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
         &self,
         commit_id: &CommitId,
     ) -> DomainResult<HashSet<EscalationKey>> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| DomainError::GraphError(e.to_string()))?;
-        Ok(Self::materialize(&conn, commit_id)?
+        Ok(self
+            .materialize_cached(commit_id)?
             .triggered_escalations
-            .into_iter()
+            .iter()
+            .cloned()
             .collect())
     }
 
@@ -1072,11 +1102,7 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
         commit_id: &CommitId,
         npc_id: &EntityId,
     ) -> DomainResult<Option<NpcProfile>> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| DomainError::GraphError(e.to_string()))?;
-        let state = Self::materialize(&conn, commit_id)?;
+        let state = self.materialize_cached(commit_id)?;
         if let Some(npc) = state.npcs.get(npc_id) {
             return Ok(Some(npc.clone()));
         }
@@ -1103,17 +1129,14 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
                 knowledge_boundaries: vec![],
                 quest_archetypes: vec![],
                 is_dead: true,
+                birthsign: None,
             }));
         }
         Ok(None)
     }
 
     async fn is_player_dead(&self, commit_id: &CommitId) -> DomainResult<bool> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| DomainError::GraphError(e.to_string()))?;
-        Ok(Self::materialize(&conn, commit_id)?.player_dead)
+        Ok(self.materialize_cached(commit_id)?.player_dead)
     }
 
     async fn get_relationship(
@@ -1122,11 +1145,7 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
         source_npc_id: &EntityId,
         target_id_or_name: &str,
     ) -> DomainResult<RelationshipEdge> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| DomainError::GraphError(e.to_string()))?;
-        let state = Self::materialize(&conn, commit_id)?;
+        let state = self.materialize_cached(commit_id)?;
         let query = target_id_or_name.trim();
 
         let (canonical_id, canonical_name) = if query.eq_ignore_ascii_case("player")
@@ -1171,11 +1190,7 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
         commit_id: &CommitId,
         source_npc_id: &EntityId,
     ) -> DomainResult<Vec<RelationshipEdge>> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| DomainError::GraphError(e.to_string()))?;
-        let state = Self::materialize(&conn, commit_id)?;
+        let state = self.materialize_cached(commit_id)?;
         Ok(state
             .relationships
             .iter()
@@ -1300,6 +1315,7 @@ mod tests {
                     knowledge_boundaries: vec!["Does not know Thieves Guild secrets".into()],
                     quest_archetypes: vec!["bounty".into()],
                     is_dead: false,
+                    birthsign: None,
                 },
                 NpcProfile {
                     id: "riften_guard".into(),
@@ -1321,6 +1337,7 @@ mod tests {
                     knowledge_boundaries: vec![],
                     quest_archetypes: vec![],
                     is_dead: false,
+                    birthsign: None,
                 },
             ],
             global_lore: vec![GraphNode {
@@ -2072,5 +2089,100 @@ mod tests {
             .await
             .unwrap();
         assert!(domain::extract_worldview_opinions(&rolled_view).is_empty());
+    }
+
+    #[tokio::test]
+    async fn m9_1_full_skyrim_world_pack_init_speed_and_callback() {
+        let pack_json = include_str!("../../../../worlds/skyrim/world_pack.json");
+        let pack: WorldPack = serde_json::from_str(pack_json).expect("valid full Skyrim world_pack.json");
+        pack.validate().expect("full Skyrim world_pack must pass validation");
+
+        assert_eq!(pack.locations.len(), 32, "expected all 32 Skyrim + Dawnguard + Solstheim settlements");
+        assert!(
+            pack.npcs.len() >= 1000,
+            "expected 1,000+ extracted Skyrim + DLC NPCs, got {}",
+            pack.npcs.len()
+        );
+        assert!(pack.npcs.iter().any(|n| n.traits.iter().any(|t| t == "quest_npc")));
+        assert!(pack.npcs.iter().any(|n| n.traits.iter().any(|t| t == "non_quest_npc")));
+        assert!(pack.npcs.iter().all(|n| n.birthsign.as_deref().is_some_and(|b| !b.is_empty())));
+        // DLC NPCs present across Castle Volkihar, Fort Dawnguard, and Solstheim
+        assert!(pack.npcs.iter().any(|n| n.current_location == "castle_volkihar" && n.name == "Serana"));
+        assert!(pack.npcs.iter().any(|n| n.current_location == "fort_dawnguard" && n.name == "Isran"));
+        assert!(pack.npcs.iter().any(|n| n.current_location == "tel_mithryn" && n.name == "Neloth"));
+        assert!(pack.npcs.iter().any(|n| n.current_location == "skaal_village" && n.name == "Frea"));
+        assert!(pack.npcs.iter().any(|n| n.current_location == "raven_rock"));
+        // Hand-crafted deep-lore profiles preserved
+        assert!(pack.npcs.iter().any(|n| n.id == "0x0002BF9E" && !n.backstory.is_empty()));
+        assert!(pack.npcs.iter().any(|n| n.id == "riften_guard"));
+
+        struct RecordingCb(Mutex<Vec<(String, serde_json::Value)>>);
+        #[async_trait]
+        impl DebugCallbackPort for RecordingCb {
+            async fn emit(&self, label: &str, payload: serde_json::Value) {
+                self.0.lock().unwrap().push((label.to_string(), payload.clone()));
+                if std::env::var("MULTITOOL_DEBUG_MODE").ok().as_deref() == Some("1")
+                    && let Ok(url) = std::env::var("MULTITOOL_CALLBACK_URL")
+                    && let Ok(mut stream) = std::net::TcpStream::connect(
+                        url.trim_start_matches("http://")
+                            .split('/')
+                            .next()
+                            .unwrap_or("127.0.0.1:50642"),
+                    )
+                {
+                    use std::io::Write;
+                    let path = url
+                        .trim_start_matches("http://")
+                        .find('/')
+                        .map(|i| &url.trim_start_matches("http://")[i..])
+                        .unwrap_or("/");
+                    let body = serde_json::json!({
+                        "uuid": uuid::Uuid::new_v4().to_string(),
+                        "type": "notification",
+                        "label": label,
+                        "text": payload.to_string(),
+                    })
+                    .to_string();
+                    let req = format!(
+                        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(req.as_bytes());
+                }
+            }
+        }
+
+        let cb = Arc::new(RecordingCb(Mutex::new(Vec::new())));
+        let kg = SqliteKnowledgeGraph::in_memory()
+            .unwrap()
+            .with_world_pack(Arc::new(pack.clone()))
+            .with_debug_callback(cb.clone());
+
+        let start = std::time::Instant::now();
+        let root = kg.init_from_world_pack(&pack, 0.0).await.unwrap();
+        let elapsed_ms = start.elapsed().as_millis();
+        println!(
+            "M9-1 Full-Skyrim SQLite init ({} NPCs, {} locations): {} ms",
+            pack.npcs.len(),
+            pack.locations.len(),
+            elapsed_ms
+        );
+        assert!(
+            elapsed_ms < 2000,
+            "SQLite init took too long: {elapsed_ms}ms"
+        );
+
+        let full = kg.query_full(&root).await.unwrap();
+        let npc_nodes = full
+            .nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::Npc)
+            .count();
+        assert_eq!(npc_nodes, pack.npcs.len());
+
+        let emitted = cb.0.lock().unwrap();
+        assert!(emitted.iter().any(|(l, p)| {
+            l == "kg:commit_created" && p["deltas"].as_u64().unwrap_or(0) > 1000
+        }));
     }
 }

@@ -14,6 +14,7 @@ pub mod scheduler;
 pub mod simulation;
 pub mod telemetry;
 pub mod token_budget;
+pub mod trace;
 pub mod triggers;
 pub mod world_pack;
 pub mod worldview;
@@ -43,12 +44,17 @@ pub use quest_templates::{
     ActiveTemplateQuest, QuestTemplateEngine, QuestTemplateKind, QuestTemplateRequest,
     QuestTransition, TemplateQuestStatus,
 };
-pub use rumor::GraphDistancePropagator;
+pub use rumor::{
+    GraphDistancePropagator, ReachedSettlement, RumorWaveSnapshot, compute_rumor_waves,
+};
 pub use scheduler::{
     CallbackClockMode, CallbackGuards, DEFAULT_MAX_CALLBACKS_PER_NPC, NpcCallbackScheduler,
     ScheduleCallbackRequest, ScheduledCallback, SchedulerTickOutcome, current_wall_ms,
 };
-pub use simulation::{DefaultWorldSimulationEngine, OFFLINE_EVENT_ARCHETYPES, run_gossip_tick};
+pub use simulation::{
+    DefaultWorldSimulationEngine, OFFLINE_EVENT_ARCHETYPES, SKYRIM_EVENT_CATALOG,
+    SkyrimEventTemplate, build_catalog_world_event, run_gossip_tick,
+};
 pub use telemetry::{
     AVAILABLE_OPENAI_MODELS, AiCostTracker, CostTelemetrySnapshot, LlmUsage, ModelPricing,
     ModelUsageSummary, OPENAI_MODEL_PRICING, estimate_cost_usd, pricing_for_model,
@@ -56,6 +62,10 @@ pub use telemetry::{
 pub use token_budget::{
     TokenBudgetPolicy, TokenBudgetStore, compact_turn_messages, estimate_tokens,
     prune_tool_observation, trim_knowledge_nodes,
+};
+pub use trace::{
+    DEFAULT_MAX_DIALOGUE_TRACES, DialogueStepTrace, DialogueTraceKind, DialogueTraceRecord,
+    DialogueTraceStore,
 };
 pub use triggers::{
     DEFAULT_TRIGGER_COOLDOWN_GAME_HOURS, SensoryTriggerEngine, SensoryTriggerEvent,
@@ -721,6 +731,7 @@ mod tests {
             knowledge_boundaries: vec![],
             quest_archetypes: vec![],
             is_dead: false,
+            birthsign: None,
         }
     }
 
@@ -2779,5 +2790,117 @@ mod tests {
         assert!(recorded.contains(&"worldview:skipped_already_digested".to_string()));
         assert!(recorded.contains(&"ambient:monologue_emitted".to_string()));
         assert!(recorded.contains(&"ambient:monologue_suppressed".to_string()));
+    }
+
+    #[tokio::test]
+    async fn m8_1_dialogue_trace_capture_and_callback() {
+        let wp = Arc::new(sample_skyrim_world());
+        let kg = Arc::new(InMemoryKg::new(wp.clone()));
+        let root = kg.init_from_world_pack(&wp, 0.0).await.unwrap();
+        let c1 = kg
+            .append_commit(
+                &root,
+                10.0,
+                "Dragon slain".into(),
+                None,
+                vec![
+                    GraphDelta::UpsertNode(GraphNode {
+                        id: "ev_dragon_m8".into(),
+                        kind: NodeKind::Event,
+                        label: "dragon_slain".into(),
+                        summary: "A dragon was slain near Whiterun.".into(),
+                        game_time: 10.0,
+                        metadata: HashMap::new(),
+                    }),
+                    GraphDelta::GrantAcl(AclGrant {
+                        node_id: "ev_dragon_m8".into(),
+                        scope: AclScope::Npc("ralof".into()),
+                        known_since_game_time: 10.0,
+                        certainty: 1.0,
+                        distortion_note: None,
+                    }),
+                ],
+            )
+            .await
+            .unwrap();
+
+        struct TraceMockLlm;
+        #[async_trait]
+        impl LLMPort for TraceMockLlm {
+            async fn generate(&self, req: LlmRequest) -> DomainResult<LlmResponse> {
+                if req.system_directives.contains("JSON") {
+                    return Ok(LlmResponse {
+                        reply_text: r#"{"stance":"Ralof sees the dragon's fall as a sign of Skyrim's strength.","sentiment":"positive","spoken_thought":"By Ysmir, a dragon felled outside the walls!"}"#.into(),
+                        tool_calls: vec![],
+                        relationship_delta: None,
+                        new_trait: None,
+                        usage: Some(LlmUsage {
+                            prompt_tokens: 120,
+                            completion_tokens: 30,
+                            total_tokens: 150,
+                        }),
+                    });
+                }
+                Ok(LlmResponse {
+                    reply_text: "Stay sharp, friend. Word of that dragon is already spreading.".into(),
+                    tool_calls: vec![],
+                    relationship_delta: None,
+                    new_trait: None,
+                    usage: Some(LlmUsage {
+                        prompt_tokens: 250,
+                        completion_tokens: 18,
+                        total_tokens: 268,
+                    }),
+                })
+            }
+        }
+
+        let cb = Arc::new(EnvDebugCallback::new());
+        let orch = AgentOrchestrator::new(
+            wp,
+            kg,
+            Arc::new(GraphDistancePropagator),
+            Arc::new(TraceMockLlm),
+            Arc::new(MockTts),
+            Arc::new(MockMcp),
+        )
+        .with_debug_callback(cb.clone());
+
+        // 1. Worldview synthesis + ambient self-talk trace
+        let wv = orch
+            .synthesize_worldview_for_npc(&c1, &"ralof".into(), 10.5, &WorldviewSynthesisConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(wv.opinions.len(), 1);
+
+        // 2. Player dialogue turn trace
+        let scene = SceneContext {
+            location_id: "riverwood".into(),
+            weather: Some("Clear".into()),
+            game_time_hours: 11.0,
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec![],
+            nearby_items: vec![],
+        };
+        let turn = orch
+            .handle_player_input(&wv.new_commit_id, &"ralof".into(), "Did you hear about the dragon?", InputMode::Speech, &scene)
+            .await
+            .unwrap();
+        assert!(turn.reply_text.contains("dragon"));
+
+        let traces = orch.dialogue_traces().list(Some("ralof"), None);
+        assert_eq!(traces.len(), 2, "expected player dialogue + ambient monologue traces");
+        assert_eq!(traces[0].kind, DialogueTraceKind::PlayerDialogue);
+        assert!(traces[0].active_node_ids.iter().any(|id| id == "ev_dragon_m8"));
+        assert!(!traces[0].rendered_system_prompt.is_empty());
+        assert!(!traces[0].prompt_blocks.is_empty());
+        assert!(!traces[0].pasm_steps.is_empty());
+        assert_eq!(traces[0].prompt_tokens, 500); // 2 PASM steps (Opening + ActionDecision)
+        assert_eq!(traces[1].kind, DialogueTraceKind::AmbientMonologue);
+        assert!(traces[1].reply_text.contains("Ysmir"));
+
+        let recorded = cb.recorded.lock().unwrap();
+        assert!(recorded.contains(&"dashboard:trace_recorded".to_string()));
     }
 }

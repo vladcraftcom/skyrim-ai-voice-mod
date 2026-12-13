@@ -4,8 +4,199 @@ use crate::model::{
 };
 use crate::ports::PropagationPolicyPort;
 use crate::world_pack::WorldPack;
+use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+
+/// One settlement reached by a rumor wave at `current_game_time` (journal#210, journal#213).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReachedSettlement {
+    pub location_id: EntityId,
+    pub location_name: String,
+    pub hops: u32,
+    pub certainty: f32,
+    pub known_since_game_time: f64,
+    pub npc_count: usize,
+    pub distortion_note: Option<String>,
+}
+
+/// Structured Rumor Wave snapshot for a `WorldEvent` across all Skyrim holds & NPCs (Zero-LLM).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RumorWaveSnapshot {
+    pub event_id: EntityId,
+    pub event_kind: String,
+    pub summary: String,
+    pub origin_location_id: EntityId,
+    pub origin_location_name: String,
+    pub event_game_time: f64,
+    pub significance: f32,
+    pub reputation_delta: f32,
+    pub propagation_radius: PropagationRadius,
+    pub direct_witness_ids: Vec<EntityId>,
+    pub direct_witness_count: usize,
+    pub reached_settlements: Vec<ReachedSettlement>,
+    pub reached_factions: Vec<EntityId>,
+    pub informed_npc_count: usize,
+    pub total_npc_count: usize,
+    pub informed_npc_ids_sample: Vec<EntityId>,
+}
+
+/// Computes live rumor wave propagation snapshots for all `events` at `current_game_time`
+/// using the exact same `GraphDistancePropagator` road/faction math (zero duplicated logic).
+pub fn compute_rumor_waves(
+    world_pack: &WorldPack,
+    events: &[WorldEvent],
+    current_game_time: f64,
+) -> Vec<RumorWaveSnapshot> {
+    let loc_names: HashMap<&str, &str> = world_pack
+        .locations
+        .iter()
+        .map(|l| (l.id.as_str(), l.name.as_str()))
+        .collect();
+    let factions_by_id: HashMap<&str, f64> = world_pack
+        .factions
+        .iter()
+        .map(|f| (f.id.as_str(), f.internal_spread_hours))
+        .collect();
+    let mut npcs_by_loc: HashMap<&str, Vec<&str>> = HashMap::new();
+    for npc in &world_pack.npcs {
+        npcs_by_loc
+            .entry(npc.current_location.as_str())
+            .or_default()
+            .push(npc.id.as_str());
+    }
+    let total_npc_count = world_pack.npcs.len();
+
+    let mut waves = Vec::with_capacity(events.len());
+    for event in events {
+        let elapsed = current_game_time - event.game_time;
+        let origin_name = loc_names
+            .get(event.location_id.as_str())
+            .copied()
+            .unwrap_or(&event.location_id)
+            .to_string();
+
+        if event.witnesses.is_empty() || elapsed < 0.0 {
+            waves.push(RumorWaveSnapshot {
+                event_id: event.id.clone(),
+                event_kind: event.event_kind.clone(),
+                summary: event.summary.clone(),
+                origin_location_id: event.location_id.clone(),
+                origin_location_name: origin_name,
+                event_game_time: event.game_time,
+                significance: event.significance,
+                reputation_delta: event.reputation_delta,
+                propagation_radius: event.propagation_radius,
+                direct_witness_ids: event.witnesses.clone(),
+                direct_witness_count: event.witnesses.len(),
+                reached_settlements: vec![],
+                reached_factions: vec![],
+                informed_npc_count: 0,
+                total_npc_count,
+                informed_npc_ids_sample: vec![],
+            });
+            continue;
+        }
+
+        let mut informed: HashSet<String> = event.witnesses.iter().cloned().collect();
+        let mut reached_settlements = Vec::new();
+        let mut reached_factions = Vec::new();
+
+        if event.propagation_radius != PropagationRadius::WitnessesOnly {
+            let max_hops = match event.propagation_radius {
+                PropagationRadius::MaxHops(h) => Some(h),
+                PropagationRadius::Unbounded => None,
+                PropagationRadius::WitnessesOnly => unreachable!(),
+            };
+
+            let paths =
+                GraphDistancePropagator::shortest_paths(world_pack, &event.location_id, event.significance);
+            for (loc_id, (travel_hours, hops)) in paths {
+                if let Some(limit) = max_hops
+                    && hops > limit
+                {
+                    continue;
+                }
+                if elapsed >= travel_hours {
+                    let certainty = (1.0 - (hops as f32 * 0.12)).clamp(0.35, 1.0);
+                    let distortion_note = if hops >= 2 {
+                        Some(format!(
+                            "Heard secondhand ({hops} hops from {}): details may be embellished.",
+                            origin_name
+                        ))
+                    } else {
+                        None
+                    };
+                    let loc_npcs = npcs_by_loc.get(loc_id.as_str()).map(|v| v.as_slice()).unwrap_or(&[]);
+                    for nid in loc_npcs {
+                        informed.insert((*nid).to_string());
+                    }
+                    reached_settlements.push(ReachedSettlement {
+                        location_name: loc_names
+                            .get(loc_id.as_str())
+                            .copied()
+                            .unwrap_or(&loc_id)
+                            .to_string(),
+                        location_id: loc_id,
+                        hops,
+                        certainty,
+                        known_since_game_time: event.game_time + travel_hours,
+                        npc_count: loc_npcs.len(),
+                        distortion_note,
+                    });
+                }
+            }
+            reached_settlements.sort_by(|a, b| {
+                a.hops
+                    .cmp(&b.hops)
+                    .then_with(|| a.location_id.cmp(&b.location_id))
+            });
+
+            for fid in &event.involved_factions {
+                let spread_hours = factions_by_id.get(fid.as_str()).copied().unwrap_or(6.0);
+                if elapsed >= spread_hours {
+                    reached_factions.push(fid.clone());
+                    for npc in &world_pack.npcs {
+                        if npc.factions.iter().any(|f| f == fid) {
+                            informed.insert(npc.id.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut sample: Vec<String> = informed.iter().cloned().collect();
+        sample.sort();
+        let informed_npc_count = sample.len();
+        sample.truncate(40);
+
+        waves.push(RumorWaveSnapshot {
+            event_id: event.id.clone(),
+            event_kind: event.event_kind.clone(),
+            summary: event.summary.clone(),
+            origin_location_id: event.location_id.clone(),
+            origin_location_name: origin_name,
+            event_game_time: event.game_time,
+            significance: event.significance,
+            reputation_delta: event.reputation_delta,
+            propagation_radius: event.propagation_radius,
+            direct_witness_ids: event.witnesses.clone(),
+            direct_witness_count: event.witnesses.len(),
+            reached_settlements,
+            reached_factions,
+            informed_npc_count,
+            total_npc_count,
+            informed_npc_ids_sample: sample,
+        });
+    }
+
+    waves.sort_by(|a, b| {
+        b.event_game_time
+            .total_cmp(&a.event_game_time)
+            .then_with(|| a.event_id.cmp(&b.event_id))
+    });
+    waves
+}
 
 /// Propagates news/rumors across locations and factions based on road travel hours
 /// and settlement tier (major cities receive news rapidly; remote villages slowly with lower certainty).

@@ -15,7 +15,7 @@ use domain::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, Notify};
 use uuid::Uuid;
@@ -87,6 +87,52 @@ pub struct CommandAckRecord {
     pub data: serde_json::Value,
 }
 
+/// Live status of the Zero-LLM Offline World Simulation loop (M9-2, journal#213).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorldLoopStatus {
+    pub running: bool,
+    pub steps_completed: u64,
+    pub seed: u64,
+    pub game_time_hours: f64,
+    pub interval_ms: u64,
+    pub hours_step: f64,
+    pub events_per_step: usize,
+    pub player_location: String,
+    pub total_events_generated: u64,
+    pub llm_calls: u64,
+}
+
+/// Result of a single Zero-LLM Offline World Simulation step (M9-2, journal#213).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorldLoopStepOutcome {
+    pub commit_id: CommitId,
+    pub game_time_hours: f64,
+    pub steps_completed: u64,
+    pub events_generated: Vec<String>,
+    pub new_rumor_grants: usize,
+    pub gossip_grants: usize,
+    pub escalations_triggered: usize,
+    pub llm_calls: u64,
+}
+
+struct OfflineWorldLoopMeta {
+    interval_ms: u64,
+    hours_step: f64,
+    events_per_step: usize,
+    player_location: String,
+}
+
+impl Default for OfflineWorldLoopMeta {
+    fn default() -> Self {
+        Self {
+            interval_ms: 2500,
+            hours_step: 4.0,
+            events_per_step: 1,
+            player_location: "whiterun".into(),
+        }
+    }
+}
+
 /// Shared runtime state connecting WebSocket IPC, Dashboard API, and Domain Core.
 pub struct SidecarRuntime {
     pub world_pack: Arc<WorldPack>,
@@ -102,6 +148,12 @@ pub struct SidecarRuntime {
     sensory_triggers: Mutex<SensoryTriggerEngine>,
     connected_clients: AtomicUsize,
     current_game_time: Mutex<f64>,
+    world_loop_running: AtomicBool,
+    world_loop_steps: AtomicU64,
+    world_loop_seed: AtomicU64,
+    world_loop_events: AtomicU64,
+    world_loop_stop: Arc<Notify>,
+    world_loop_meta: Mutex<OfflineWorldLoopMeta>,
     pub debug_gate: Arc<DebugGateState>,
 }
 
@@ -132,8 +184,170 @@ impl SidecarRuntime {
             sensory_triggers: Mutex::new(SensoryTriggerEngine::default()),
             connected_clients: AtomicUsize::new(0),
             current_game_time: Mutex::new(0.0),
+            world_loop_running: AtomicBool::new(false),
+            world_loop_steps: AtomicU64::new(0),
+            world_loop_seed: AtomicU64::new(1),
+            world_loop_events: AtomicU64::new(0),
+            world_loop_stop: Arc::new(Notify::new()),
+            world_loop_meta: Mutex::new(OfflineWorldLoopMeta::default()),
             debug_gate: Arc::new(DebugGateState::new(debug_token, step_debug)),
         }
+    }
+
+    pub fn world_loop_status(&self) -> WorldLoopStatus {
+        let meta = self.world_loop_meta.lock().unwrap();
+        WorldLoopStatus {
+            running: self.world_loop_running.load(Ordering::SeqCst),
+            steps_completed: self.world_loop_steps.load(Ordering::SeqCst),
+            seed: self.world_loop_seed.load(Ordering::SeqCst),
+            game_time_hours: self.current_game_time(),
+            interval_ms: meta.interval_ms,
+            hours_step: meta.hours_step,
+            events_per_step: meta.events_per_step,
+            player_location: meta.player_location.clone(),
+            total_events_generated: self.world_loop_events.load(Ordering::SeqCst),
+            llm_calls: self.orchestrator.cost_tracker().snapshot().total_calls,
+        }
+    }
+
+    /// Executes one deterministic Zero-LLM Offline World Simulation step (M9-2, journal#213):
+    /// advances game time, generates off-screen world events/crimes across unspawned settlements,
+    /// propagates rumor waves along Skyrim roads/factions, checks reputation escalations,
+    /// and runs a zero-LLM social gossip tick. Makes **0 LLM calls**.
+    pub async fn run_world_loop_step(
+        &self,
+        hours_step: f64,
+        events_per_step: usize,
+        player_location: &str,
+    ) -> DomainResult<WorldLoopStepOutcome> {
+        let step_hours = hours_step.clamp(0.5, 72.0);
+        let next_gt = {
+            let mut gt = self.current_game_time.lock().unwrap();
+            *gt += step_hours;
+            *gt
+        };
+        let mut head = self.ensure_head(next_gt).await?;
+        let mut events_generated = Vec::new();
+        let count = events_per_step.min(5);
+
+        for _ in 0..count {
+            let seed = self.world_loop_seed.fetch_add(1, Ordering::SeqCst);
+            if let Some((next_cid, outcome, _cmds)) = self
+                .orchestrator
+                .run_offline_simulation_tick(&head, player_location, next_gt, seed)
+                .await?
+            {
+                head = next_cid;
+                events_generated.push(format!(
+                    "{} @ {}",
+                    outcome.event.event_kind, outcome.event.location_id
+                ));
+                self.world_loop_events.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let (head_after_rumor, rumor_grants) = self
+            .orchestrator
+            .advance_time_and_propagate(&head, next_gt)
+            .await?;
+        head = head_after_rumor;
+
+        let head_before_esc = head.clone();
+        let head_after_esc = self
+            .check_and_commit_escalations(&head, next_gt)
+            .await
+            .unwrap_or_else(|_| head.clone());
+        let escalations_triggered = usize::from(head_after_esc != head_before_esc);
+        head = head_after_esc;
+
+        let (head_after_gossip, gossip_grants) = self
+            .orchestrator
+            .run_social_gossip_tick(&head, next_gt)
+            .await?;
+        head = head_after_gossip;
+
+        let steps_completed = self.world_loop_steps.fetch_add(1, Ordering::SeqCst) + 1;
+        let llm_calls = self.orchestrator.cost_tracker().snapshot().total_calls;
+
+        let outcome = WorldLoopStepOutcome {
+            commit_id: head.clone(),
+            game_time_hours: next_gt,
+            steps_completed,
+            events_generated: events_generated.clone(),
+            new_rumor_grants: rumor_grants.len(),
+            gossip_grants: gossip_grants.len(),
+            escalations_triggered,
+            llm_calls,
+        };
+
+        self.debug_cb
+            .emit(
+                "sim:offline_step_completed",
+                serde_json::to_value(&outcome).unwrap_or_default(),
+            )
+            .await;
+
+        self.record_journal(
+            Some(head),
+            "offline_world_step",
+            format!(
+                "Zero-LLM Step #{steps_completed} (t={next_gt:.1}h): {} event(s) [{}], {} rumor grants, {} gossip",
+                events_generated.len(),
+                events_generated.join(", "),
+                rumor_grants.len(),
+                gossip_grants.len()
+            ),
+            serde_json::to_value(&outcome).unwrap_or_default(),
+        );
+
+        Ok(outcome)
+    }
+
+    /// Starts the background Zero-LLM Offline World Simulation loop (idempotent if already running).
+    pub fn start_world_loop(
+        self: &Arc<Self>,
+        interval_ms: u64,
+        hours_step: f64,
+        events_per_step: usize,
+        player_location: String,
+    ) -> WorldLoopStatus {
+        let clamped_ms = interval_ms.clamp(500, 60_000);
+        let clamped_hours = hours_step.clamp(0.5, 48.0);
+        let clamped_events = events_per_step.min(3);
+        {
+            let mut meta = self.world_loop_meta.lock().unwrap();
+            meta.interval_ms = clamped_ms;
+            meta.hours_step = clamped_hours;
+            meta.events_per_step = clamped_events;
+            meta.player_location = player_location.clone();
+        }
+        if self.world_loop_running.swap(true, Ordering::SeqCst) {
+            return self.world_loop_status();
+        }
+        let rt = Arc::clone(self);
+        let stop = Arc::clone(&self.world_loop_stop);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop.notified() => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(clamped_ms)) => {
+                        if !rt.world_loop_running.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let _ = rt.run_world_loop_step(clamped_hours, clamped_events, &player_location).await;
+                    }
+                }
+            }
+            rt.world_loop_running.store(false, Ordering::SeqCst);
+        });
+        self.world_loop_status()
+    }
+
+    /// Stops the background Zero-LLM Offline World Simulation loop cleanly.
+    pub fn stop_world_loop(&self) -> WorldLoopStatus {
+        self.world_loop_running.store(false, Ordering::SeqCst);
+        self.world_loop_stop.notify_waiters();
+        self.world_loop_status()
     }
 
     pub fn connected_ws_clients(&self) -> usize {
@@ -641,6 +855,7 @@ impl SidecarRuntime {
                         knowledge_boundaries: vec![],
                         quest_archetypes: vec![],
                         is_dead: false,
+                        birthsign: None,
                     };
                     head = self
                         .kg
@@ -2419,5 +2634,193 @@ mod tests {
             runtime.orchestrator.cost_tracker().active_model(),
             "gpt-4.1-mini"
         );
+    }
+
+    #[tokio::test]
+    async fn m11_1_standalone_stalker2_world_pack_zero_skyrim_leaks() {
+        let stalker_pack = Arc::new(domain::WorldPack {
+            game_id: "stalker2".into(),
+            name: "The Chornobyl Exclusion Zone".into(),
+            version: "0.1.0".into(),
+            locations: vec![
+                domain::Location {
+                    id: "zalissya".into(),
+                    name: "Zalissya".into(),
+                    tier: domain::SettlementTier::Town,
+                },
+                domain::Location {
+                    id: "rostok".into(),
+                    name: "Rostok".into(),
+                    tier: domain::SettlementTier::MajorCity,
+                },
+                domain::Location {
+                    id: "yaniv".into(),
+                    name: "Yaniv Station".into(),
+                    tier: domain::SettlementTier::Town,
+                },
+            ],
+            roads: vec![
+                domain::RoadEdge {
+                    from: "zalissya".into(),
+                    to: "rostok".into(),
+                    travel_hours: 6.0,
+                },
+                domain::RoadEdge {
+                    from: "rostok".into(),
+                    to: "yaniv".into(),
+                    travel_hours: 8.0,
+                },
+            ],
+            factions: vec![
+                domain::Faction {
+                    id: "loners".into(),
+                    name: "Free Stalkers".into(),
+                    internal_spread_hours: 6.0,
+                },
+                domain::Faction {
+                    id: "ward".into(),
+                    name: "The Ward".into(),
+                    internal_spread_hours: 3.0,
+                },
+            ],
+            npcs: vec![
+                domain::NpcProfile {
+                    id: "stalker_gaffer".into(),
+                    name: "Gaffer".into(),
+                    race: "Human".into(),
+                    gender: "Male".into(),
+                    current_location: "zalissya".into(),
+                    factions: vec!["loners".into()],
+                    traits: vec!["veteran".into(), "leader".into()],
+                    base_lore: "Unofficial leader of Zalissya.".into(),
+                    player_relationship: 0.2,
+                    capabilities: vec![],
+                    voice_profile: None,
+                    backstory: "Survived three Emissions in the Lesser Zone.".into(),
+                    motivations: vec!["Keep Zalissya safe".into()],
+                    values_and_taboos: vec!["Never leave a stalker behind".into()],
+                    speech_style: "Gruff, practical".into(),
+                    social_links: vec![],
+                    knowledge_boundaries: vec![],
+                    quest_archetypes: vec![],
+                    is_dead: false,
+                    birthsign: None,
+                },
+                domain::NpcProfile {
+                    id: "stalker_barkeep".into(),
+                    name: "Barkeep".into(),
+                    race: "Human".into(),
+                    gender: "Male".into(),
+                    current_location: "rostok".into(),
+                    factions: vec!["loners".into()],
+                    traits: vec!["trader".into(), "information_broker".into()],
+                    base_lore: "Runs the 100 Rads Bar in Rostok.".into(),
+                    player_relationship: 0.0,
+                    capabilities: vec![],
+                    voice_profile: None,
+                    backstory: "Knows every rumor passing through Rostok.".into(),
+                    motivations: vec!["Profit and stability".into()],
+                    values_and_taboos: vec!["No shooting inside the bar".into()],
+                    speech_style: "Measured, businesslike".into(),
+                    social_links: vec![],
+                    knowledge_boundaries: vec![],
+                    quest_archetypes: vec![],
+                    is_dead: false,
+                    birthsign: None,
+                },
+            ],
+            global_lore: vec![domain::GraphNode {
+                id: "lore_zone_emissions".into(),
+                kind: domain::NodeKind::Lore,
+                label: "Zone Emissions".into(),
+                summary: "Periodic psychic energy storms that sweep the Exclusion Zone.".into(),
+                game_time: 0.0,
+                metadata: std::collections::HashMap::new(),
+            }],
+            supported_tools: vec![],
+            quest_mappings: vec![],
+        });
+        stalker_pack.validate().expect("STALKER 2 WorldPack must validate cleanly");
+
+        let debug_cb: Arc<dyn DebugCallbackPort> = Arc::new(EnvHttpDebugCallback::from_env());
+        let kg = Arc::new(
+            adapter_kg_sqlite::SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(stalker_pack.clone())
+                .with_debug_callback(debug_cb.clone()),
+        );
+        let root_cid = kg.init_from_world_pack(&stalker_pack, 0.0).await.unwrap();
+
+        let propagator = Arc::new(GraphDistancePropagator);
+        let llm = Arc::new(MockLlmAdapter);
+        let tts = Arc::new(ProfileStubTtsAdapter);
+        let mcp = Arc::new(PortableWorldMcpAdapter::new(
+            stalker_pack.supported_tools.clone(),
+        ));
+        let orchestrator = Arc::new(
+            AgentOrchestrator::new(
+                stalker_pack.clone(),
+                kg.clone(),
+                propagator,
+                llm,
+                tts,
+                mcp,
+            )
+            .with_debug_callback(debug_cb.clone()),
+        );
+        let runtime = SidecarRuntime::new(stalker_pack.clone(), kg.clone(), orchestrator, debug_cb);
+
+        // Emit cumulative positive deeds in Zalissya to cross Tier 2 (120.0) escalation.
+        for i in 0..3 {
+            runtime
+                .process_game_event(GameEvent::WorldEventOccurred(WorldEvent {
+                    id: format!("ev_zone_rescue_{i}"),
+                    event_kind: "stalker_rescued".into(),
+                    actor_id: "player".into(),
+                    location_id: "zalissya".into(),
+                    game_time: 1.0 + i as f64,
+                    summary: format!("Skif rescued a trapped stalker squad near Zalissya (#{i})."),
+                    significance: 0.9,
+                    perception_radius_meters: 40.0,
+                    perception_channel: PerceptionChannel::Sight,
+                    propagation_radius: PropagationRadius::MaxHops(1),
+                    reputation_delta: 45.0,
+                    witnesses: vec!["stalker_gaffer".into()],
+                    involved_factions: vec!["loners".into()],
+                }))
+                .await
+                .unwrap();
+        }
+
+        // Advance time so rumors reach Rostok (6h travel).
+        runtime
+            .process_game_event(GameEvent::GameTimeAdvanced {
+                new_game_time_hours: 12.0,
+            })
+            .await
+            .unwrap();
+
+        let head = kg.head().await.unwrap().unwrap();
+        assert_ne!(head, root_cid);
+        let barkeep_view = kg
+            .query_for_npc(&head, &"stalker_barkeep".into(), 12.0)
+            .await
+            .unwrap();
+        assert!(
+            barkeep_view
+                .nodes
+                .iter()
+                .any(|n| n.id.contains("ev_escalation_zalissya_t2")),
+            "Barkeep in Rostok should hear Tier-2 escalation from Zalissya"
+        );
+        for node in &barkeep_view.nodes {
+            let lower = format!("{} {}", node.label, node.summary).to_lowercase();
+            assert!(
+                !lower.contains("skyrim") && !lower.contains("holds"),
+                "Non-Skyrim WorldPack leaked Skyrim terminology: {} — {}",
+                node.label,
+                node.summary
+            );
+        }
     }
 }
