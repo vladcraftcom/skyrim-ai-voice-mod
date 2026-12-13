@@ -105,6 +105,7 @@ set(SOURCES
     src/WitnessResolver.cpp
     src/WorldEventListener.cpp
     src/PerceptionPoller.cpp
+    src/GameCommandExecutor.cpp
 )
 
 set(HEADERS
@@ -119,6 +120,7 @@ set(HEADERS
     src/WitnessResolver.h
     src/WorldEventListener.h
     src/PerceptionPoller.h
+    src/GameCommandExecutor.h
 )
 
 # Создаём плагин

@@ -6,6 +6,7 @@ pub mod orchestrator;
 pub mod perception;
 pub mod ports;
 pub mod protocol;
+pub mod quest_templates;
 pub mod rumor;
 pub mod simulation;
 pub mod world_pack;
@@ -25,6 +26,10 @@ pub use perception::{
 };
 pub use ports::*;
 pub use protocol::{Envelope, GameCommand, GameEvent, InputMode};
+pub use quest_templates::{
+    ActiveTemplateQuest, QuestTemplateEngine, QuestTemplateKind, QuestTemplateRequest,
+    QuestTransition, TemplateQuestStatus,
+};
 pub use rumor::GraphDistancePropagator;
 pub use simulation::{DefaultWorldSimulationEngine, OFFLINE_EVENT_ARCHETYPES, run_gossip_tick};
 pub use world_pack::{QuestBlastRadiusMapping, WorldPack};

@@ -118,6 +118,23 @@ pub enum GameEvent {
         #[serde(default)]
         observations: Vec<NpcLiveAwareness>,
     },
+    /// Outbound command execution acknowledgement from the game adapter (DEV-1 / journal#113).
+    CommandAck {
+        request_id: String,
+        command: String,
+        success: bool,
+        detail: String,
+        #[serde(default)]
+        data: serde_json::Value,
+    },
+    /// Player response to a native Skyrim modal consent dialog (DEV-5 / journal#118).
+    PlayerConsentResult {
+        request_id: String,
+        npc_id: EntityId,
+        accepted: bool,
+        item_form_id: String,
+        amount: i32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -148,6 +165,8 @@ pub enum GameCommand {
         spawn_specs: Vec<AftermathSpawnSpec>,
     },
     SpawnCourierNote {
+        #[serde(default)]
+        request_id: Option<String>,
         quest_id: EntityId,
         sender: String,
         title: String,
@@ -157,6 +176,87 @@ pub enum GameCommand {
     ConsoleNotice {
         text: String,
     },
+    /// Programmatically loads a Skyrim `.ess` save via `BGSSaveLoadManager::Load` (DEV-1/2).
+    LoadSave {
+        request_id: String,
+        save_name: String,
+    },
+    /// Shows an in-game HUD notification banner (`RE::SendHUDMessage::ShowHUDMessage`).
+    ShowNotification {
+        text: String,
+    },
+    /// Spawns one or more actors in-world near an anchor actor (DEV-3 / journal#116).
+    SpawnActor {
+        request_id: String,
+        /// Hex FormID string (e.g. "0x00023AB8" or "0x00039D5E").
+        base_form_id: String,
+        /// Anchor actor FormID hex or "player" (default "player").
+        #[serde(default = "default_player_anchor")]
+        near_actor_id: String,
+        #[serde(default = "default_spawn_distance")]
+        distance_meters: f32,
+        #[serde(default = "default_spawn_count")]
+        count: u32,
+        #[serde(default)]
+        hostile: bool,
+        #[serde(default)]
+        custom_name: Option<String>,
+    },
+    /// Spawns an item either into a target actor's inventory or into the world near an anchor (DEV-3).
+    SpawnItem {
+        request_id: String,
+        base_form_id: String,
+        /// If Some("player") or Some("0x..."), adds directly to that actor's inventory; else spawns in world.
+        #[serde(default)]
+        target_actor_id: Option<String>,
+        #[serde(default = "default_player_anchor")]
+        near_actor_id: String,
+        #[serde(default = "default_spawn_count")]
+        count: u32,
+    },
+    /// Transfers gold between an NPC and the player (DEV-5 / journal#118).
+    TransferCurrency {
+        request_id: String,
+        npc_id: EntityId,
+        #[serde(default)]
+        npc_name: String,
+        amount: i32,
+        /// "npc_to_player" (default) or "player_to_npc".
+        #[serde(default = "default_transfer_direction")]
+        direction: String,
+    },
+    /// Opens a native Skyrim modal `MessageBoxMenu` asking the player for consent to transfer gold/items to an NPC (DEV-5).
+    RequestPlayerConsent {
+        request_id: String,
+        npc_id: EntityId,
+        #[serde(default)]
+        npc_name: String,
+        prompt: String,
+        /// Hex FormID (default "0x0000000F" Gold001).
+        #[serde(default = "default_gold_form_id")]
+        item_form_id: String,
+        amount: i32,
+    },
+}
+
+fn default_transfer_direction() -> String {
+    "npc_to_player".to_string()
+}
+
+fn default_gold_form_id() -> String {
+    "0x0000000F".to_string()
+}
+
+fn default_player_anchor() -> String {
+    "player".to_string()
+}
+
+fn default_spawn_distance() -> f32 {
+    5.0
+}
+
+fn default_spawn_count() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1,4 +1,5 @@
 #include "SidecarClient.h"
+#include "GameCommandExecutor.h"
 #include "RE/Skyrim.h"
 #include "RE/S/SendHUDMessage.h"
 #include "SKSE/SKSE.h"
@@ -261,6 +262,30 @@ void SidecarClient::SendPerceptionSnapshotJson(const std::string& locationId, bo
     EnqueueJson(oss.str());
 }
 
+void SidecarClient::SendCommandAck(const std::string& requestId, const std::string& command, bool success, const std::string& detail, const std::string& dataJson) {
+    std::ostringstream oss;
+    oss << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":0.0,\"body\":{"
+        << "\"type\":\"command_ack\",\"payload\":{"
+        << "\"request_id\":\"" << EscapeJson(requestId) << "\","
+        << "\"command\":\"" << EscapeJson(command) << "\","
+        << "\"success\":" << (success ? "true" : "false") << ","
+        << "\"detail\":\"" << EscapeJson(detail) << "\","
+        << "\"data\":" << (dataJson.empty() ? "{}" : dataJson) << "}}}";
+    EnqueueJson(oss.str());
+}
+
+void SidecarClient::SendPlayerConsentResult(const std::string& requestId, const std::string& npcId, bool accepted, const std::string& itemFormId, int amount) {
+    std::ostringstream oss;
+    oss << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":0.0,\"body\":{"
+        << "\"type\":\"player_consent_result\",\"payload\":{"
+        << "\"request_id\":\"" << EscapeJson(requestId) << "\","
+        << "\"npc_id\":\"" << EscapeJson(npcId) << "\","
+        << "\"accepted\":" << (accepted ? "true" : "false") << ","
+        << "\"item_form_id\":\"" << EscapeJson(itemFormId) << "\","
+        << "\"amount\":" << amount << "}}}";
+    EnqueueJson(oss.str());
+}
+
 void SidecarClient::SendCrimeDetected(const std::string& actorId, const std::string& crimeKind, const std::string& locationId, double gameTimeHours, const std::vector<std::string>& witnesses, float reputationDelta) {
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(2)
@@ -330,6 +355,9 @@ std::string SidecarClient::RequestSaveCommit(const std::string& saveName, double
 }
 
 void SidecarClient::HandleInboundMessage(const std::string& json) {
+    if (GameCommandExecutor::GetSingleton()->DispatchCommandJson(json)) {
+        return;
+    }
     if (json.find("\"save_commit_ack\"") != std::string::npos) {
         auto cid = ExtractJsonStringField(json, "commit_id");
         if (!cid.empty()) {

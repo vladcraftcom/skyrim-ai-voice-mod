@@ -11,6 +11,7 @@ members = [
     "crates/adapter-transport-ws",
     "crates/adapter-dashboard-web",
     "crates/sidecar",
+    "crates/mcp-skyrim-dev",
 ]
 
 [workspace.package]

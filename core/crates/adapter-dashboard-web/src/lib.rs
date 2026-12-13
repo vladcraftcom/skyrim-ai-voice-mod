@@ -1,4 +1,4 @@
-use adapter_transport_ws::{SessionJournalEntry, SidecarRuntime};
+use adapter_transport_ws::{CommandAckRecord, SessionJournalEntry, SidecarRuntime};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -134,6 +134,12 @@ pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
         .route("/api/gossip", get(gossip_handler))
         .route("/api/awareness", get(awareness_list_handler))
         .route("/api/awareness/{npc_id}", get(awareness_one_handler))
+        .route("/api/dev/status", get(dev_status_handler))
+        .route("/api/dev/command", post(dev_command_handler))
+        .route(
+            "/api/dev/template_quests",
+            get(dev_list_template_quests_handler).post(dev_start_template_quest_handler),
+        )
         .route("/api/journal", get(journal_handler))
         .route("/api/pipeline/status", get(status_handler))
         .route("/api/events/stream", get(sse_handler))
@@ -151,6 +157,142 @@ pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
 
 async fn index_handler() -> Html<&'static str> {
     Html(INDEX_HTML)
+}
+
+#[derive(Deserialize)]
+pub struct DevCommandRequest {
+    pub command: domain::GameCommand,
+    #[serde(default)]
+    pub wait_request_id: Option<String>,
+    #[serde(default = "default_dev_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+fn default_dev_timeout_ms() -> u64 {
+    5000
+}
+
+#[derive(Serialize)]
+pub struct DevStatusResponse {
+    pub connected_ws_clients: usize,
+    pub head_commit_id: Option<String>,
+    pub recent_acks: Vec<CommandAckRecord>,
+}
+
+async fn dev_status_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
+    let head = rt.kg.head().await.ok().flatten();
+    (
+        StatusCode::OK,
+        Json(DevStatusResponse {
+            connected_ws_clients: rt.connected_ws_clients(),
+            head_commit_id: head,
+            recent_acks: rt.recent_command_acks(),
+        }),
+    )
+        .into_response()
+}
+
+async fn dev_command_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(req): Json<DevCommandRequest>,
+) -> impl IntoResponse {
+    let mut ack_rx = rt.subscribe_acks();
+    let pushed_to_clients = rt.push_game_command(req.command).await;
+    let mut ack: Option<CommandAckRecord> = None;
+
+    if let Some(wait_id) = req.wait_request_id {
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_millis(req.timeout_ms.clamp(200, 30_000));
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            match tokio::time::timeout(deadline - now, ack_rx.recv()).await {
+                Ok(Ok(rec)) if rec.request_id == wait_id => {
+                    ack = Some(rec);
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                _ => break,
+            }
+        }
+    }
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "pushed_to_clients": pushed_to_clients,
+            "ack": ack,
+        })),
+    )
+        .into_response()
+}
+
+async fn dev_list_template_quests_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+) -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "quests": rt.list_template_quests(),
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct DevStartTemplateQuestPayload {
+    pub request: domain::QuestTemplateRequest,
+    #[serde(default = "default_dev_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+async fn dev_start_template_quest_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(payload): Json<DevStartTemplateQuestPayload>,
+) -> impl IntoResponse {
+    let mut ack_rx = rt.subscribe_acks();
+    let (active, pushed_to_clients) = rt.start_template_quest(payload.request).await;
+    let mut spawn_ack: Option<CommandAckRecord> = None;
+
+    if let Some(wait_id) = active.spawn_request_id.clone() {
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_millis(payload.timeout_ms.clamp(200, 30_000));
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            match tokio::time::timeout(deadline - now, ack_rx.recv()).await {
+                Ok(Ok(rec)) if rec.request_id == wait_id => {
+                    spawn_ack = Some(rec);
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                _ => break,
+            }
+        }
+    }
+
+    // Re-read active quest after possible TargetBound update
+    let updated = rt
+        .list_template_quests()
+        .into_iter()
+        .find(|q| q.quest_id == active.quest_id)
+        .unwrap_or(active);
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "quest": updated,
+            "pushed_to_clients": pushed_to_clients,
+            "spawn_ack": spawn_ack,
+        })),
+    )
+        .into_response()
 }
 
 async fn commits_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {

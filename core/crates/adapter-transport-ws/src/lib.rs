@@ -7,13 +7,15 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use domain::{
-    AclGrant, AclScope, AgentOrchestrator, CommitId, DebugCallbackPort, DomainError, DomainResult,
-    Envelope, GameCommand, GameEvent, GraphDelta, GraphNode, KnowledgeGraphPort,
-    MemoryExtractionInput, NodeKind, NpcProfile, PerceptionChannel, PropagationRadius,
+    AclGrant, AclScope, ActiveTemplateQuest, AgentOrchestrator, CommitId, DebugCallbackPort,
+    DomainError, DomainResult, Envelope, GameCommand, GameEvent, GraphDelta, GraphNode,
+    KnowledgeGraphPort, MemoryExtractionInput, NodeKind, NpcProfile, PerceptionChannel,
+    PropagationRadius, QuestTemplateEngine, QuestTemplateRequest, QuestTransition,
     ReputationEscalationEngine, WorldEvent, WorldPack,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, Notify};
 use uuid::Uuid;
@@ -74,6 +76,17 @@ impl DebugCallbackPort for EnvHttpDebugCallback {
     }
 }
 
+/// Recorded acknowledgement from the game adapter for a pushed `GameCommand` (DEV-1).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandAckRecord {
+    pub timestamp: String,
+    pub request_id: String,
+    pub command: String,
+    pub success: bool,
+    pub detail: String,
+    pub data: serde_json::Value,
+}
+
 /// Shared runtime state connecting WebSocket IPC, Dashboard API, and Domain Core.
 pub struct SidecarRuntime {
     pub world_pack: Arc<WorldPack>,
@@ -82,6 +95,11 @@ pub struct SidecarRuntime {
     pub debug_cb: Arc<dyn DebugCallbackPort>,
     journal: Mutex<Vec<SessionJournalEntry>>,
     events_tx: broadcast::Sender<SessionJournalEntry>,
+    outbound_cmd_tx: broadcast::Sender<Envelope<GameCommand>>,
+    ack_tx: broadcast::Sender<CommandAckRecord>,
+    recent_acks: Mutex<Vec<CommandAckRecord>>,
+    quest_templates: Mutex<QuestTemplateEngine>,
+    connected_clients: AtomicUsize,
     current_game_time: Mutex<f64>,
     pub debug_gate: Arc<DebugGateState>,
 }
@@ -94,6 +112,8 @@ impl SidecarRuntime {
         debug_cb: Arc<dyn DebugCallbackPort>,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(256);
+        let (outbound_cmd_tx, _) = broadcast::channel(128);
+        let (ack_tx, _) = broadcast::channel(128);
         let debug_token = std::env::var("MULTITOOL_DEBUG_TOKEN")
             .unwrap_or_else(|_| "dev-debug-token".to_string());
         let step_debug = std::env::var("MULTITOOL_STEP_DEBUG").ok().as_deref() == Some("1");
@@ -104,9 +124,84 @@ impl SidecarRuntime {
             debug_cb,
             journal: Mutex::new(Vec::new()),
             events_tx,
+            outbound_cmd_tx,
+            ack_tx,
+            recent_acks: Mutex::new(Vec::new()),
+            quest_templates: Mutex::new(QuestTemplateEngine::new()),
+            connected_clients: AtomicUsize::new(0),
             current_game_time: Mutex::new(0.0),
             debug_gate: Arc::new(DebugGateState::new(debug_token, step_debug)),
         }
+    }
+
+    pub fn connected_ws_clients(&self) -> usize {
+        self.connected_clients.load(Ordering::SeqCst)
+    }
+
+    pub fn recent_command_acks(&self) -> Vec<CommandAckRecord> {
+        self.recent_acks
+            .lock()
+            .map(|v| v.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn subscribe_acks(&self) -> broadcast::Receiver<CommandAckRecord> {
+        self.ack_tx.subscribe()
+    }
+
+    pub fn list_template_quests(&self) -> Vec<ActiveTemplateQuest> {
+        self.quest_templates
+            .lock()
+            .map(|e| e.list_quests())
+            .unwrap_or_default()
+    }
+
+    /// Starts a portable template quest (decoupled from KG), emits `quest:template_started`,
+    /// and pushes its setup `GameCommand`s to connected game clients (DEV-6).
+    pub async fn start_template_quest(
+        &self,
+        req: QuestTemplateRequest,
+    ) -> (ActiveTemplateQuest, usize) {
+        let (active, cmds) = {
+            let mut engine = self.quest_templates.lock().unwrap();
+            engine.start_quest(req)
+        };
+        self.debug_cb
+            .emit(
+                "quest:template_started",
+                serde_json::to_value(&active).unwrap_or_default(),
+            )
+            .await;
+        self.record_journal(
+            None,
+            "template_quest_started",
+            format!("Template Quest Started: {} ({})", active.title, active.quest_id),
+            serde_json::to_value(&active).unwrap_or_default(),
+        );
+        let mut max_receivers = 0;
+        for cmd in cmds {
+            let r = self.push_game_command(cmd).await;
+            if r > max_receivers {
+                max_receivers = r;
+            }
+        }
+        (active, max_receivers)
+    }
+
+    /// Asynchronously pushes a `GameCommand` to all connected game WebSocket clients (DEV-1).
+    pub async fn push_game_command(&self, cmd: GameCommand) -> usize {
+        let env = Envelope::new(self.current_game_time(), cmd.clone());
+        let receivers = self.outbound_cmd_tx.send(env).unwrap_or(0);
+        self.debug_cb
+            .emit(
+                "game:command_pushed",
+                serde_json::json!({
+                    "receivers": receivers,
+                    "command": cmd,
+                }),
+            )
+            .await;
+        receivers
     }
 
     pub fn current_game_time(&self) -> f64 {
@@ -238,6 +333,48 @@ impl SidecarRuntime {
             .await;
 
         self.debug_gate.pause_if_step_mode("game_event", 1).await;
+
+        // DEV-6: Evaluate decoupled Template Quest Engine transitions reactively on every inbound GameEvent.
+        let quest_transitions = self
+            .quest_templates
+            .lock()
+            .map(|mut engine| engine.on_game_event(&event))
+            .unwrap_or_default();
+        for (transition, cmds) in quest_transitions {
+            match &transition {
+                QuestTransition::TargetBound { quest_id, form_id } => {
+                    self.record_journal(
+                        None,
+                        "template_quest_target_bound",
+                        format!("Template Quest {quest_id} bound spawned target {form_id}"),
+                        serde_json::to_value(&transition).unwrap_or_default(),
+                    );
+                }
+                QuestTransition::Completed {
+                    quest_id,
+                    title,
+                    reward_gold,
+                } => {
+                    self.debug_cb
+                        .emit(
+                            "quest:template_completed",
+                            serde_json::to_value(&transition).unwrap_or_default(),
+                        )
+                        .await;
+                    self.record_journal(
+                        None,
+                        "template_quest_completed",
+                        format!(
+                            "Template Quest Completed: {title} ({quest_id}, reward {reward_gold}g)"
+                        ),
+                        serde_json::to_value(&transition).unwrap_or_default(),
+                    );
+                }
+            }
+            for cmd in cmds {
+                let _ = self.push_game_command(cmd).await;
+            }
+        }
 
         match event {
             GameEvent::SessionNewGame {
@@ -935,6 +1072,74 @@ impl SidecarRuntime {
                 }
                 Ok(Vec::new())
             }
+            GameEvent::CommandAck {
+                request_id,
+                command,
+                success,
+                detail,
+                data,
+            } => {
+                let rec = CommandAckRecord {
+                    timestamp: Utc::now().to_rfc3339(),
+                    request_id: request_id.clone(),
+                    command: command.clone(),
+                    success,
+                    detail: detail.clone(),
+                    data: data.clone(),
+                };
+                if let Ok(mut list) = self.recent_acks.lock() {
+                    list.push(rec.clone());
+                    if list.len() > 100 {
+                        let excess = list.len() - 100;
+                        list.drain(0..excess);
+                    }
+                }
+                let _ = self.ack_tx.send(rec.clone());
+                self.debug_cb
+                    .emit(
+                        "game:command_ack",
+                        serde_json::to_value(&rec).unwrap_or_default(),
+                    )
+                    .await;
+                self.record_journal(
+                    None,
+                    "command_ack",
+                    format!("CommandAck({command}, ok={success}): {detail}"),
+                    serde_json::to_value(&rec).unwrap_or_default(),
+                );
+                Ok(Vec::new())
+            }
+            GameEvent::PlayerConsentResult {
+                request_id,
+                npc_id,
+                accepted,
+                item_form_id,
+                amount,
+            } => {
+                let payload = serde_json::json!({
+                    "request_id": request_id,
+                    "npc_id": npc_id,
+                    "accepted": accepted,
+                    "item_form_id": item_form_id,
+                    "amount": amount,
+                });
+                self.debug_cb
+                    .emit("player:consent_result", payload.clone())
+                    .await;
+                self.record_journal(
+                    None,
+                    "player_consent_result",
+                    format!(
+                        "Player {} transfer of {}x {} to {}",
+                        if accepted { "ACCEPTED" } else { "DECLINED" },
+                        amount,
+                        item_form_id,
+                        npc_id
+                    ),
+                    payload,
+                );
+                Ok(Vec::new())
+            }
         }
     }
 }
@@ -953,35 +1158,71 @@ async fn ws_upgrade_handler(
     ws.on_upgrade(move |socket| handle_ws_connection(socket, runtime))
 }
 
+struct WsClientGuard {
+    runtime: Arc<SidecarRuntime>,
+}
+
+impl Drop for WsClientGuard {
+    fn drop(&mut self) {
+        self.runtime.connected_clients.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 async fn handle_ws_connection(socket: WebSocket, runtime: Arc<SidecarRuntime>) {
+    runtime.connected_clients.fetch_add(1, Ordering::SeqCst);
+    let _guard = WsClientGuard {
+        runtime: runtime.clone(),
+    };
     let (mut sender, mut receiver) = socket.split();
-    while let Some(Ok(msg)) = receiver.next().await {
-        let Message::Text(text) = msg else {
-            continue;
-        };
+    let mut outbound_rx = runtime.outbound_cmd_tx.subscribe();
 
-        let parsed: Result<GameEvent, _> = serde_json::from_str::<Envelope<GameEvent>>(&text)
-            .map(|env| env.body)
-            .or_else(|_| serde_json::from_str::<GameEvent>(&text));
+    loop {
+        tokio::select! {
+            outbound = outbound_rx.recv() => {
+                match outbound {
+                    Ok(env) => {
+                        if let Ok(json) = serde_json::to_string(&env)
+                            && sender.send(Message::Text(json.into())).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return,
+                }
+            }
+            inbound = receiver.next() => {
+                let Some(Ok(msg)) = inbound else {
+                    return;
+                };
+                let Message::Text(text) = msg else {
+                    continue;
+                };
 
-        let commands = match parsed {
-            Ok(ev) => match runtime.process_game_event(ev).await {
-                Ok(cmds) => cmds,
-                Err(err) => vec![GameCommand::ConsoleNotice {
-                    text: format!("AI Core error: {err}"),
-                }],
-            },
-            Err(err) => vec![GameCommand::ConsoleNotice {
-                text: format!("AI Core invalid JSON: {err}"),
-            }],
-        };
+                let parsed: Result<GameEvent, _> = serde_json::from_str::<Envelope<GameEvent>>(&text)
+                    .map(|env| env.body)
+                    .or_else(|_| serde_json::from_str::<GameEvent>(&text));
 
-        for cmd in commands {
-            let env = Envelope::new(0.0, cmd);
-            if let Ok(json) = serde_json::to_string(&env)
-                && sender.send(Message::Text(json.into())).await.is_err()
-            {
-                return;
+                let commands = match parsed {
+                    Ok(ev) => match runtime.process_game_event(ev).await {
+                        Ok(cmds) => cmds,
+                        Err(err) => vec![GameCommand::ConsoleNotice {
+                            text: format!("AI Core error: {err}"),
+                        }],
+                    },
+                    Err(err) => vec![GameCommand::ConsoleNotice {
+                        text: format!("AI Core invalid JSON: {err}"),
+                    }],
+                };
+
+                for cmd in commands {
+                    let env = Envelope::new(0.0, cmd);
+                    if let Ok(json) = serde_json::to_string(&env)
+                        && sender.send(Message::Text(json.into())).await.is_err()
+                    {
+                        return;
+                    }
+                }
             }
         }
     }
@@ -1668,5 +1909,131 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn dev1_ws_push_command_and_command_ack_roundtrip() {
+        let runtime = build_runtime();
+        let app = ws_router(runtime.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/game"))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(runtime.connected_ws_clients(), 1);
+
+        // Push GameCommand::LoadSave asynchronously from sidecar -> mock Skyrim WS client receives it!
+        let mut ack_rx = runtime.subscribe_acks();
+        let pushed = runtime
+            .push_game_command(GameCommand::LoadSave {
+                request_id: "req_test_load_1".into(),
+                save_name: "Save12_Whiterun".into(),
+            })
+            .await;
+        assert_eq!(pushed, 1);
+
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let text = frame.into_text().unwrap();
+        let env: Envelope<GameCommand> = serde_json::from_str(&text).unwrap();
+        assert!(matches!(
+            env.body,
+            GameCommand::LoadSave { ref request_id, ref save_name }
+            if request_id == "req_test_load_1" && save_name == "Save12_Whiterun"
+        ));
+
+        // Mock Skyrim client replies with GameEvent::CommandAck -> sidecar emits game:command_ack!
+        let ack_env = Envelope::new(
+            12.0,
+            GameEvent::CommandAck {
+                request_id: "req_test_load_1".into(),
+                command: "load_save".into(),
+                success: true,
+                detail: "Queued BGSSaveLoadManager::Load(Save12_Whiterun)".into(),
+                data: serde_json::json!({ "save_name": "Save12_Whiterun" }),
+            },
+        );
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::to_string(&ack_env).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+
+        let ack = tokio::time::timeout(std::time::Duration::from_secs(2), ack_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ack.request_id, "req_test_load_1");
+        assert!(ack.success);
+        assert_eq!(runtime.recent_command_acks().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dev5_transfer_currency_and_consent_result_roundtrip() {
+        let runtime = build_runtime();
+        let app = ws_router(runtime.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/game"))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // 1. Push RequestPlayerConsent -> mock client receives it
+        let pushed = runtime
+            .push_game_command(GameCommand::RequestPlayerConsent {
+                request_id: "req_consent_1".into(),
+                npc_id: "0x0001A66A".into(),
+                npc_name: "Amren".into(),
+                prompt: "Amren asks for 50 gold to buy a new sword. Accept?".into(),
+                item_form_id: "0x0000000F".into(),
+                amount: 50,
+            })
+            .await;
+        assert_eq!(pushed, 1);
+
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let env: Envelope<GameCommand> = serde_json::from_str(&frame.into_text().unwrap()).unwrap();
+        assert!(matches!(
+            env.body,
+            GameCommand::RequestPlayerConsent { amount: 50, .. }
+        ));
+
+        // 2. Mock client sends PlayerConsentResult -> sidecar records journal & emits player:consent_result
+        let res_env = Envelope::new(
+            12.0,
+            GameEvent::PlayerConsentResult {
+                request_id: "req_consent_1".into(),
+                npc_id: "0x0001A66A".into(),
+                accepted: true,
+                item_form_id: "0x0000000F".into(),
+                amount: 50,
+            },
+        );
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::to_string(&res_env).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let journal = runtime.journal.lock().unwrap().clone();
+        assert!(journal.iter().any(|e| e.kind == "player_consent_result" && e.summary.contains("ACCEPTED")));
     }
 }

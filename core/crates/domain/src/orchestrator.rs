@@ -441,6 +441,7 @@ impl AgentOrchestrator {
                 }));
             } else {
                 commands.push(GameCommand::SpawnCourierNote {
+                    request_id: None,
                     quest_id: quest.id.clone(),
                     sender: format!("A Friend near {}", quest.target_location_id),
                     title: quest.title.clone(),
