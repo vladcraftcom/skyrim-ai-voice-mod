@@ -11,7 +11,7 @@ use domain::{
     DomainError, DomainResult, Envelope, GameCommand, GameEvent, GraphDelta, GraphNode,
     KnowledgeGraphPort, MemoryExtractionInput, NodeKind, NpcProfile, PerceptionChannel,
     PropagationRadius, QuestTemplateEngine, QuestTemplateRequest, QuestTransition,
-    ReputationEscalationEngine, WorldEvent, WorldPack,
+    ReputationEscalationEngine, SensoryTriggerEngine, WorldEvent, WorldPack,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -99,6 +99,7 @@ pub struct SidecarRuntime {
     ack_tx: broadcast::Sender<CommandAckRecord>,
     recent_acks: Mutex<Vec<CommandAckRecord>>,
     quest_templates: Mutex<QuestTemplateEngine>,
+    sensory_triggers: Mutex<SensoryTriggerEngine>,
     connected_clients: AtomicUsize,
     current_game_time: Mutex<f64>,
     pub debug_gate: Arc<DebugGateState>,
@@ -128,6 +129,7 @@ impl SidecarRuntime {
             ack_tx,
             recent_acks: Mutex::new(Vec::new()),
             quest_templates: Mutex::new(QuestTemplateEngine::new()),
+            sensory_triggers: Mutex::new(SensoryTriggerEngine::default()),
             connected_clients: AtomicUsize::new(0),
             current_game_time: Mutex::new(0.0),
             debug_gate: Arc::new(DebugGateState::new(debug_token, step_debug)),
@@ -154,6 +156,40 @@ impl SidecarRuntime {
             .lock()
             .map(|e| e.list_quests())
             .unwrap_or_default()
+    }
+
+    /// Evaluates due NPC harness callbacks (Zero-LLM Layer-1 guards + INV-4), runs
+    /// `ProactiveCallback` wakeups for callbacks that pass, and pushes any resulting
+    /// `GameCommand`s to connected WebSocket clients (journal#158).
+    pub async fn tick_scheduler(
+        &self,
+        now_wall_ms_override: Option<u64>,
+        game_time_override: Option<f64>,
+    ) -> DomainResult<Vec<GameCommand>> {
+        let now_ms = now_wall_ms_override.unwrap_or_else(domain::current_wall_ms);
+        let current_gt = game_time_override.unwrap_or_else(|| {
+            self.current_game_time
+                .lock()
+                .map(|g| *g)
+                .unwrap_or(0.0)
+        });
+        let head = self.ensure_head(current_gt).await?;
+        let (next_head, commands) = self
+            .orchestrator
+            .tick_scheduler(&head, now_ms, current_gt)
+            .await?;
+        if !commands.is_empty() {
+            self.record_journal(
+                Some(next_head),
+                "scheduler_tick",
+                format!("Scheduler fired {} command(s)", commands.len()),
+                serde_json::json!({ "command_count": commands.len(), "game_time": current_gt }),
+            );
+            for cmd in &commands {
+                let _ = self.push_game_command(cmd.clone()).await;
+            }
+        }
+        Ok(commands)
     }
 
     /// Starts a portable template quest (decoupled from KG), emits `quest:template_started`,
@@ -424,6 +460,7 @@ impl SidecarRuntime {
                 save_name,
             } => {
                 self.orchestrator.live_perception().clear();
+                self.orchestrator.callback_scheduler().reset_on_save_load();
                 match self.kg.checkout(&commit_id).await {
                     Ok(rec) => {
                         self.record_journal(
@@ -529,7 +566,22 @@ impl SidecarRuntime {
                         traits: vec!["citizen".into()],
                         base_lore: format!("{npc_name}, an inhabitant of {loc}."),
                         player_relationship: 0.0,
-                        capabilities: vec!["give_item".into(), "drop_item".into(), "sit".into()],
+                        capabilities: vec![
+                            "give_item".into(),
+                            "drop_item".into(),
+                            "sit".into(),
+                            "give_currency".into(),
+                            "request_currency".into(),
+                            "send_async_message".into(),
+                            "look_at".into(),
+                            "perceive_surroundings".into(),
+                            "start_template_quest".into(),
+                            "get_relationship".into(),
+                            "adjust_relationship".into(),
+                            "schedule_callback".into(),
+                            "cancel_callback".into(),
+                            "list_callbacks".into(),
+                        ],
                         voice_profile: None,
                         backstory: String::new(),
                         motivations: vec![],
@@ -680,7 +732,83 @@ impl SidecarRuntime {
                         }),
                     );
                 }
-                Ok(out.commands)
+                // M4A-3 (journal#134): Route AI NPC MCP actions to live Skyrim execution handles
+                // (Template Quest Engine + outbound WS push + `ai:mcp_action_dispatched` callback).
+                let mut final_cmds = Vec::new();
+                for cmd in out.commands {
+                    match &cmd {
+                        GameCommand::ExecuteWorldAction {
+                            npc_id: action_npc_id,
+                            tool_name,
+                            args,
+                            ..
+                        } if tool_name == "start_template_quest" => {
+                            let req = QuestTemplateRequest {
+                                quest_id: args
+                                    .get("quest_id")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.to_string()),
+                                giver_npc_id: action_npc_id.clone(),
+                                giver_name: scribe_in.npc_name.clone(),
+                                title: args
+                                    .get("title")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("AI Dynamic Quest")
+                                    .to_string(),
+                                description: args
+                                    .get("description")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                reward_gold: args
+                                    .get("reward_gold")
+                                    .and_then(|v| v.as_i64())
+                                    .unwrap_or(100)
+                                    as i32,
+                                template: serde_json::from_value(
+                                    args.get("template")
+                                        .cloned()
+                                        .unwrap_or(serde_json::Value::Null),
+                                )
+                                .unwrap_or(domain::QuestTemplateKind::PersuadeNpc {
+                                    target_npc_id: action_npc_id.clone(),
+                                    target_npc_name: scribe_in.npc_name.clone(),
+                                    required_keywords: vec![],
+                                }),
+                            };
+                            let (active, receivers) = self.start_template_quest(req).await;
+                            self.debug_cb
+                                .emit(
+                                    "ai:mcp_action_dispatched",
+                                    serde_json::json!({
+                                        "npc_id": action_npc_id,
+                                        "tool": "start_template_quest",
+                                        "quest_id": active.quest_id,
+                                        "receivers": receivers,
+                                    }),
+                                )
+                                .await;
+                        }
+                        GameCommand::TransferCurrency { .. }
+                        | GameCommand::RequestPlayerConsent { .. }
+                        | GameCommand::SpawnCourierNote { .. }
+                        | GameCommand::LookAt { .. } => {
+                            let receivers = self.push_game_command(cmd.clone()).await;
+                            self.debug_cb
+                                .emit(
+                                    "ai:mcp_action_dispatched",
+                                    serde_json::json!({
+                                        "npc_id": npc_id,
+                                        "command": cmd,
+                                        "receivers": receivers,
+                                    }),
+                                )
+                                .await;
+                        }
+                        _ => final_cmds.push(cmd),
+                    }
+                }
+                Ok(final_cmds)
             }
             GameEvent::LocationEntered {
                 location_id,
@@ -930,7 +1058,37 @@ impl SidecarRuntime {
                     serde_json::to_value(&ev).unwrap_or_default(),
                 );
                 let _ = self.check_and_commit_escalations(&next, game_time_hours).await?;
-                Ok(Vec::new())
+                let triggers = self
+                    .sensory_triggers
+                    .lock()
+                    .map(|mut eng| {
+                        eng.evaluate_crime(
+                            &ev.witnesses,
+                            &crime_kind,
+                            &ev.location_id,
+                            game_time_hours,
+                        )
+                    })
+                    .unwrap_or_default();
+                let mut cmds = Vec::new();
+                for trig in triggers {
+                    self.debug_cb
+                        .emit(
+                            "sensory:trigger_fired",
+                            serde_json::to_value(&trig).unwrap_or_default(),
+                        )
+                        .await;
+                    self.record_journal(
+                        None,
+                        "sensory_trigger",
+                        trig.summary.clone(),
+                        serde_json::to_value(&trig).unwrap_or_default(),
+                    );
+                    cmds.push(GameCommand::ShowNotification {
+                        text: trig.summary.clone(),
+                    });
+                }
+                Ok(cmds)
             }
             GameEvent::QuestStageChanged {
                 quest_id,
@@ -1051,6 +1209,13 @@ impl SidecarRuntime {
                 is_interior,
                 observations,
             } => {
+                // Option B Layer 1 (journal#109, journal#110): Zero-LLM Sensory Trigger Engine.
+                let triggers = self
+                    .sensory_triggers
+                    .lock()
+                    .map(|mut eng| eng.evaluate_snapshot(&observations, game_time_hours))
+                    .unwrap_or_default();
+
                 // P-5 (journal#98): Ephemeral RAM-only update — strictly 0 KG commits!
                 let changed = self
                     .orchestrator
@@ -1070,7 +1235,26 @@ impl SidecarRuntime {
                         )
                         .await;
                 }
-                Ok(Vec::new())
+
+                let mut reaction_cmds = Vec::new();
+                for trig in triggers {
+                    self.debug_cb
+                        .emit(
+                            "sensory:trigger_fired",
+                            serde_json::to_value(&trig).unwrap_or_default(),
+                        )
+                        .await;
+                    self.record_journal(
+                        None,
+                        "sensory_trigger",
+                        trig.summary.clone(),
+                        serde_json::to_value(&trig).unwrap_or_default(),
+                    );
+                    reaction_cmds.push(GameCommand::ShowNotification {
+                        text: trig.summary.clone(),
+                    });
+                }
+                Ok(reaction_cmds)
             }
             GameEvent::CommandAck {
                 request_id,
@@ -1519,7 +1703,7 @@ mod tests {
         let env1: Envelope<GameCommand> = serde_json::from_str(&msg1).unwrap();
         let env2: Envelope<GameCommand> = serde_json::from_str(&msg2).unwrap();
         let cmds = vec![env1.body, env2.body];
-        assert!(cmds.iter().any(|c| matches!(c, GameCommand::ExecuteWorldAction { tool_name, .. } if tool_name == "give_currency")));
+        assert!(cmds.iter().any(|c| matches!(c, GameCommand::TransferCurrency { direction, .. } if direction == "npc_to_player")));
         assert!(cmds.iter().any(|c| matches!(c, GameCommand::NpcSpeak { npc_id, .. } if npc_id == "0x0002BF9E")));
     }
 
@@ -2035,5 +2219,60 @@ mod tests {
 
         let journal = runtime.journal.lock().unwrap().clone();
         assert!(journal.iter().any(|e| e.kind == "player_consent_result" && e.summary.contains("ACCEPTED")));
+    }
+
+    #[tokio::test]
+    async fn m4a1_sensory_triggers_emit_callback_and_zero_when_calm() {
+        let runtime = build_runtime();
+        let calm = domain::NpcLiveAwareness {
+            npc_id: "0x0001A66A".into(),
+            npc_name: "Amren".into(),
+            location_id: "whiterun".into(),
+            is_interior: false,
+            can_see_player: true,
+            can_hear_player: true,
+            detection_level: 50,
+            distance_to_player_meters: 4.0,
+            player_is_sneaking: false,
+            player_weapon_drawn: false,
+            player_in_combat: false,
+            npc_in_combat: false,
+            npc_weapon_drawn: false,
+            npc_health_pct: 1.0,
+            npc_activity: None,
+            seen_entities: vec![],
+            heard_signals: vec![],
+            nearby_living_npcs: vec![],
+            nearby_dead_npcs: vec![],
+            updated_game_time: 12.0,
+            updated_wall_ms: 0,
+        };
+
+        let cmds0 = runtime
+            .process_game_event(GameEvent::PerceptionSnapshot {
+                game_time_hours: 12.0,
+                location_id: "whiterun".into(),
+                is_interior: false,
+                observations: vec![calm.clone()],
+            })
+            .await
+            .unwrap();
+        assert!(cmds0.is_empty());
+
+        let mut drawn = calm;
+        drawn.player_weapon_drawn = true;
+        let cmds1 = runtime
+            .process_game_event(GameEvent::PerceptionSnapshot {
+                game_time_hours: 12.05,
+                location_id: "whiterun".into(),
+                is_interior: false,
+                observations: vec![drawn],
+            })
+            .await
+            .unwrap();
+        assert_eq!(cmds1.len(), 1);
+        assert!(matches!(cmds1[0], GameCommand::ShowNotification { .. }));
+        let journal = runtime.journal.lock().unwrap().clone();
+        assert!(journal.iter().any(|e| e.kind == "sensory_trigger"));
     }
 }

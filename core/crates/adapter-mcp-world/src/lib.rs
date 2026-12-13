@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use domain::{
     DomainError, DomainResult, GameCommand, NpcProfile, SceneContext, ToolCall, ToolDefinition,
-    WorldActionMCPPort,
+    ToolKind, WorldActionMCPPort,
 };
 use std::collections::HashSet;
 
@@ -86,13 +86,94 @@ impl PortableWorldMcpAdapter {
                 "Send an asynchronous message to the player (courier letter in Skyrim, PDA in S.T.A.L.K.E.R., SMS in GTA).",
                 serde_json::json!({ "type": "object", "properties": { "subject": { "type": "string" }, "body": { "type": "string" } }, "required": ["subject", "body"] }),
             ),
+            "look_at" => (
+                "Physically turn your body to look toward a target actor ('player' or FormID) or angle offset in degrees.",
+                serde_json::json!({ "type": "object", "properties": { "target_actor_id": { "type": "string" }, "angle_offset_deg": { "type": "number" } } }),
+            ),
+            "perceive_surroundings" => (
+                "Inspect your immediate physical sight and hearing observations (read-only working memory).",
+                serde_json::json!({ "type": "object", "properties": {} }),
+            ),
+            "get_relationship" => (
+                "Query your character's personal relationship rating, tier, and reasons toward 'player' or another NPC (by name or FormID). Read-only; callable before speaking.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "target": { "type": "string", "description": "'player' or target NPC name / FormID" }
+                    },
+                    "required": ["target"]
+                }),
+            ),
+            "adjust_relationship" => (
+                "Adjust your own personal relationship rating toward 'player' or another NPC based on dialogue or actions (clamped to [-15, +15] per turn by Gatekeeper).",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "target": { "type": "string", "description": "'player' or target NPC name / FormID" },
+                        "delta": { "type": "number", "minimum": -15, "maximum": 15 },
+                        "reason": { "type": "string" }
+                    },
+                    "required": ["target", "delta", "reason"]
+                }),
+            ),
+            "schedule_callback" => (
+                "Schedule a deferred or recurring callback back to yourself (e.g., idle check-in after 300s or follow-up in 4 game hours) with Zero-LLM guards.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "label": { "type": "string" },
+                        "delay_or_interval": { "type": "number", "exclusiveMinimum": 0 },
+                        "clock_mode": { "type": "string", "enum": ["real_time_secs", "game_time_hours"] },
+                        "recurring": { "type": "boolean" },
+                        "reason": { "type": "string" },
+                        "only_if_idle_secs": { "type": "integer", "minimum": 0 },
+                        "only_if_player_near_meters": { "type": "number", "minimum": 0 },
+                        "only_if_not_in_combat": { "type": "boolean" },
+                        "max_triggers": { "type": "integer", "minimum": 1, "maximum": 20 }
+                    },
+                    "required": ["label", "delay_or_interval", "reason"]
+                }),
+            ),
+            "cancel_callback" => (
+                "Cancel one of your active scheduled callbacks by its id or label.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "id_or_label": { "type": "string" }
+                    },
+                    "required": ["id_or_label"]
+                }),
+            ),
+            "list_callbacks" => (
+                "List your currently active scheduled callbacks/timers. Read-only; callable before speaking.",
+                serde_json::json!({ "type": "object", "properties": {} }),
+            ),
+            "start_template_quest" => (
+                "Offer and start a dynamic procedural quest for the player (kill_target, steal_item, persuade_npc, fetch_item, deliver_note).",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string" },
+                        "description": { "type": "string" },
+                        "reward_gold": { "type": "integer" },
+                        "template": { "type": "object" }
+                    },
+                    "required": ["title", "template"]
+                }),
+            ),
             _ => return None,
+        };
+
+        let kind = match name {
+            "perceive_surroundings" | "get_relationship" | "list_callbacks" => ToolKind::Query,
+            _ => ToolKind::Action,
         };
 
         Some(ToolDefinition {
             name: name.to_string(),
             description: desc.to_string(),
             parameters_schema: schema,
+            kind,
         })
     }
 }
@@ -146,12 +227,104 @@ impl WorldActionMCPPort for PortableWorldMcpAdapter {
             }
         }
 
-        Ok(GameCommand::ExecuteWorldAction {
-            request_id: call.id.clone(),
-            npc_id: npc.id.clone(),
-            tool_name: call.name.clone(),
-            args: call.arguments.clone(),
-        })
+        match call.name.as_str() {
+            "give_currency" => {
+                let amount = call.arguments.get("amount").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+                Ok(GameCommand::TransferCurrency {
+                    request_id: call.id.clone(),
+                    npc_id: npc.id.clone(),
+                    npc_name: npc.name.clone(),
+                    amount,
+                    direction: "npc_to_player".to_string(),
+                })
+            }
+            "request_currency" => {
+                let amount = call.arguments.get("amount").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+                let prompt = call
+                    .arguments
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("{} requests {} Gold from you. Accept?", npc.name, amount));
+                Ok(GameCommand::RequestPlayerConsent {
+                    request_id: call.id.clone(),
+                    npc_id: npc.id.clone(),
+                    npc_name: npc.name.clone(),
+                    prompt,
+                    item_form_id: "0x0000000F".to_string(),
+                    amount,
+                })
+            }
+            "request_item" => {
+                let item_id = call
+                    .arguments
+                    .get("item_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("0x0000000F")
+                    .to_string();
+                let amount = call.arguments.get("count").and_then(|v| v.as_i64()).unwrap_or(1).max(1) as i32;
+                let prompt = call
+                    .arguments
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("{} asks for {}x {}. Give item?", npc.name, amount, item_id));
+                Ok(GameCommand::RequestPlayerConsent {
+                    request_id: call.id.clone(),
+                    npc_id: npc.id.clone(),
+                    npc_name: npc.name.clone(),
+                    prompt,
+                    item_form_id: item_id,
+                    amount,
+                })
+            }
+            "send_async_message" => {
+                let subject = call
+                    .arguments
+                    .get("subject")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("A Message")
+                    .to_string();
+                let body = call
+                    .arguments
+                    .get("body")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                Ok(GameCommand::SpawnCourierNote {
+                    request_id: Some(call.id.clone()),
+                    quest_id: format!("ai_msg_{}", call.id),
+                    sender: npc.name.clone(),
+                    title: subject,
+                    body,
+                    target_location_id: _scene.location_id.clone(),
+                })
+            }
+            "look_at" => {
+                let target_actor_id = call
+                    .arguments
+                    .get("target_actor_id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let angle_offset_deg = call
+                    .arguments
+                    .get("angle_offset_deg")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0) as f32;
+                Ok(GameCommand::LookAt {
+                    request_id: call.id.clone(),
+                    npc_id: npc.id.clone(),
+                    target_actor_id,
+                    angle_offset_deg,
+                })
+            }
+            _ => Ok(GameCommand::ExecuteWorldAction {
+                request_id: call.id.clone(),
+                npc_id: npc.id.clone(),
+                tool_name: call.name.clone(),
+                args: call.arguments.clone(),
+            }),
+        }
     }
 }
 
@@ -248,5 +421,104 @@ mod tests {
             )
             .await;
         assert!(forbidden.is_err());
+    }
+
+    #[tokio::test]
+    async fn translates_live_skyrim_execution_mcp_tools() {
+        let tools = vec![
+            "give_currency".into(),
+            "request_currency".into(),
+            "send_async_message".into(),
+            "look_at".into(),
+            "perceive_surroundings".into(),
+            "start_template_quest".into(),
+        ];
+        let mcp = PortableWorldMcpAdapter::new(tools.clone());
+        let mut npc = test_npc();
+        npc.capabilities = tools;
+        let scene = test_scene();
+
+        let cmd_gold = mcp
+            .validate_and_translate(
+                &npc,
+                &scene,
+                &ToolCall {
+                    id: "c1".into(),
+                    name: "give_currency".into(),
+                    arguments: serde_json::json!({ "amount": 75 }),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            cmd_gold,
+            GameCommand::TransferCurrency { amount: 75, ref direction, .. } if direction == "npc_to_player"
+        ));
+
+        let cmd_consent = mcp
+            .validate_and_translate(
+                &npc,
+                &scene,
+                &ToolCall {
+                    id: "c2".into(),
+                    name: "request_currency".into(),
+                    arguments: serde_json::json!({ "amount": 40 }),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            cmd_consent,
+            GameCommand::RequestPlayerConsent { amount: 40, .. }
+        ));
+
+        let cmd_courier = mcp
+            .validate_and_translate(
+                &npc,
+                &scene,
+                &ToolCall {
+                    id: "c3".into(),
+                    name: "send_async_message".into(),
+                    arguments: serde_json::json!({ "subject": "Urgent", "body": "Meet me." }),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(cmd_courier, GameCommand::SpawnCourierNote { .. }));
+
+        let cmd_look = mcp
+            .validate_and_translate(
+                &npc,
+                &scene,
+                &ToolCall {
+                    id: "c4".into(),
+                    name: "look_at".into(),
+                    arguments: serde_json::json!({ "target_actor_id": "player" }),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(cmd_look, GameCommand::LookAt { .. }));
+
+        let cmd_quest = mcp
+            .validate_and_translate(
+                &npc,
+                &scene,
+                &ToolCall {
+                    id: "c5".into(),
+                    name: "start_template_quest".into(),
+                    arguments: serde_json::json!({
+                        "title": "Hunt Bandit",
+                        "reward_gold": 150,
+                        "template": { "kind": "kill_target", "target_base_form_id": "0x00039D5E", "target_name": "Bandit" }
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            cmd_quest,
+            GameCommand::ExecuteWorldAction { ref tool_name, .. } if tool_name == "start_template_quest"
+        ));
     }
 }

@@ -166,6 +166,10 @@ bool GameCommandExecutor::DispatchCommandJson(const std::string& json) {
         ExecuteRequestPlayerConsent(json);
         return true;
     }
+    if (json.find("\"type\":\"look_at\"") != std::string::npos) {
+        ExecuteLookAt(json);
+        return true;
+    }
     return false;
 }
 
@@ -722,6 +726,58 @@ void GameCommandExecutor::ExecuteRequestPlayerConsent(const std::string& json) {
             true,
             "Queued native MessageBoxMenu consent dialog",
             "{\"queue_size\":" + std::to_string(qSize) + ",\"item_form_id\":\"" + EscapeJsonVal(itemFormHex) + "\",\"amount\":" + std::to_string(amount) + "}"
+        );
+    });
+}
+
+void GameCommandExecutor::ExecuteLookAt(const std::string& json) {
+    std::string reqId = ExtractJsonString(json, "request_id");
+    std::string npcId = ExtractJsonString(json, "npc_id");
+    std::string targetActorId = ExtractJsonString(json, "target_actor_id");
+    float angleOffsetDeg = static_cast<float>(ExtractJsonNumber(json, "angle_offset_deg", 0.0));
+
+    auto* taskIfc = SKSE::GetTaskInterface();
+    if (!taskIfc) {
+        SidecarClient::GetSingleton()->SendCommandAck(
+            reqId, "look_at", false, "SKSE TaskInterface unavailable", "{}");
+        return;
+    }
+
+    taskIfc->AddTask([reqId, npcId, targetActorId, angleOffsetDeg]() {
+        RE::FormID npcFid = ParseHexFormId(npcId);
+        auto* npcForm = npcFid ? RE::TESForm::LookupByID(npcFid) : nullptr;
+        auto* npc = npcForm ? npcForm->As<RE::Actor>() : nullptr;
+        if (!npc) {
+            SidecarClient::GetSingleton()->SendCommandAck(
+                reqId, "look_at", false, "NPC actor not found: " + npcId, "{}");
+            return;
+        }
+
+        float newYaw = npc->GetAngleZ();
+        if (!targetActorId.empty()) {
+            if (auto* target = ResolveActorByIdOrPlayer(targetActorId)) {
+                const auto npcPos = npc->GetPosition();
+                const auto tgtPos = target->GetPosition();
+                const float dx = tgtPos.x - npcPos.x;
+                const float dy = tgtPos.y - npcPos.y;
+                if (dx * dx + dy * dy > 1.0f) {
+                    newYaw = std::atan2(dx, dy);
+                }
+            }
+        } else {
+            newYaw += angleOffsetDeg * (3.14159265f / 180.0f);
+        }
+
+        npc->SetAngle(RE::NiPoint3{ 0.0f, 0.0f, newYaw });
+        std::ostringstream data;
+        data << "{\"npc_id\":\"" << EscapeJsonVal(npcId) << "\",\"yaw_rad\":" << newYaw << "}";
+        WriteExecLog("LookAt ok: npc=" + npcId + " yaw_rad=" + std::to_string(newYaw));
+        SidecarClient::GetSingleton()->SendCommandAck(
+            reqId,
+            "look_at",
+            true,
+            "Turned " + npcId + " to yaw " + std::to_string(newYaw) + " rad",
+            data.str()
         );
     });
 }

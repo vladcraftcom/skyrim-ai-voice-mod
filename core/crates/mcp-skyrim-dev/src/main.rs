@@ -287,6 +287,20 @@ fn tool_definitions() -> Value {
                 "name": "skyrim_list_template_quests",
                 "description": "List active and completed template quests in the sidecar QuestTemplateEngine.",
                 "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "skyrim_look_at",
+                "description": "Physically turn an NPC toward a target actor ('player' or FormID hex) or relative yaw angle via TESObjectREFR::SetAngle.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["npc_id"],
+                    "properties": {
+                        "npc_id": { "type": "string", "description": "NPC FormID hex to turn (e.g. 0x0001A66A Amren)." },
+                        "target_actor_id": { "type": "string", "description": "Target actor FormID hex or 'player'." },
+                        "angle_offset_deg": { "type": "number", "description": "Relative yaw offset in degrees if target_actor_id is omitted." },
+                        "timeout_ms": { "type": "integer", "description": "Ack timeout in ms (default 6000)." }
+                    }
+                }
             }
         ]
     })
@@ -644,6 +658,36 @@ async fn call_tool(name: &str, args: &Value, http: &reqwest::Client) -> Value {
             {
                 Ok(resp) => resp.json::<Value>().await.unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })),
                 Err(e) => json!({ "ok": false, "error": format!("sidecar GET failed: {e}") }),
+            }
+        }
+        "skyrim_look_at" => {
+            let Some(npc_id) = args.get("npc_id").and_then(|v| v.as_str()) else {
+                return json!({ "ok": false, "error": "missing npc_id" });
+            };
+            let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(6000);
+            let request_id = format!("req_{}", Uuid::new_v4().simple());
+            let body = json!({
+                "command": {
+                    "type": "look_at",
+                    "payload": {
+                        "request_id": request_id,
+                        "npc_id": npc_id,
+                        "target_actor_id": args.get("target_actor_id").and_then(|v| v.as_str()),
+                        "angle_offset_deg": args.get("angle_offset_deg").and_then(|v| v.as_f64()).unwrap_or(0.0)
+                    }
+                },
+                "wait_request_id": request_id,
+                "timeout_ms": timeout_ms
+            });
+            match http
+                .post(format!("{}/api/dev/command", sidecar_base_url()))
+                .json(&body)
+                .timeout(std::time::Duration::from_millis(timeout_ms + 3000))
+                .send()
+                .await
+            {
+                Ok(resp) => resp.json::<Value>().await.unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })),
+                Err(e) => json!({ "ok": false, "error": format!("sidecar POST failed: {e}") }),
             }
         }
         other => json!({ "ok": false, "error": format!("unknown tool: {other}") }),

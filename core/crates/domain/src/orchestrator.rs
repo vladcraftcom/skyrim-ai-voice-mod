@@ -1,20 +1,27 @@
+use crate::dialogue_fsm::{DialoguePhase, DialogueStateMachine};
 use crate::error::{DomainError, DomainResult};
 use crate::memory::{
-    GatekeeperOutcome, MemoryExtractionInput, MemoryExtractorPort, MemoryGatekeeper,
-    RuleBasedMemoryExtractor,
+    GatekeeperOutcome, MAX_TURN_RELATIONSHIP_DELTA, MemoryExtractionInput, MemoryExtractorPort,
+    MemoryGatekeeper, RuleBasedMemoryExtractor,
 };
 use crate::model::{
     AclGrant, AclScope, CommitId, EntityId, GraphDelta, GraphNode, MemorySummary, NodeKind,
-    NpcProfile, QuestDelivery, RelationshipDelta, SceneContext, SubgraphView, WorldEvent,
+    NpcProfile, QuestDelivery, RelationshipDelta, RelationshipTier, SceneContext, SubgraphView,
+    WorldEvent,
 };
 use crate::perception::{LivePerceptionStore, NpcLiveAwareness};
 use crate::ports::{
-    DebugCallbackPort, KnowledgeGraphPort, LLMPort, LlmRequest, NoopDebugCallback,
-    PropagationPolicyPort, SimulatedOutcome, SimulationPolicyPort, TTSPort, ToolDefinition,
-    VisionPort, WorldActionMCPPort,
+    DebugCallbackPort, KnowledgeGraphPort, LLMPort, LlmMessage, LlmRequest, NoopDebugCallback,
+    PropagationPolicyPort, SimulatedOutcome, SimulationPolicyPort, TTSPort, ToolCall,
+    ToolDefinition, ToolKind, VisionPort, WorldActionMCPPort,
 };
 use crate::protocol::{GameCommand, InputMode};
+use crate::scheduler::{
+    CallbackClockMode, CallbackGuards, NpcCallbackScheduler, ScheduleCallbackRequest,
+    ScheduledCallback, current_wall_ms,
+};
 use crate::simulation::{DefaultWorldSimulationEngine, run_gossip_tick};
+use crate::triggers::format_anomaly_tag;
 use crate::world_pack::WorldPack;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -88,6 +95,8 @@ pub struct AgentOrchestrator {
     vision: Option<Arc<dyn VisionPort>>,
     debug_cb: Arc<dyn DebugCallbackPort>,
     live_perception: Arc<LivePerceptionStore>,
+    dialogue_fsm: Arc<DialogueStateMachine>,
+    callback_scheduler: Arc<NpcCallbackScheduler>,
     prewarm_cache: RwLock<HashMap<EntityId, PrewarmedContext>>,
     summarize_every_turns: u32,
     turn_counters: RwLock<HashMap<EntityId, u32>>,
@@ -114,6 +123,8 @@ impl AgentOrchestrator {
             vision: None,
             debug_cb: Arc::new(NoopDebugCallback),
             live_perception: Arc::new(LivePerceptionStore::default()),
+            dialogue_fsm: Arc::new(DialogueStateMachine::new()),
+            callback_scheduler: Arc::new(NpcCallbackScheduler::default()),
             prewarm_cache: RwLock::new(HashMap::new()),
             summarize_every_turns: 4,
             turn_counters: RwLock::new(HashMap::new()),
@@ -147,6 +158,14 @@ impl AgentOrchestrator {
 
     pub fn live_perception(&self) -> Arc<LivePerceptionStore> {
         self.live_perception.clone()
+    }
+
+    pub fn dialogue_fsm(&self) -> Arc<DialogueStateMachine> {
+        self.dialogue_fsm.clone()
+    }
+
+    pub fn callback_scheduler(&self) -> Arc<NpcCallbackScheduler> {
+        self.callback_scheduler.clone()
     }
 
     pub fn with_summarize_every_turns(mut self, turns: u32) -> Self {
@@ -363,6 +382,57 @@ impl AgentOrchestrator {
             }));
         }
 
+        // Tier-1 Zero-LLM deterministic relationship machinery (journal#159):
+        // Living witnesses (INV-1, INV-4) automatically shift their directed relationship
+        // toward `event.actor_id` on physical world events.
+        let deterministic_delta: Option<f32> = match event.event_kind.as_str() {
+            "combat_hit" => Some(-10.0),
+            "theft" => Some(-12.0),
+            "actor_death" | "actor_killed" | "murder" => Some(-25.0),
+            "transfer_currency" | "gift_given" => Some(5.0),
+            _ => None,
+        };
+        let mut world_rel_callbacks = Vec::new();
+        if let Some(delta) = deterministic_delta {
+            let target_id = if event.actor_id.trim().is_empty() {
+                "player".to_string()
+            } else {
+                event.actor_id.clone()
+            };
+            for witness in &event.witnesses {
+                if witness == &target_id {
+                    continue;
+                }
+                // INV-4: dead witnesses do not update relationships.
+                if let Ok(Some(w_npc)) = self.kg.get_npc(commit_id, witness).await
+                    && w_npc.is_dead
+                {
+                    continue;
+                }
+                let old_score = self
+                    .kg
+                    .get_relationship(commit_id, witness, &target_id)
+                    .await
+                    .map(|e| e.score)
+                    .unwrap_or(0.0);
+                let new_score = (old_score + delta).clamp(-100.0, 100.0);
+                deltas.push(GraphDelta::AdjustDirectedRelationship {
+                    source_npc_id: witness.clone(),
+                    target_id: target_id.clone(),
+                    delta,
+                    reason: event.summary.clone(),
+                    game_time: event.game_time,
+                });
+                world_rel_callbacks.push((
+                    witness.clone(),
+                    target_id.clone(),
+                    old_score,
+                    new_score,
+                    RelationshipTier::from_score(new_score),
+                ));
+            }
+        }
+
         let next_commit = self
             .kg
             .append_commit(
@@ -373,6 +443,24 @@ impl AgentOrchestrator {
                 deltas,
             )
             .await?;
+
+        for (source, target, old_score, new_score, tier) in world_rel_callbacks {
+            self.debug_cb
+                .emit(
+                    "relationship:adjusted",
+                    serde_json::json!({
+                        "source": source,
+                        "target": target,
+                        "old_score": old_score,
+                        "new_score": new_score,
+                        "tier": tier.as_str(),
+                        "clamped": false,
+                        "via": "world_event",
+                        "event_kind": event.event_kind,
+                    }),
+                )
+                .await;
+        }
 
         Ok(next_commit)
     }
@@ -767,6 +855,8 @@ impl AgentOrchestrator {
                 ),
                 available_tools: vec![],
                 vision_context: None,
+                turn_messages: vec![],
+                state_augmentation: String::new(),
             })
             .await?;
 
@@ -784,6 +874,8 @@ impl AgentOrchestrator {
                 ),
                 available_tools: vec![],
                 vision_context: None,
+                turn_messages: vec![],
+                state_augmentation: String::new(),
             })
             .await?;
 
@@ -899,6 +991,516 @@ impl AgentOrchestrator {
         })
     }
 
+    /// Executes a read-only `ToolKind::Query` MCP tool (journal#160) before the NPC speaks,
+    /// returning its JSON observation string and emitting `mcp:query_executed`.
+    async fn execute_query_tool(
+        &self,
+        commit_id: &CommitId,
+        npc: &NpcProfile,
+        call: &ToolCall,
+    ) -> String {
+        let result_json = match call.name.as_str() {
+            "perceive_surroundings" => match self.live_perception.get_fresh(&npc.id) {
+                Some(obs) => {
+                    serde_json::to_string(&obs).unwrap_or_else(|_| "{}".to_string())
+                }
+                None => serde_json::json!({
+                    "status": "calm",
+                    "detail": "No unusual nearby activity or threats."
+                })
+                .to_string(),
+            },
+            "get_relationship" => {
+                let target = call
+                    .arguments
+                    .get("target")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("player");
+                match self.kg.get_relationship(commit_id, &npc.id, target).await {
+                    Ok(edge) => {
+                        self.debug_cb
+                            .emit(
+                                "relationship:queried",
+                                serde_json::json!({
+                                    "npc_id": npc.id,
+                                    "target_id": edge.target_id,
+                                    "target_name": edge.target_name,
+                                    "score": edge.score,
+                                    "tier": edge.tier.as_str(),
+                                }),
+                            )
+                            .await;
+                        serde_json::json!({
+                            "target_id": edge.target_id,
+                            "target_name": edge.target_name,
+                            "score": edge.score,
+                            "tier": edge.tier.as_str(),
+                            "reasons": edge.reasons,
+                        })
+                        .to_string()
+                    }
+                    Err(err) => serde_json::json!({
+                        "ok": false,
+                        "error": err.to_string()
+                    })
+                    .to_string(),
+                }
+            }
+            "list_callbacks" => {
+                let items = self.callback_scheduler.list_for_npc(&npc.id);
+                serde_json::json!({
+                    "npc_id": npc.id,
+                    "active_callbacks": items,
+                })
+                .to_string()
+            }
+            other => serde_json::json!({
+                "ok": false,
+                "error": format!("query tool '{other}' is not wired yet")
+            })
+            .to_string(),
+        };
+
+        self.debug_cb
+            .emit(
+                "mcp:query_executed",
+                serde_json::json!({
+                    "npc_id": npc.id,
+                    "tool": call.name,
+                    "args": call.arguments,
+                    "result_len": result_json.len(),
+                }),
+            )
+            .await;
+
+        result_json
+    }
+
+    /// Executes `adjust_relationship` natively in Domain Core with P-4 Gatekeeper clamping
+    /// (`[-MAX_TURN_RELATIONSHIP_DELTA, +MAX_TURN_RELATIONSHIP_DELTA]`, restricted strictly
+    /// to `source == npc.id`), emitting `relationship:adjusted` (journal#159).
+    async fn execute_adjust_relationship(
+        &self,
+        commit_id: &CommitId,
+        npc: &NpcProfile,
+        game_time: f64,
+        call: &ToolCall,
+    ) -> (Option<GraphDelta>, serde_json::Value) {
+        let target_arg = call
+            .arguments
+            .get("target")
+            .and_then(|v| v.as_str())
+            .unwrap_or("player");
+        let raw_delta = call
+            .arguments
+            .get("delta")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as f32;
+        let reason = call
+            .arguments
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Dialogue interaction")
+            .to_string();
+
+        let clamped_delta =
+            raw_delta.clamp(-MAX_TURN_RELATIONSHIP_DELTA, MAX_TURN_RELATIONSHIP_DELTA);
+        let was_clamped = (clamped_delta - raw_delta).abs() > f32::EPSILON;
+
+        let existing = self
+            .kg
+            .get_relationship(commit_id, &npc.id, target_arg)
+            .await
+            .ok();
+        let canonical_target = existing
+            .as_ref()
+            .map(|e| e.target_id.clone())
+            .unwrap_or_else(|| target_arg.to_string());
+        let old_score = existing.as_ref().map(|e| e.score).unwrap_or(0.0);
+        let new_score = (old_score + clamped_delta).clamp(-100.0, 100.0);
+        let new_tier = RelationshipTier::from_score(new_score);
+
+        self.debug_cb
+            .emit(
+                "relationship:adjusted",
+                serde_json::json!({
+                    "source": npc.id,
+                    "target": canonical_target,
+                    "old_score": old_score,
+                    "new_score": new_score,
+                    "tier": new_tier.as_str(),
+                    "clamped": was_clamped,
+                    "via": "mcp_tool",
+                    "reason": reason,
+                }),
+            )
+            .await;
+
+        let delta = GraphDelta::AdjustDirectedRelationship {
+            source_npc_id: npc.id.clone(),
+            target_id: canonical_target.clone(),
+            delta: clamped_delta,
+            reason,
+            game_time,
+        };
+        let obs = serde_json::json!({
+            "ok": true,
+            "target": canonical_target,
+            "old_score": old_score,
+            "new_score": new_score,
+            "tier": new_tier.as_str(),
+            "clamped": was_clamped,
+        });
+        (Some(delta), obs)
+    }
+
+    /// Executes `schedule_callback` natively in Domain Core (journal#158) and emits
+    /// `scheduler:callback_scheduled`.
+    async fn execute_schedule_callback(
+        &self,
+        commit_id: &CommitId,
+        npc: &NpcProfile,
+        game_time: f64,
+        call: &ToolCall,
+    ) -> serde_json::Value {
+        let label = call
+            .arguments
+            .get("label")
+            .and_then(|v| v.as_str())
+            .unwrap_or("reminder")
+            .to_string();
+        let delay_or_interval = call
+            .arguments
+            .get("delay_or_interval")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(300.0);
+        let clock_mode = match call
+            .arguments
+            .get("clock_mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("real_time_secs")
+        {
+            "game_time_hours" => CallbackClockMode::GameTimeHours,
+            _ => CallbackClockMode::RealTimeSecs,
+        };
+        let recurring = call
+            .arguments
+            .get("recurring")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let reason = call
+            .arguments
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Check in with the player")
+            .to_string();
+        let max_triggers = call
+            .arguments
+            .get("max_triggers")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(if recurring { 3 } else { 1 }) as u32;
+        let guards = CallbackGuards {
+            only_if_idle_secs: call
+                .arguments
+                .get("only_if_idle_secs")
+                .and_then(|v| v.as_u64()),
+            only_if_player_near_meters: call
+                .arguments
+                .get("only_if_player_near_meters")
+                .and_then(|v| v.as_f64())
+                .map(|v| v as f32),
+            only_if_not_in_combat: call
+                .arguments
+                .get("only_if_not_in_combat")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+        };
+
+        let req = ScheduleCallbackRequest {
+            npc_id: npc.id.clone(),
+            label,
+            clock_mode,
+            delay_or_interval,
+            recurring,
+            reason,
+            guards,
+            max_triggers,
+        };
+
+        match self
+            .callback_scheduler
+            .schedule(req, current_wall_ms(), game_time, commit_id)
+        {
+            Ok(cb) => {
+                self.debug_cb
+                    .emit(
+                        "scheduler:callback_scheduled",
+                        serde_json::to_value(&cb).unwrap_or_default(),
+                    )
+                    .await;
+                serde_json::json!({
+                    "ok": true,
+                    "callback": cb,
+                })
+            }
+            Err(err) => serde_json::json!({
+                "ok": false,
+                "error": err.to_string(),
+            }),
+        }
+    }
+
+    /// Executes `cancel_callback` natively in Domain Core (journal#158) and emits
+    /// `scheduler:callback_cancelled`.
+    async fn execute_cancel_callback(
+        &self,
+        npc: &NpcProfile,
+        call: &ToolCall,
+    ) -> serde_json::Value {
+        let needle = call
+            .arguments
+            .get("id_or_label")
+            .or_else(|| call.arguments.get("label"))
+            .or_else(|| call.arguments.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        match self.callback_scheduler.cancel(&npc.id, needle) {
+            Some(cb) => {
+                self.debug_cb
+                    .emit(
+                        "scheduler:callback_cancelled",
+                        serde_json::json!({
+                            "id": cb.id,
+                            "npc_id": cb.npc_id,
+                            "label": cb.label,
+                            "reason": "agent_cancelled",
+                        }),
+                    )
+                    .await;
+                serde_json::json!({
+                    "ok": true,
+                    "cancelled_id": cb.id,
+                    "label": cb.label,
+                })
+            }
+            None => serde_json::json!({
+                "ok": false,
+                "error": format!("no active callback matching '{needle}'"),
+            }),
+        }
+    }
+
+    /// Evaluates due scheduled callbacks at `(now_wall_ms, current_game_time)` using Zero-LLM
+    /// Layer-1 guards and `INV-4` death gating, waking the LLM ONLY for callbacks that pass all guards.
+    pub async fn tick_scheduler(
+        &self,
+        commit_id: &CommitId,
+        now_wall_ms: u64,
+        current_game_time: f64,
+    ) -> DomainResult<(CommitId, Vec<GameCommand>)> {
+        let is_player_dead = self.kg.is_player_dead(commit_id).await.unwrap_or(false);
+        let active = self.callback_scheduler.list_all();
+        let mut dead_npcs = HashSet::new();
+        for cb in &active {
+            if let Ok(Some(npc)) = self.kg.get_npc(commit_id, &cb.npc_id).await
+                && npc.is_dead
+            {
+                dead_npcs.insert(cb.npc_id.clone());
+            }
+        }
+
+        let tick = self.callback_scheduler.evaluate_due(
+            now_wall_ms,
+            current_game_time,
+            &self.live_perception,
+            is_player_dead,
+            &dead_npcs,
+        );
+
+        for cb in tick.cancelled_dead {
+            self.debug_cb
+                .emit(
+                    "scheduler:callback_cancelled",
+                    serde_json::json!({
+                        "id": cb.id,
+                        "npc_id": cb.npc_id,
+                        "label": cb.label,
+                        "reason": if is_player_dead { "player_dead" } else { "npc_dead" },
+                    }),
+                )
+                .await;
+        }
+
+        for (cb, guard_reason) in tick.skipped_guards {
+            self.debug_cb
+                .emit(
+                    "scheduler:callback_skipped_guard",
+                    serde_json::json!({
+                        "id": cb.id,
+                        "npc_id": cb.npc_id,
+                        "label": cb.label,
+                        "guard_reason": guard_reason,
+                    }),
+                )
+                .await;
+        }
+
+        let mut head = commit_id.clone();
+        let mut all_commands = Vec::new();
+        for cb in tick.fired {
+            self.debug_cb
+                .emit(
+                    "scheduler:callback_fired",
+                    serde_json::json!({
+                        "id": cb.id,
+                        "npc_id": cb.npc_id,
+                        "label": cb.label,
+                        "reason": cb.reason,
+                        "triggers_fired": cb.triggers_fired,
+                    }),
+                )
+                .await;
+            let outcome = self
+                .handle_proactive_callback(&head, &cb, current_game_time)
+                .await?;
+            head = outcome.new_commit_id;
+            all_commands.extend(outcome.commands);
+        }
+
+        Ok((head, all_commands))
+    }
+
+    /// Wakes an NPC agent in PASM `DialoguePhase::ProactiveCallback` when one of its own
+    /// scheduled callbacks fires and passes all Zero-LLM Layer-1 guards (journal#158).
+    pub async fn handle_proactive_callback(
+        &self,
+        commit_id: &CommitId,
+        cb: &ScheduledCallback,
+        current_game_time: f64,
+    ) -> DomainResult<TurnOutcome> {
+        let npc = self
+            .kg
+            .get_npc(commit_id, &cb.npc_id)
+            .await?
+            .ok_or_else(|| DomainError::EntityNotFound(cb.npc_id.clone()))?;
+        self.guard_alive_for_ai(commit_id, &npc, "proactive_callback")
+            .await?;
+
+        let live_obs = self.live_perception.get_fresh(&cb.npc_id);
+        let location_id = live_obs
+            .as_ref()
+            .map(|o| o.location_id.clone())
+            .unwrap_or_else(|| npc.current_location.clone());
+        let scene = SceneContext {
+            location_id,
+            weather: None,
+            game_time_hours: current_game_time,
+            player_activity: None,
+            npc_activity: live_obs.as_ref().and_then(|o| o.npc_activity.clone()),
+            nearby_npcs: live_obs
+                .as_ref()
+                .map(|o| o.nearby_living_npcs.clone())
+                .unwrap_or_default(),
+            nearby_items: vec![],
+        };
+
+        let knowledge = self
+            .kg
+            .query_for_npc(commit_id, &cb.npc_id, current_game_time)
+            .await?;
+        let eligible_tools = self.mcp.eligible_tools(&npc, &scene);
+        let anomaly_tag = live_obs.as_ref().and_then(format_anomaly_tag);
+
+        let (phase, state_augmentation) = self.dialogue_fsm.begin_proactive_callback(
+            &cb.npc_id,
+            &cb.reason,
+            anomaly_tag.as_deref(),
+        );
+        let fsm_snapshot = self.dialogue_fsm.state_for(&cb.npc_id);
+        self.debug_cb
+            .emit(
+                "dialogue:fsm_augmented",
+                serde_json::json!({
+                    "npc_id": npc.id,
+                    "step": 1,
+                    "phase": phase.as_str(),
+                    "turn_count": fsm_snapshot.turn_count,
+                    "augmentation_len": state_augmentation.len(),
+                }),
+            )
+            .await;
+
+        let req = LlmRequest {
+            npc: npc.clone(),
+            knowledge,
+            scene: scene.clone(),
+            user_message: format!(
+                "[SCHEDULED CALLBACK '{}' FIRED]: {}",
+                cb.label, cb.reason
+            ),
+            system_directives: "Initiate a brief, natural in-character remark based on your scheduled reminder.".into(),
+            available_tools: eligible_tools,
+            vision_context: None,
+            turn_messages: vec![],
+            state_augmentation,
+        };
+
+        let llm_resp = self.llm.generate(req).await?;
+        let reply_text = if llm_resp.reply_text.trim().is_empty() {
+            "...".to_string()
+        } else {
+            llm_resp.reply_text.trim().to_string()
+        };
+        self.dialogue_fsm.complete_turn(&cb.npc_id);
+
+        let voice_profile = self.tts.resolve_voice_profile(&npc);
+        let tts_res = self.tts.synthesize(&reply_text, &voice_profile).await?;
+        let commands = vec![GameCommand::NpcSpeak {
+            npc_id: npc.id.clone(),
+            text: reply_text.clone(),
+            audio_path: tts_res.audio_path,
+            duration_ms: tts_res.duration_ms,
+            voice_profile: Some(tts_res.voice_profile),
+        }];
+
+        let turn_id = format!("cb_turn_{}", Uuid::new_v4());
+        let deltas = vec![
+            GraphDelta::UpsertNode(GraphNode {
+                id: turn_id.clone(),
+                kind: NodeKind::Event,
+                label: "proactive_callback_turn".into(),
+                summary: format!("[Callback:{}] {}: {}", cb.label, npc.name, reply_text),
+                game_time: current_game_time,
+                metadata: HashMap::new(),
+            }),
+            GraphDelta::GrantAcl(AclGrant {
+                node_id: turn_id,
+                scope: AclScope::Npc(npc.id.clone()),
+                known_since_game_time: current_game_time,
+                certainty: 1.0,
+                distortion_note: None,
+            }),
+        ];
+        let next_commit = self
+            .kg
+            .append_commit(
+                commit_id,
+                current_game_time,
+                format!("Proactive callback '{}' for {}", cb.label, npc.name),
+                None,
+                deltas,
+            )
+            .await?;
+
+        Ok(TurnOutcome {
+            new_commit_id: next_commit,
+            npc_id: npc.id.clone(),
+            reply_text,
+            commands,
+            used_prewarm: false,
+        })
+    }
+
     /// Processes a player turn (spoken dialogue or freeform physical action narration).
     pub async fn handle_player_input(
         &self,
@@ -908,6 +1510,9 @@ impl AgentOrchestrator {
         mode: InputMode,
         scene: &SceneContext,
     ) -> DomainResult<TurnOutcome> {
+        self.callback_scheduler
+            .record_interaction(npc_id, current_wall_ms());
+
         // 1. Reuse pre-warmed context if commit_id matches, otherwise fetch live.
         let cached = self
             .prewarm_cache
@@ -976,61 +1581,433 @@ impl AgentOrchestrator {
             }
         };
 
-        // Note (P-5 / journal#98): Live sensory awareness is intentionally NOT force-injected
-        // into `system_directives` yet; it is stored in `LivePerceptionStore` and attached to
-        // `PrewarmedContext` while the AI consumption pattern (on-demand MCP tool vs. selective
-        // trigger vs. prompt block) is finalized with the user.
-        let request = LlmRequest {
-            npc: npc.clone(),
-            knowledge,
-            scene: scene.clone(),
-            user_message,
-            system_directives: mode_directive.to_string(),
-            available_tools: eligible_tools,
-            vision_context,
+        // Option B Layer 2 (journal#109): 0 extra LLM tokens in calm state;
+        // compact ~15-token `[LIVE: ...]` micro-tag ONLY during anomalous sensory states.
+        let anomaly_tag = self
+            .live_perception
+            .get_fresh(npc_id)
+            .and_then(|live_obs| format_anomaly_tag(&live_obs));
+
+        let mut system_directives = mode_directive.to_string();
+        if let Some(ref tag) = anomaly_tag {
+            system_directives.push(' ');
+            system_directives.push_str(tag);
+        }
+
+        // 4. Generalized Multi-Step PASM Communication Iteration + Bounded Agentic Tool Loop
+        //    ([Pre-Speech Query Tools] -> Speak -> [Post-Speech ActionDecision Tools])
+        //    (journal#146, journal#148, journal#150, journal#160, INV-3: zero text/regex parsing!).
+        const MAX_ITERATION_STEPS: usize = 4;
+        let (mut current_phase, mut state_augmentation) =
+            self.dialogue_fsm
+                .begin_turn(npc_id, anomaly_tag.as_deref(), None);
+
+        let tool_kinds: HashMap<String, ToolKind> = eligible_tools
+            .iter()
+            .map(|t| (t.name.clone(), t.kind))
+            .collect();
+        let action_tool_names: Vec<String> = eligible_tools
+            .iter()
+            .filter(|t| t.kind == ToolKind::Action)
+            .map(|t| t.name.clone())
+            .collect();
+
+        let is_query_tool = |name: &str| -> bool {
+            tool_kinds.get(name).copied() == Some(ToolKind::Query)
+                || matches!(
+                    name,
+                    "perceive_surroundings" | "get_relationship" | "list_callbacks"
+                )
         };
 
-        // 4. Call LLM Port.
-        let llm_resp = self.llm.generate(request).await?;
+        let mut turn_messages: Vec<LlmMessage> = Vec::new();
+        let mut commands: Vec<GameCommand> = Vec::new();
+        let mut directed_relationship_deltas: Vec<GraphDelta> = Vec::new();
+        let mut spoken_reply: Option<String> = None;
+        let mut executed_tool_keys: HashSet<String> = HashSet::new();
+        let mut executed_side_effect_tools: usize = 0;
+        let mut relationship_delta: Option<f32> = None;
+        let mut new_trait: Option<String> = None;
 
-        // 5. Validate & translate MCP world action tool calls into GameCommands.
-        let mut commands = Vec::new();
-        for call in &llm_resp.tool_calls {
-            match self.mcp.validate_and_translate(&npc, scene, call).await {
-                Ok(cmd) => {
-                    self.debug_cb
-                        .emit(
-                            "mcp:action_dispatched",
-                            serde_json::json!({
-                                "npc_id": npc.id,
-                                "tool": call.name,
-                                "args": call.arguments,
-                            }),
-                        )
-                        .await;
-                    commands.push(cmd);
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        npc_id = %npc.id,
-                        tool = %call.name,
-                        error = %err,
-                        "MCP action rejected by policy"
-                    );
-                }
+        for step in 1..=MAX_ITERATION_STEPS {
+            let fsm_snapshot = self.dialogue_fsm.state_for(npc_id);
+            self.debug_cb
+                .emit(
+                    "dialogue:fsm_augmented",
+                    serde_json::json!({
+                        "npc_id": npc.id,
+                        "step": step,
+                        "phase": current_phase.as_str(),
+                        "turn_count": fsm_snapshot.turn_count,
+                        "augmentation_len": state_augmentation.len(),
+                    }),
+                )
+                .await;
+
+            let request = LlmRequest {
+                npc: npc.clone(),
+                knowledge: knowledge.clone(),
+                scene: scene.clone(),
+                user_message: user_message.clone(),
+                system_directives: system_directives.clone(),
+                available_tools: eligible_tools.clone(),
+                vision_context: vision_context.clone(),
+                turn_messages: turn_messages.clone(),
+                state_augmentation: state_augmentation.clone(),
+            };
+
+            let llm_resp = self.llm.generate(request).await?;
+            if relationship_delta.is_none() {
+                relationship_delta = llm_resp.relationship_delta;
             }
+            if new_trait.is_none() {
+                new_trait = llm_resp.new_trait.clone();
+            }
+
+            let reply_trimmed = llm_resp.reply_text.trim();
+            let called_names: Vec<String> =
+                llm_resp.tool_calls.iter().map(|c| c.name.clone()).collect();
+
+            self.debug_cb
+                .emit(
+                    "dialogue:tool_loop_step",
+                    serde_json::json!({
+                        "npc_id": npc.id,
+                        "step": step,
+                        "phase": current_phase.as_str(),
+                        "has_reply": !reply_trimmed.is_empty(),
+                        "tool_calls": called_names,
+                    }),
+                )
+                .await;
+
+            // Post-speech PASM ActionDecision phase: we already have the NPC's spoken reply.
+            // Execute any side-effecting `ToolKind::Action` call(s) the model chose, or finish cleanly on NONE.
+            if current_phase == DialoguePhase::ActionDecision {
+                for call in &llm_resp.tool_calls {
+                    if is_query_tool(&call.name) {
+                        continue;
+                    }
+                    let dedup_key = format!("{}:{}", call.name, call.arguments);
+                    if !executed_tool_keys.insert(dedup_key) {
+                        continue;
+                    }
+                    if call.name == "adjust_relationship" {
+                        let (rel_delta, _) = self
+                            .execute_adjust_relationship(
+                                commit_id,
+                                &npc,
+                                scene.game_time_hours,
+                                call,
+                            )
+                            .await;
+                        if let Some(d) = rel_delta {
+                            directed_relationship_deltas.push(d);
+                        }
+                        self.debug_cb
+                            .emit(
+                                "mcp:action_dispatched",
+                                serde_json::json!({
+                                    "npc_id": npc.id,
+                                    "tool": call.name,
+                                    "args": call.arguments,
+                                }),
+                            )
+                            .await;
+                        continue;
+                    }
+                    if call.name == "schedule_callback" {
+                        let _ = self
+                            .execute_schedule_callback(
+                                commit_id,
+                                &npc,
+                                scene.game_time_hours,
+                                call,
+                            )
+                            .await;
+                        self.debug_cb
+                            .emit(
+                                "mcp:action_dispatched",
+                                serde_json::json!({
+                                    "npc_id": npc.id,
+                                    "tool": call.name,
+                                    "args": call.arguments,
+                                }),
+                            )
+                            .await;
+                        continue;
+                    }
+                    if call.name == "cancel_callback" {
+                        let _ = self.execute_cancel_callback(&npc, call).await;
+                        self.debug_cb
+                            .emit(
+                                "mcp:action_dispatched",
+                                serde_json::json!({
+                                    "npc_id": npc.id,
+                                    "tool": call.name,
+                                    "args": call.arguments,
+                                }),
+                            )
+                            .await;
+                        continue;
+                    }
+                    match self.mcp.validate_and_translate(&npc, scene, call).await {
+                        Ok(cmd) => {
+                            self.debug_cb
+                                .emit(
+                                    "mcp:action_dispatched",
+                                    serde_json::json!({
+                                        "npc_id": npc.id,
+                                        "tool": call.name,
+                                        "args": call.arguments,
+                                    }),
+                                )
+                                .await;
+                            commands.push(cmd);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                npc_id = %npc.id,
+                                tool = %call.name,
+                                error = %err,
+                                "MCP action rejected by policy in ActionDecision"
+                            );
+                        }
+                    }
+                }
+                break;
+            }
+
+            // Spoken / Observation phases: capture spoken reply if present.
+            if !reply_trimmed.is_empty()
+                && (spoken_reply.is_none() || current_phase == DialoguePhase::AwaitingToolObservation)
+            {
+                spoken_reply = Some(reply_trimmed.to_string());
+            }
+
+            if !llm_resp.tool_calls.is_empty() {
+                let mut tool_results: Vec<LlmMessage> = Vec::new();
+                let mut called_read_only = false;
+                let mut called_side_effect = false;
+
+                for call in &llm_resp.tool_calls {
+                    if is_query_tool(&call.name) {
+                        called_read_only = true;
+                        let obs_json = self.execute_query_tool(commit_id, &npc, call).await;
+                        tool_results.push(LlmMessage::Tool {
+                            tool_call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            content: obs_json,
+                        });
+                        continue;
+                    }
+
+                    let dedup_key = format!("{}:{}", call.name, call.arguments);
+                    if !executed_tool_keys.insert(dedup_key) {
+                        tool_results.push(LlmMessage::Tool {
+                            tool_call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            content: serde_json::json!({
+                                "ok": true,
+                                "status": "already_executed"
+                            })
+                            .to_string(),
+                        });
+                        continue;
+                    }
+
+                    if call.name == "adjust_relationship" {
+                        let (rel_delta, obs) = self
+                            .execute_adjust_relationship(
+                                commit_id,
+                                &npc,
+                                scene.game_time_hours,
+                                call,
+                            )
+                            .await;
+                        if let Some(d) = rel_delta {
+                            directed_relationship_deltas.push(d);
+                        }
+                        self.debug_cb
+                            .emit(
+                                "mcp:action_dispatched",
+                                serde_json::json!({
+                                    "npc_id": npc.id,
+                                    "tool": call.name,
+                                    "args": call.arguments,
+                                }),
+                            )
+                            .await;
+                        called_side_effect = true;
+                        executed_side_effect_tools += 1;
+                        tool_results.push(LlmMessage::Tool {
+                            tool_call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            content: obs.to_string(),
+                        });
+                        continue;
+                    }
+                    if call.name == "schedule_callback" {
+                        let obs = self
+                            .execute_schedule_callback(
+                                commit_id,
+                                &npc,
+                                scene.game_time_hours,
+                                call,
+                            )
+                            .await;
+                        self.debug_cb
+                            .emit(
+                                "mcp:action_dispatched",
+                                serde_json::json!({
+                                    "npc_id": npc.id,
+                                    "tool": call.name,
+                                    "args": call.arguments,
+                                }),
+                            )
+                            .await;
+                        called_side_effect = true;
+                        executed_side_effect_tools += 1;
+                        tool_results.push(LlmMessage::Tool {
+                            tool_call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            content: obs.to_string(),
+                        });
+                        continue;
+                    }
+                    if call.name == "cancel_callback" {
+                        let obs = self.execute_cancel_callback(&npc, call).await;
+                        self.debug_cb
+                            .emit(
+                                "mcp:action_dispatched",
+                                serde_json::json!({
+                                    "npc_id": npc.id,
+                                    "tool": call.name,
+                                    "args": call.arguments,
+                                }),
+                            )
+                            .await;
+                        called_side_effect = true;
+                        executed_side_effect_tools += 1;
+                        tool_results.push(LlmMessage::Tool {
+                            tool_call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            content: obs.to_string(),
+                        });
+                        continue;
+                    }
+
+                    match self.mcp.validate_and_translate(&npc, scene, call).await {
+                        Ok(cmd) => {
+                            self.debug_cb
+                                .emit(
+                                    "mcp:action_dispatched",
+                                    serde_json::json!({
+                                        "npc_id": npc.id,
+                                        "tool": call.name,
+                                        "args": call.arguments,
+                                    }),
+                                )
+                                .await;
+                            commands.push(cmd);
+                            called_side_effect = true;
+                            executed_side_effect_tools += 1;
+                            tool_results.push(LlmMessage::Tool {
+                                tool_call_id: call.id.clone(),
+                                name: call.name.clone(),
+                                content: serde_json::json!({
+                                    "ok": true,
+                                    "status": "dispatched"
+                                })
+                                .to_string(),
+                            });
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                npc_id = %npc.id,
+                                tool = %call.name,
+                                error = %err,
+                                "MCP action rejected by policy"
+                            );
+                            tool_results.push(LlmMessage::Tool {
+                                tool_call_id: call.id.clone(),
+                                name: call.name.clone(),
+                                content: serde_json::json!({
+                                    "ok": false,
+                                    "error": err.to_string()
+                                })
+                                .to_string(),
+                            });
+                        }
+                    }
+                }
+
+                turn_messages.push(LlmMessage::Assistant {
+                    content: if reply_trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(reply_trimmed.to_string())
+                    },
+                    tool_calls: llm_resp.tool_calls.clone(),
+                });
+                turn_messages.extend(tool_results);
+
+                // Loop if we still need a spoken reply OR if the model queried read-only perception.
+                if (spoken_reply.is_none() || called_read_only) && step < MAX_ITERATION_STEPS {
+                    let (next_phase, next_aug) =
+                        self.dialogue_fsm.enter_tool_observation(npc_id, &called_names);
+                    current_phase = next_phase;
+                    state_augmentation = next_aug;
+                    continue;
+                }
+
+                // Fast Path: spoken reply present + side-effect tool(s) already executed -> done!
+                if called_side_effect && spoken_reply.is_some() {
+                    break;
+                }
+                break;
+            }
+
+            // No tool calls emitted on this step.
+            if spoken_reply.is_some() {
+                // Generalized PASM Communication Iteration (journal#150, journal#160):
+                // transition to ActionDecision so the LLM can decide whether to invoke
+                // post-speech `ToolKind::Action` MCP tool(s) for what it just said.
+                if !action_tool_names.is_empty()
+                    && executed_side_effect_tools == 0
+                    && step < MAX_ITERATION_STEPS
+                {
+                    turn_messages.push(LlmMessage::Assistant {
+                        content: spoken_reply.clone(),
+                        tool_calls: vec![],
+                    });
+                    let (next_phase, next_aug) = self
+                        .dialogue_fsm
+                        .enter_action_decision(npc_id, &action_tool_names);
+                    current_phase = next_phase;
+                    state_augmentation = next_aug;
+                    continue;
+                }
+                break;
+            }
+
+            // Empty reply and no tool calls -> stop safely.
+            break;
         }
+
+        self.dialogue_fsm.complete_turn(npc_id);
+        let final_reply_text = spoken_reply.unwrap_or_else(|| "...".to_string());
 
         // 6. Synthesize TTS / text speak command.
         let voice_profile = self.tts.resolve_voice_profile(&npc);
         let tts_res = self
             .tts
-            .synthesize(&llm_resp.reply_text, &voice_profile)
+            .synthesize(&final_reply_text, &voice_profile)
             .await?;
 
         commands.push(GameCommand::NpcSpeak {
             npc_id: npc.id.clone(),
-            text: llm_resp.reply_text.clone(),
+            text: final_reply_text.clone(),
             audio_path: tts_res.audio_path,
             duration_ms: tts_res.duration_ms,
             voice_profile: Some(tts_res.voice_profile),
@@ -1046,7 +2023,7 @@ impl AgentOrchestrator {
                 InputMode::Speech => "dialogue_turn".to_string(),
                 InputMode::Interact => "interact_turn".to_string(),
             },
-            summary: format!("Player: {} | {}: {}", text, npc.name, llm_resp.reply_text),
+            summary: format!("Player: {} | {}: {}", text, npc.name, final_reply_text),
             game_time: scene.game_time_hours,
             metadata: HashMap::new(),
         };
@@ -1059,16 +2036,17 @@ impl AgentOrchestrator {
             distortion_note: None,
         }));
 
-        if let Some(delta) = llm_resp.relationship_delta
-            && (delta.abs() > f32::EPSILON || llm_resp.new_trait.is_some())
+        if let Some(delta) = relationship_delta
+            && (delta.abs() > f32::EPSILON || new_trait.is_some())
         {
             deltas.push(GraphDelta::UpdateRelationship(RelationshipDelta {
                 npc_id: npc.id.clone(),
                 delta,
-                add_trait: llm_resp.new_trait.clone(),
+                add_trait: new_trait.clone(),
                 reason: format!("Conversation at t={:.1}h", scene.game_time_hours),
             }));
         }
+        deltas.extend(directed_relationship_deltas);
 
         // Periodic memory summarization hook.
         let should_summarize = self
@@ -1116,7 +2094,7 @@ impl AgentOrchestrator {
 
         Ok(TurnOutcome {
             npc_id: npc.id,
-            reply_text: llm_resp.reply_text,
+            reply_text: final_reply_text,
             commands,
             new_commit_id,
             used_prewarm,

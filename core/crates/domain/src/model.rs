@@ -290,6 +290,82 @@ pub struct MemorySummary {
     pub turn_count: u32,
 }
 
+/// Discrete relationship tier derived from a directed relationship score (`-100..=+100`)
+/// (journal#159: Dynamic Directed Relationship Graph).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelationshipTier {
+    Hostile,
+    Distrustful,
+    Neutral,
+    Friendly,
+    Trusted,
+    Allied,
+}
+
+impl RelationshipTier {
+    pub fn from_score(score: f32) -> Self {
+        if score < -50.0 {
+            RelationshipTier::Hostile
+        } else if score < -15.0 {
+            RelationshipTier::Distrustful
+        } else if score <= 15.0 {
+            RelationshipTier::Neutral
+        } else if score <= 45.0 {
+            RelationshipTier::Friendly
+        } else if score <= 75.0 {
+            RelationshipTier::Trusted
+        } else {
+            RelationshipTier::Allied
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RelationshipTier::Hostile => "hostile",
+            RelationshipTier::Distrustful => "distrustful",
+            RelationshipTier::Neutral => "neutral",
+            RelationshipTier::Friendly => "friendly",
+            RelationshipTier::Trusted => "trusted",
+            RelationshipTier::Allied => "allied",
+        }
+    }
+}
+
+/// Directed relationship edge `(source_npc_id -> target_id)` in the Save-DAG Knowledge Graph
+/// (journal#159). `target_id` may be `"player"` or another NPC's `EntityId`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RelationshipEdge {
+    pub source_npc_id: EntityId,
+    pub target_id: EntityId,
+    pub target_name: String,
+    pub score: f32,
+    pub tier: RelationshipTier,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+    pub updated_game_time: f64,
+}
+
+/// Derives a deterministic initial relationship score from a `WorldPack::social_links` label.
+pub fn initial_score_from_social_relation(relation: &str) -> f32 {
+    let lower = relation.to_lowercase();
+    if lower.contains("enemy") || lower.contains("nemesis") || lower.contains("hated") {
+        -60.0
+    } else if lower.contains("rival") || lower.contains("distrust") || lower.contains("suspicious") {
+        -20.0
+    } else if lower.contains("spouse") || lower.contains("family") || lower.contains("sister")
+        || lower.contains("brother") || lower.contains("nephew") || lower.contains("kin")
+    {
+        55.0
+    } else if lower.contains("comrade") || lower.contains("friend") || lower.contains("ally") {
+        35.0
+    } else if lower.contains("neighbor") || lower.contains("subject") || lower.contains("thane") {
+        15.0
+    } else {
+        10.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RelationshipDelta {
     pub npc_id: EntityId,
@@ -333,6 +409,14 @@ pub enum GraphDelta {
         game_time: f64,
     },
     MarkPlayerDead {
+        game_time: f64,
+    },
+    /// Directed relationship adjustment (`source_npc_id -> target_id`) persisted in Save-DAG (journal#159).
+    AdjustDirectedRelationship {
+        source_npc_id: EntityId,
+        target_id: EntityId,
+        delta: f32,
+        reason: String,
         game_time: f64,
     },
 }

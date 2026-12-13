@@ -152,7 +152,54 @@ pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
         .route("/api/sim/quest_stage", post(sim_quest_stage_handler))
         .route("/api/sim/radiant_banter", post(sim_radiant_banter_handler))
         .route("/api/sim/gossip_tick", post(sim_gossip_tick_handler))
+        .route("/api/debug/scheduler", get(debug_scheduler_list_handler))
+        .route("/api/sim/tick-scheduler", post(sim_tick_scheduler_handler))
         .with_state(runtime)
+}
+
+#[derive(Deserialize, Default)]
+pub struct SimTickSchedulerRequest {
+    #[serde(default)]
+    pub now_wall_ms: Option<u64>,
+    #[serde(default)]
+    pub game_time_hours: Option<f64>,
+}
+
+async fn debug_scheduler_list_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
+    let callbacks = rt.orchestrator.callback_scheduler().list_all();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "active_count": callbacks.len(),
+            "callbacks": callbacks,
+        })),
+    )
+        .into_response()
+}
+
+async fn sim_tick_scheduler_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    payload: Option<Json<SimTickSchedulerRequest>>,
+) -> impl IntoResponse {
+    let req = payload.map(|Json(p)| p).unwrap_or_default();
+    match rt
+        .tick_scheduler(req.now_wall_ms, req.game_time_hours)
+        .await
+    {
+        Ok(commands) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "commands": commands,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn index_handler() -> Html<&'static str> {

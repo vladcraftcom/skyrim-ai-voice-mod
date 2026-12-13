@@ -4,8 +4,9 @@ use domain::{
     AclGrant, AclScope, CommitId, CommitRecord, DebugCallbackPort, DomainError, DomainResult,
     DynamicQuest, EDGE_LOCATED_IN, EDGE_ROAD, EntityId, EscalationKey, GraphDelta,
     GraphDistancePropagator, GraphEdge, GraphNode, KnowledgeGraphPort, NodeKind, NoopDebugCallback,
-    NpcProfile, PendingWorldAftermath, PropagationPolicyPort, ReputationSnapshot, SubgraphView,
-    WorldEvent, WorldPack, new_commit_id,
+    NpcProfile, PendingWorldAftermath, PropagationPolicyPort, RelationshipEdge, RelationshipTier,
+    ReputationSnapshot, SubgraphView, WorldEvent, WorldPack, initial_score_from_social_relation,
+    new_commit_id,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -31,6 +32,7 @@ struct MaterializedState {
     triggered_escalations: BTreeSet<EscalationKey>,
     dead_actors: HashSet<EntityId>,
     player_dead: bool,
+    relationships: BTreeMap<(EntityId, EntityId), RelationshipEdge>,
 }
 
 impl SqliteKnowledgeGraph {
@@ -315,7 +317,20 @@ impl SqliteKnowledgeGraph {
                     ]),
                 };
                 state.nodes.insert(npc.id.clone(), npc_node);
-                // Materialize Deep NPC Lore social_links as graph edges (journal#44).
+                // Materialize Deep NPC Lore social_links as graph edges (journal#44)
+                // and seed directed RelationshipEdges (journal#159).
+                state
+                    .relationships
+                    .entry((npc.id.clone(), "player".to_string()))
+                    .or_insert_with(|| RelationshipEdge {
+                        source_npc_id: npc.id.clone(),
+                        target_id: "player".to_string(),
+                        target_name: "Player".to_string(),
+                        score: npc.player_relationship.clamp(-100.0, 100.0),
+                        tier: RelationshipTier::from_score(npc.player_relationship),
+                        reasons: vec![],
+                        updated_game_time: 0.0,
+                    });
                 for (target_id, relation) in &npc.social_links {
                     let edge = GraphEdge {
                         from: npc.id.clone(),
@@ -326,6 +341,24 @@ impl SqliteKnowledgeGraph {
                     if !state.edges.contains(&edge) {
                         state.edges.push(edge);
                     }
+                    let seed_score = initial_score_from_social_relation(relation);
+                    let target_name = state
+                        .npcs
+                        .get(target_id)
+                        .map(|n| n.name.clone())
+                        .unwrap_or_else(|| target_id.clone());
+                    state
+                        .relationships
+                        .entry((npc.id.clone(), target_id.clone()))
+                        .or_insert_with(|| RelationshipEdge {
+                            source_npc_id: npc.id.clone(),
+                            target_id: target_id.clone(),
+                            target_name,
+                            score: seed_score,
+                            tier: RelationshipTier::from_score(seed_score),
+                            reasons: vec![relation.clone()],
+                            updated_game_time: 0.0,
+                        });
                 }
                 state.npcs.insert(npc.id.clone(), npc);
             }
@@ -367,6 +400,27 @@ impl SqliteKnowledgeGraph {
                         );
                         node.metadata
                             .insert("traits".to_string(), serde_json::json!(npc.traits));
+                    }
+                    let new_score = npc.player_relationship;
+                    let rel_entry = state
+                        .relationships
+                        .entry((r.npc_id.clone(), "player".to_string()))
+                        .or_insert_with(|| RelationshipEdge {
+                            source_npc_id: r.npc_id.clone(),
+                            target_id: "player".to_string(),
+                            target_name: "Player".to_string(),
+                            score: new_score,
+                            tier: RelationshipTier::from_score(new_score),
+                            reasons: vec![],
+                            updated_game_time: 0.0,
+                        });
+                    rel_entry.score = new_score;
+                    rel_entry.tier = RelationshipTier::from_score(new_score);
+                    if !r.reason.trim().is_empty() {
+                        rel_entry.reasons.push(r.reason);
+                        if rel_entry.reasons.len() > 8 {
+                            rel_entry.reasons.remove(0);
+                        }
                     }
                 }
             }
@@ -421,6 +475,57 @@ impl SqliteKnowledgeGraph {
             GraphDelta::MarkPlayerDead { .. } => {
                 state.player_dead = true;
             }
+            GraphDelta::AdjustDirectedRelationship {
+                source_npc_id,
+                target_id,
+                delta,
+                reason,
+                game_time,
+            } => {
+                let target_name = if target_id.eq_ignore_ascii_case("player") {
+                    "Player".to_string()
+                } else {
+                    state
+                        .npcs
+                        .get(&target_id)
+                        .map(|n| n.name.clone())
+                        .unwrap_or_else(|| target_id.clone())
+                };
+                let entry = state
+                    .relationships
+                    .entry((source_npc_id.clone(), target_id.clone()))
+                    .or_insert_with(|| RelationshipEdge {
+                        source_npc_id: source_npc_id.clone(),
+                        target_id: target_id.clone(),
+                        target_name: target_name.clone(),
+                        score: 0.0,
+                        tier: RelationshipTier::Neutral,
+                        reasons: vec![],
+                        updated_game_time: game_time,
+                    });
+                entry.target_name = target_name;
+                entry.score = (entry.score + delta).clamp(-100.0, 100.0);
+                entry.tier = RelationshipTier::from_score(entry.score);
+                entry.updated_game_time = game_time;
+                if !reason.trim().is_empty() {
+                    entry.reasons.push(reason);
+                    if entry.reasons.len() > 8 {
+                        entry.reasons.remove(0);
+                    }
+                }
+                let updated_score = entry.score;
+                if target_id == "player"
+                    && let Some(npc) = state.npcs.get_mut(&source_npc_id)
+                {
+                    npc.player_relationship = updated_score;
+                    if let Some(node) = state.nodes.get_mut(&source_npc_id) {
+                        node.metadata.insert(
+                            "relationship".to_string(),
+                            serde_json::json!(updated_score),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -439,6 +544,7 @@ impl SqliteKnowledgeGraph {
             GraphDelta::RecordEscalation(_) => "record_escalation",
             GraphDelta::MarkActorDead { .. } => "mark_actor_dead",
             GraphDelta::MarkPlayerDead { .. } => "mark_player_dead",
+            GraphDelta::AdjustDirectedRelationship { .. } => "adjust_directed_relationship",
         }
     }
 
@@ -1008,6 +1114,82 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
             .lock()
             .map_err(|e| DomainError::GraphError(e.to_string()))?;
         Ok(Self::materialize(&conn, commit_id)?.player_dead)
+    }
+
+    async fn get_relationship(
+        &self,
+        commit_id: &CommitId,
+        source_npc_id: &EntityId,
+        target_id_or_name: &str,
+    ) -> DomainResult<RelationshipEdge> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let state = Self::materialize(&conn, commit_id)?;
+        let query = target_id_or_name.trim();
+
+        let (canonical_id, canonical_name) = if query.eq_ignore_ascii_case("player")
+            || query.eq_ignore_ascii_case("dragonborn")
+            || query.is_empty()
+        {
+            ("player".to_string(), "Player".to_string())
+        } else if let Some(npc) = state.npcs.get(query) {
+            (npc.id.clone(), npc.name.clone())
+        } else if let Some(npc) = state
+            .npcs
+            .values()
+            .find(|n| n.name.eq_ignore_ascii_case(query) || n.id.eq_ignore_ascii_case(query))
+        {
+            (npc.id.clone(), npc.name.clone())
+        } else {
+            (query.to_string(), query.to_string())
+        };
+
+        if let Some(mut edge) = state
+            .relationships
+            .get(&(source_npc_id.clone(), canonical_id.clone()))
+            .cloned()
+        {
+            edge.target_name = canonical_name;
+            return Ok(edge);
+        }
+
+        Ok(RelationshipEdge {
+            source_npc_id: source_npc_id.clone(),
+            target_id: canonical_id,
+            target_name: canonical_name,
+            score: 0.0,
+            tier: RelationshipTier::Neutral,
+            reasons: vec![],
+            updated_game_time: 0.0,
+        })
+    }
+
+    async fn list_relationships_for_npc(
+        &self,
+        commit_id: &CommitId,
+        source_npc_id: &EntityId,
+    ) -> DomainResult<Vec<RelationshipEdge>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let state = Self::materialize(&conn, commit_id)?;
+        Ok(state
+            .relationships
+            .iter()
+            .filter(|((src, _), _)| src == source_npc_id)
+            .map(|(_, edge)| {
+                let mut e = edge.clone();
+                if e.target_id != "player"
+                    && let Some(npc) = state.npcs.get(&e.target_id)
+                {
+                    e.target_name = npc.name.clone();
+                }
+                e
+            })
+            .collect())
     }
 }
 
@@ -1754,5 +1936,82 @@ mod tests {
         // Save rollback to root (before death) cleanly revives / forgets death!
         kg.checkout(&root).await.unwrap();
         assert!(kg.get_npc(&root, &dyn_id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn m5_2_directed_relationship_graph_seeds_updates_and_rolls_back_on_save_checkout() {
+        let pack_json = include_str!("../../../../worlds/skyrim/world_pack.json");
+        let pack: WorldPack = serde_json::from_str(pack_json).unwrap();
+        let kg = SqliteKnowledgeGraph::in_memory()
+            .unwrap()
+            .with_world_pack(Arc::new(pack.clone()));
+
+        let root = kg.init_from_world_pack(&pack, 10.0).await.unwrap();
+
+        // Seeded NPC-to-NPC edge from WorldPack social_links (Ralof -> Alvor "village_neighbor")
+        let ralof_id: EntityId = "0x0002BF9E".into();
+        let alvor_edge = kg.get_relationship(&root, &ralof_id, "Alvor").await.unwrap();
+        assert_eq!(alvor_edge.target_id, "0x00013482");
+        assert_eq!(alvor_edge.target_name, "Alvor");
+        assert_eq!(alvor_edge.score, 15.0);
+        assert_eq!(alvor_edge.tier, RelationshipTier::Neutral);
+
+        // Save point before adjustment
+        let save_before = kg
+            .append_commit(
+                &root,
+                11.0,
+                "Save before relationship shift".into(),
+                Some("Save_BeforeRel".into()),
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        // Adjust both NPC->Player and NPC->NPC relationships
+        let after_adj = kg
+            .append_commit(
+                &save_before,
+                12.0,
+                "Relationship adjustments".into(),
+                None,
+                vec![
+                    GraphDelta::AdjustDirectedRelationship {
+                        source_npc_id: ralof_id.clone(),
+                        target_id: "player".into(),
+                        delta: 15.0,
+                        reason: "Helped defend Riverwood".into(),
+                        game_time: 12.0,
+                    },
+                    GraphDelta::AdjustDirectedRelationship {
+                        source_npc_id: ralof_id.clone(),
+                        target_id: "0x00013482".into(),
+                        delta: 20.0,
+                        reason: "Shared mead at Sleeping Giant".into(),
+                        game_time: 12.0,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        let p_edge = kg.get_relationship(&after_adj, &ralof_id, "player").await.unwrap();
+        assert_eq!(p_edge.score, 30.0); // 15.0 seeded + 15.0
+        assert_eq!(p_edge.tier, RelationshipTier::Friendly);
+        assert_eq!(
+            kg.get_npc(&after_adj, &ralof_id).await.unwrap().unwrap().player_relationship,
+            30.0
+        );
+
+        let a_edge2 = kg.get_relationship(&after_adj, &ralof_id, "Alvor").await.unwrap();
+        assert_eq!(a_edge2.score, 35.0);
+        assert_eq!(a_edge2.tier, RelationshipTier::Friendly);
+
+        // Checkout earlier save -> both relationships roll back cleanly!
+        kg.checkout(&save_before).await.unwrap();
+        let rolled_p = kg.get_relationship(&save_before, &ralof_id, "player").await.unwrap();
+        assert_eq!(rolled_p.score, 15.0);
+        let rolled_a = kg.get_relationship(&save_before, &ralof_id, "Alvor").await.unwrap();
+        assert_eq!(rolled_a.score, 15.0);
     }
 }

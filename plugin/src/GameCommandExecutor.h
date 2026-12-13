@@ -23,4 +23,5 @@ private:
     void ExecuteSpawnCourierNote(const std::string& json);
     void ExecuteTransferCurrency(const std::string& json);
     void ExecuteRequestPlayerConsent(const std::string& json);
+    void ExecuteLookAt(const std::string& json);
 };

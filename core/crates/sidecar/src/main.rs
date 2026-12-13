@@ -31,8 +31,38 @@ fn resolve_world_pack_path() -> PathBuf {
     PathBuf::from("worlds/skyrim/world_pack.json")
 }
 
+fn load_dotenv_if_present() {
+    let candidates = [
+        PathBuf::from(".env"),
+        PathBuf::from("../.env"),
+        PathBuf::from("../../.env"),
+    ];
+    for p in candidates {
+        if let Ok(content) = std::fs::read_to_string(&p) {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if let Some((k, v)) = trimmed.split_once('=') {
+                    let key = k.trim();
+                    let val = v.trim().trim_matches('"');
+                    if std::env::var_os(key).is_none() {
+                        // SAFETY: called once at process startup before spawning worker threads.
+                        unsafe {
+                            std::env::set_var(key, val);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    load_dotenv_if_present();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

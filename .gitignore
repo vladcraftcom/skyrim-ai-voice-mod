@@ -53,3 +53,7 @@ tools/AddressLibrary_v13/
 tools/skse64_2_03_01/
 tools/extraced/
 plugin/build/
+
+# Secrets & local environment config
+.env
+.env.*

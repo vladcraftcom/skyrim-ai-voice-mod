@@ -202,7 +202,7 @@ mod tests {
         let cmds = sim.dispatched_commands();
         assert!(cmds.iter().any(|c| matches!(
             c,
-            GameCommand::ExecuteWorldAction { tool_name, .. } if tool_name == "give_currency"
+            GameCommand::TransferCurrency { direction, .. } if direction == "npc_to_player"
         )));
         assert!(cmds
             .iter()

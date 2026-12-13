@@ -237,6 +237,17 @@ pub enum GameCommand {
         item_form_id: String,
         amount: i32,
     },
+    /// Physically turns an NPC toward a target actor or relative yaw offset (`TESObjectREFR::SetAngle`, M4A-2 / journal#109).
+    LookAt {
+        request_id: String,
+        npc_id: EntityId,
+        /// Target actor FormID hex or "player" (optional if angle_offset_deg is used).
+        #[serde(default)]
+        target_actor_id: Option<String>,
+        /// Relative yaw offset in degrees (used when target_actor_id is None).
+        #[serde(default)]
+        angle_offset_deg: f32,
+    },
 }
 
 fn default_transfer_direction() -> String {

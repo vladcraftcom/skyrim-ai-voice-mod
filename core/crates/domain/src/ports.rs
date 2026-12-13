@@ -1,8 +1,8 @@
 use crate::error::DomainResult;
 use crate::model::{
     AclGrant, CommitId, CommitRecord, DynamicQuest, EntityId, EscalationKey, GraphDelta, GraphEdge,
-    NpcProfile, PendingWorldAftermath, ReputationSnapshot, SceneContext, SubgraphView,
-    VoiceProfile, WorldEvent,
+    NpcProfile, PendingWorldAftermath, RelationshipEdge, ReputationSnapshot, SceneContext,
+    SubgraphView, VoiceProfile, WorldEvent,
 };
 use crate::protocol::{GameCommand, GameEvent};
 use crate::world_pack::WorldPack;
@@ -10,11 +10,27 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+/// Classifies whether an MCP tool is a read-only pre-speech query or a side-effecting world action
+/// (journal#160: Generalized Multi-Step PASM Contract).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolKind {
+    /// Read-only query tool (e.g. `perceive_surroundings`, `get_relationship`, `list_callbacks`).
+    /// Callable BEFORE the NPC speaks; returns a `role: "tool"` observation and loops back to speech.
+    Query,
+    /// Side-effecting world/harness action (e.g. `give_currency`, `adjust_relationship`, `schedule_callback`).
+    /// Callable in `ActionDecision` (or fast-path) without text/regex parsing (INV-3).
+    #[default]
+    Action,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolDefinition {
     pub name: String,
     pub description: String,
     pub parameters_schema: serde_json::Value,
+    #[serde(default)]
+    pub kind: ToolKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -22,6 +38,30 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments: serde_json::Value,
+}
+
+/// Multi-turn message unit within a single PASM Communication Iteration
+/// (journal#146, journal#147, journal#150).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+pub enum LlmMessage {
+    System {
+        content: String,
+    },
+    User {
+        content: String,
+    },
+    Assistant {
+        #[serde(default)]
+        content: Option<String>,
+        #[serde(default)]
+        tool_calls: Vec<ToolCall>,
+    },
+    Tool {
+        tool_call_id: String,
+        name: String,
+        content: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -33,6 +73,13 @@ pub struct LlmRequest {
     pub system_directives: String,
     pub available_tools: Vec<ToolDefinition>,
     pub vision_context: Option<String>,
+    /// Multi-step turn transcript (assistant speech/tool_calls + `role: "tool"` observations)
+    /// carried across steps of a single PASM Communication Iteration. Empty on Step 1.
+    #[serde(default)]
+    pub turn_messages: Vec<LlmMessage>,
+    /// Fresh PASM State-Based Prompt Augmentation injected on EVERY LLM call.
+    #[serde(default)]
+    pub state_augmentation: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -121,6 +168,22 @@ pub trait KnowledgeGraphPort: Send + Sync {
 
     /// INV-4 (journal#91): Returns true if the player died on this DAG branch (until an earlier save is loaded).
     async fn is_player_dead(&self, commit_id: &CommitId) -> DomainResult<bool>;
+
+    /// Resolves the directed relationship edge `(source_npc_id -> target_id_or_name)` on `commit_id`
+    /// (supports `"player"`, exact NPC ID, or case-insensitive NPC name; journal#159).
+    async fn get_relationship(
+        &self,
+        commit_id: &CommitId,
+        source_npc_id: &EntityId,
+        target_id_or_name: &str,
+    ) -> DomainResult<RelationshipEdge>;
+
+    /// Lists all directed relationship edges originating from `source_npc_id` on `commit_id` (journal#159).
+    async fn list_relationships_for_npc(
+        &self,
+        commit_id: &CommitId,
+        source_npc_id: &EntityId,
+    ) -> DomainResult<Vec<RelationshipEdge>>;
 }
 
 /// Domain Policy Port: Calculates rumor propagation waves and read-time NPC visibility/reputation.

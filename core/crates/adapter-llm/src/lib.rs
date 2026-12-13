@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use domain::{DomainError, DomainResult, LLMPort, LlmRequest, LlmResponse, ToolCall};
+use domain::{DomainError, DomainResult, LLMPort, LlmMessage, LlmRequest, LlmResponse, ToolCall};
 use serde::{Deserialize, Serialize};
 
 /// OpenAI-compatible HTTP adapter (works with local llama.cpp server, Ollama, LM Studio, OpenRouter, OpenAI).
@@ -55,7 +55,28 @@ struct ChatCompletionRequest {
 #[derive(Serialize)]
 struct ChatMessage {
     role: String,
-    content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<Vec<OutboundToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+#[derive(Serialize)]
+struct OutboundToolCall {
+    id: String,
+    #[serde(rename = "type")]
+    kind: String,
+    function: OutboundToolCallFunction,
+}
+
+#[derive(Serialize)]
+struct OutboundToolCallFunction {
+    name: String,
+    arguments: String,
 }
 
 #[derive(Serialize)]
@@ -118,18 +139,97 @@ impl LLMPort for OpenAiCompatibleLlm {
             })
             .collect();
 
+        let mut messages = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: Some(system_prompt),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: Some(request.user_message.clone()),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+        ];
+
+        for msg in &request.turn_messages {
+            match msg {
+                LlmMessage::System { content } => messages.push(ChatMessage {
+                    role: "system".into(),
+                    content: Some(content.clone()),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                }),
+                LlmMessage::User { content } => messages.push(ChatMessage {
+                    role: "user".into(),
+                    content: Some(content.clone()),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                }),
+                LlmMessage::Assistant {
+                    content,
+                    tool_calls: assistant_tcs,
+                } => {
+                    let outbound_tcs = if assistant_tcs.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            assistant_tcs
+                                .iter()
+                                .map(|tc| OutboundToolCall {
+                                    id: tc.id.clone(),
+                                    kind: "function".into(),
+                                    function: OutboundToolCallFunction {
+                                        name: tc.name.clone(),
+                                        arguments: tc.arguments.to_string(),
+                                    },
+                                })
+                                .collect(),
+                        )
+                    };
+                    messages.push(ChatMessage {
+                        role: "assistant".into(),
+                        content: content.clone(),
+                        tool_calls: outbound_tcs,
+                        tool_call_id: None,
+                        name: None,
+                    });
+                }
+                LlmMessage::Tool {
+                    tool_call_id,
+                    name,
+                    content,
+                } => messages.push(ChatMessage {
+                    role: "tool".into(),
+                    content: Some(content.clone()),
+                    tool_calls: None,
+                    tool_call_id: Some(tool_call_id.clone()),
+                    name: Some(name.clone()),
+                }),
+            }
+        }
+
+        // PASM State-Based Prompt Augmentation (journal#146, journal#150):
+        // append fresh phase-specific instruction right before generation.
+        if !request.state_augmentation.trim().is_empty() {
+            messages.push(ChatMessage {
+                role: "system".into(),
+                content: Some(request.state_augmentation.clone()),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            });
+        }
+
         let body = ChatCompletionRequest {
             model: self.model.clone(),
-            messages: vec![
-                ChatMessage {
-                    role: "system".into(),
-                    content: system_prompt,
-                },
-                ChatMessage {
-                    role: "user".into(),
-                    content: request.user_message.clone(),
-                },
-            ],
+            messages,
             tools,
             temperature: 0.7,
         };
@@ -143,7 +243,7 @@ impl LLMPort for OpenAiCompatibleLlm {
         let resp = req_builder
             .send()
             .await
-            .map_err(|e| DomainError::LlmError(e.to_string()))?;
+            .map_err(|e| DomainError::LlmError(format!("{e:?}")))?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -189,6 +289,17 @@ pub struct MockLlmAdapter;
 #[async_trait]
 impl LLMPort for MockLlmAdapter {
     async fn generate(&self, request: LlmRequest) -> DomainResult<LlmResponse> {
+        // In PASM Step 2 (ActionDecision), MockLlmAdapter already emitted its deterministic
+        // tool calls on Step 1, so return NONE with no duplicate tool calls.
+        if request.state_augmentation.contains("ACTION_DECISION") {
+            return Ok(LlmResponse {
+                reply_text: "NONE".into(),
+                tool_calls: vec![],
+                relationship_delta: None,
+                new_trait: None,
+            });
+        }
+
         let lower = request.user_message.to_lowercase();
         let mut tool_calls = Vec::new();
 
@@ -335,6 +446,8 @@ mod tests {
             system_directives: "Stay in character".into(),
             available_tools: vec![],
             vision_context: None,
+            turn_messages: vec![],
+            state_augmentation: String::new(),
         };
 
         let out = llm.generate(req).await.unwrap();
@@ -342,6 +455,117 @@ mod tests {
         assert_eq!(out.tool_calls.len(), 1);
         assert_eq!(out.tool_calls[0].name, "give_currency");
         assert_eq!(out.tool_calls[0].arguments["amount"], 100);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn openai_compatible_adapter_serializes_turn_messages_and_pasm_augmentation() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16384];
+            let n = sock.read(&mut buf).await.unwrap();
+            let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+            let json_body = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+            let parsed_req: serde_json::Value = serde_json::from_str(json_body).unwrap();
+
+            let msgs = parsed_req["messages"].as_array().unwrap();
+            // system + user + assistant(tool_calls) + tool + trailing PASM system augmentation
+            assert_eq!(msgs.len(), 5);
+            assert_eq!(msgs[0]["role"], "system");
+            assert_eq!(msgs[1]["role"], "user");
+            assert_eq!(msgs[2]["role"], "assistant");
+            assert_eq!(msgs[2]["tool_calls"][0]["id"], "call_obs_1");
+            assert_eq!(msgs[2]["tool_calls"][0]["function"]["name"], "perceive_surroundings");
+            assert_eq!(msgs[3]["role"], "tool");
+            assert_eq!(msgs[3]["tool_call_id"], "call_obs_1");
+            assert_eq!(msgs[3]["name"], "perceive_surroundings");
+            assert_eq!(msgs[4]["role"], "system");
+            assert!(msgs[4]["content"].as_str().unwrap().contains("AWAITING_TOOL_OBSERVATION"));
+
+            let body = serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": "I see you holding that blade.",
+                        "tool_calls": []
+                    }
+                }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let llm = OpenAiCompatibleLlm::new(format!("http://{addr}/v1"), "gpt-4o-mini", Some("test".into()));
+        let req = LlmRequest {
+            npc: NpcProfile {
+                id: "ralof".into(),
+                name: "Ralof".into(),
+                race: "Nord".into(),
+                gender: "Male".into(),
+                current_location: "whiterun".into(),
+                factions: vec![],
+                traits: vec!["loyal".into()],
+                base_lore: "Stormcloak".into(),
+                player_relationship: 10.0,
+                capabilities: vec!["perceive_surroundings".into()],
+                voice_profile: None,
+                backstory: String::new(),
+                motivations: vec![],
+                values_and_taboos: vec![],
+                speech_style: String::new(),
+                social_links: vec![],
+                knowledge_boundaries: vec![],
+                quest_archetypes: vec![],
+                is_dead: false,
+            },
+            knowledge: SubgraphView {
+                commit_id: "c1".into(),
+                viewed_as_npc: Some("ralof".into()),
+                npc_profile: None,
+                nodes: vec![],
+                edges: vec![],
+                grants: vec![],
+                reputation: None,
+            },
+            scene: SceneContext {
+                location_id: "whiterun".into(),
+                weather: None,
+                game_time_hours: 10.0,
+                player_activity: None,
+                npc_activity: None,
+                nearby_npcs: vec![],
+                nearby_items: vec![],
+            },
+            user_message: "What do you see?".into(),
+            system_directives: "Stay in character".into(),
+            available_tools: vec![],
+            vision_context: None,
+            turn_messages: vec![
+                LlmMessage::Assistant {
+                    content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "call_obs_1".into(),
+                        name: "perceive_surroundings".into(),
+                        arguments: serde_json::json!({}),
+                    }],
+                },
+                LlmMessage::Tool {
+                    tool_call_id: "call_obs_1".into(),
+                    name: "perceive_surroundings".into(),
+                    content: "{\"player_weapon_drawn\":true}".into(),
+                },
+            ],
+            state_augmentation: "[PASM PHASE: AWAITING_TOOL_OBSERVATION | turn=1]".into(),
+        };
+
+        let out = llm.generate(req).await.unwrap();
+        assert_eq!(out.reply_text, "I see you holding that blade.");
         server.await.unwrap();
     }
 }

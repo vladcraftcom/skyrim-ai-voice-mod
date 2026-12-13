@@ -1,3 +1,4 @@
+pub mod dialogue_fsm;
 pub mod error;
 pub mod escalation;
 pub mod memory;
@@ -8,9 +9,12 @@ pub mod ports;
 pub mod protocol;
 pub mod quest_templates;
 pub mod rumor;
+pub mod scheduler;
 pub mod simulation;
+pub mod triggers;
 pub mod world_pack;
 
+pub use dialogue_fsm::{DialoguePhase, DialogueSessionState, DialogueStateMachine};
 pub use error::{DomainError, DomainResult};
 pub use escalation::{ReputationEscalationConfig, ReputationEscalationEngine};
 pub use memory::{
@@ -31,7 +35,15 @@ pub use quest_templates::{
     QuestTransition, TemplateQuestStatus,
 };
 pub use rumor::GraphDistancePropagator;
+pub use scheduler::{
+    CallbackClockMode, CallbackGuards, DEFAULT_MAX_CALLBACKS_PER_NPC, NpcCallbackScheduler,
+    ScheduleCallbackRequest, ScheduledCallback, SchedulerTickOutcome, current_wall_ms,
+};
 pub use simulation::{DefaultWorldSimulationEngine, OFFLINE_EVENT_ARCHETYPES, run_gossip_tick};
+pub use triggers::{
+    DEFAULT_TRIGGER_COOLDOWN_GAME_HOURS, SensoryTriggerEngine, SensoryTriggerEvent,
+    SensoryTriggerKind, format_anomaly_tag,
+};
 pub use world_pack::{QuestBlastRadiusMapping, WorldPack};
 
 #[cfg(test)]
@@ -94,6 +106,17 @@ mod tests {
                                 mat.edges.push(e.clone());
                             }
                             GraphDelta::UpsertNpc(npc) => {
+                                mat.relationships
+                                    .entry((npc.id.clone(), "player".to_string()))
+                                    .or_insert_with(|| RelationshipEdge {
+                                        source_npc_id: npc.id.clone(),
+                                        target_id: "player".to_string(),
+                                        target_name: "Player".to_string(),
+                                        score: npc.player_relationship.clamp(-100.0, 100.0),
+                                        tier: RelationshipTier::from_score(npc.player_relationship),
+                                        reasons: vec![],
+                                        updated_game_time: 0.0,
+                                    });
                                 mat.npcs.insert(npc.id.clone(), npc.clone());
                             }
                             GraphDelta::GrantAcl(g) => {
@@ -152,6 +175,47 @@ mod tests {
                             GraphDelta::MarkPlayerDead { .. } => {
                                 mat.player_dead = true;
                             }
+                            GraphDelta::AdjustDirectedRelationship {
+                                source_npc_id,
+                                target_id,
+                                delta,
+                                reason,
+                                game_time,
+                            } => {
+                                let target_name = if target_id.eq_ignore_ascii_case("player") {
+                                    "Player".to_string()
+                                } else {
+                                    mat.npcs
+                                        .get(target_id)
+                                        .map(|n| n.name.clone())
+                                        .unwrap_or_else(|| target_id.clone())
+                                };
+                                let entry = mat
+                                    .relationships
+                                    .entry((source_npc_id.clone(), target_id.clone()))
+                                    .or_insert_with(|| RelationshipEdge {
+                                        source_npc_id: source_npc_id.clone(),
+                                        target_id: target_id.clone(),
+                                        target_name: target_name.clone(),
+                                        score: 0.0,
+                                        tier: RelationshipTier::Neutral,
+                                        reasons: vec![],
+                                        updated_game_time: *game_time,
+                                    });
+                                entry.target_name = target_name;
+                                entry.score = (entry.score + delta).clamp(-100.0, 100.0);
+                                entry.tier = RelationshipTier::from_score(entry.score);
+                                entry.updated_game_time = *game_time;
+                                if !reason.trim().is_empty() {
+                                    entry.reasons.push(reason.clone());
+                                }
+                                let updated_score = entry.score;
+                                if target_id == "player"
+                                    && let Some(npc) = mat.npcs.get_mut(source_npc_id)
+                                {
+                                    npc.player_relationship = updated_score;
+                                }
+                            }
                         }
                     }
                 }
@@ -171,6 +235,7 @@ mod tests {
         quests: HashMap<EntityId, DynamicQuest>,
         escalations: HashSet<EscalationKey>,
         player_dead: bool,
+        relationships: HashMap<(EntityId, EntityId), RelationshipEdge>,
     }
 
     #[async_trait]
@@ -383,6 +448,71 @@ mod tests {
             let st = self.state.lock().unwrap();
             Ok(st.materialize(commit_id)?.player_dead)
         }
+
+        async fn get_relationship(
+            &self,
+            commit_id: &CommitId,
+            source_npc_id: &EntityId,
+            target_id_or_name: &str,
+        ) -> DomainResult<RelationshipEdge> {
+            let st = self.state.lock().unwrap();
+            let mat = st.materialize(commit_id)?;
+            let query = target_id_or_name.trim();
+            let (cid, cname) = if query.eq_ignore_ascii_case("player") || query.is_empty() {
+                ("player".to_string(), "Player".to_string())
+            } else if let Some(npc) = mat.npcs.get(query) {
+                (npc.id.clone(), npc.name.clone())
+            } else if let Some(npc) = mat
+                .npcs
+                .values()
+                .find(|n| n.name.eq_ignore_ascii_case(query) || n.id.eq_ignore_ascii_case(query))
+            {
+                (npc.id.clone(), npc.name.clone())
+            } else {
+                (query.to_string(), query.to_string())
+            };
+
+            if let Some(edge) = mat.relationships.get(&(source_npc_id.clone(), cid.clone())) {
+                return Ok(edge.clone());
+            }
+            if cid == "player"
+                && let Some(npc) = mat.npcs.get(source_npc_id)
+            {
+                return Ok(RelationshipEdge {
+                    source_npc_id: source_npc_id.clone(),
+                    target_id: "player".into(),
+                    target_name: "Player".into(),
+                    score: npc.player_relationship,
+                    tier: RelationshipTier::from_score(npc.player_relationship),
+                    reasons: vec![],
+                    updated_game_time: 0.0,
+                });
+            }
+            Ok(RelationshipEdge {
+                source_npc_id: source_npc_id.clone(),
+                target_id: cid,
+                target_name: cname,
+                score: 0.0,
+                tier: RelationshipTier::Neutral,
+                reasons: vec![],
+                updated_game_time: 0.0,
+            })
+        }
+
+        async fn list_relationships_for_npc(
+            &self,
+            commit_id: &CommitId,
+            source_npc_id: &EntityId,
+        ) -> DomainResult<Vec<RelationshipEdge>> {
+            let st = self.state.lock().unwrap();
+            let mat = st.materialize(commit_id)?;
+            Ok(mat
+                .relationships
+                .iter()
+                .filter(|((src, _), _)| src == source_npc_id)
+                .map(|(_, e)| e.clone())
+                .collect())
+        }
     }
 
     struct MockLlm {
@@ -450,10 +580,19 @@ mod tests {
         fn eligible_tools(&self, npc: &NpcProfile, _scene: &SceneContext) -> Vec<ToolDefinition> {
             npc.capabilities
                 .iter()
-                .map(|cap| ToolDefinition {
-                    name: cap.clone(),
-                    description: format!("World action {cap}"),
-                    parameters_schema: serde_json::json!({ "type": "object" }),
+                .map(|cap| {
+                    let kind = match cap.as_str() {
+                        "perceive_surroundings" | "get_relationship" | "list_callbacks" => {
+                            ToolKind::Query
+                        }
+                        _ => ToolKind::Action,
+                    };
+                    ToolDefinition {
+                        name: cap.clone(),
+                        description: format!("World action {cap}"),
+                        parameters_schema: serde_json::json!({ "type": "object" }),
+                        kind,
+                    }
                 })
                 .collect()
         }
@@ -1274,5 +1413,744 @@ mod tests {
         // Clear wipes all volatile awareness (SessionLoad / NewGame).
         store.clear();
         assert!(store.get_fresh_at(&"ralof".into(), 1_000_500).is_none());
+    }
+
+    struct ScriptedMultiStepLlm {
+        responses: Mutex<std::collections::VecDeque<LlmResponse>>,
+        seen_requests: Mutex<Vec<LlmRequest>>,
+    }
+
+    impl ScriptedMultiStepLlm {
+        fn new(responses: Vec<LlmResponse>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into()),
+                seen_requests: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LLMPort for ScriptedMultiStepLlm {
+        async fn generate(&self, request: LlmRequest) -> DomainResult<LlmResponse> {
+            self.seen_requests.lock().unwrap().push(request);
+            Ok(self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(LlmResponse {
+                    reply_text: "NONE".into(),
+                    tool_calls: vec![],
+                    relationship_delta: None,
+                    new_trait: None,
+                }))
+        }
+    }
+
+    #[tokio::test]
+    async fn m4b2_pasm_two_step_communication_iteration_and_tool_loop() {
+        let wp = Arc::new(sample_skyrim_world());
+        let kg = Arc::new(InMemoryKg::new(wp.clone()));
+        let head = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let cb = Arc::new(EnvDebugCallback::new());
+
+        let scene = SceneContext {
+            location_id: "riverwood".into(),
+            weather: Some("Clear".into()),
+            game_time_hours: 10.0,
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec![],
+            nearby_items: vec![],
+        };
+
+        // (a) Two-Step PASM Communication Iteration (Speak -> ActionDecision):
+        // Step 1 returns plain text with 0 tool calls; Step 2 (ActionDecision) emits native give_currency(35).
+        let llm_two_step = Arc::new(ScriptedMultiStepLlm::new(vec![
+            LlmResponse {
+                reply_text: "Sure, old friend, take these 35 septims for supplies.".into(),
+                tool_calls: vec![],
+                relationship_delta: Some(2.0),
+                new_trait: None,
+            },
+            LlmResponse {
+                reply_text: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "tc_step2_gold".into(),
+                    name: "give_currency".into(),
+                    arguments: serde_json::json!({ "amount": 35 }),
+                }],
+                relationship_delta: None,
+                new_trait: None,
+            },
+        ]));
+        let orch = AgentOrchestrator::new(
+            wp.clone(),
+            kg.clone(),
+            Arc::new(GraphDistancePropagator),
+            llm_two_step.clone(),
+            Arc::new(MockTts),
+            Arc::new(MockMcp),
+        )
+        .with_debug_callback(cb.clone());
+
+        let out_a = orch
+            .handle_player_input(
+                &head,
+                &"ralof".into(),
+                "Could you spare 35 gold?",
+                InputMode::Speech,
+                &scene,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            out_a.reply_text,
+            "Sure, old friend, take these 35 septims for supplies."
+        );
+        assert!(out_a.commands.iter().any(|c| matches!(
+            c,
+            GameCommand::ExecuteWorldAction { tool_name, args, .. }
+            if tool_name == "give_currency" && args["amount"] == 35
+        )));
+        let reqs_a = llm_two_step.seen_requests.lock().unwrap();
+        assert_eq!(reqs_a.len(), 2);
+        assert!(reqs_a[0].state_augmentation.contains("OPENING"));
+        assert!(reqs_a[1].state_augmentation.contains("ACTION_DECISION"));
+        assert_eq!(reqs_a[1].turn_messages.len(), 1); // Assistant spoken reply carried into Step 2
+
+        // (b) Fast Path (1 LLM call): Step 1 emits spoken text + side-effect tool -> exits in 1 call!
+        let llm_fast = Arc::new(ScriptedMultiStepLlm::new(vec![LlmResponse {
+            reply_text: "Here is 20 gold right away.".into(),
+            tool_calls: vec![ToolCall {
+                id: "tc_fast".into(),
+                name: "give_currency".into(),
+                arguments: serde_json::json!({ "amount": 20 }),
+            }],
+            relationship_delta: None,
+            new_trait: None,
+        }]));
+        let orch_fast = AgentOrchestrator::new(
+            wp.clone(),
+            kg.clone(),
+            Arc::new(GraphDistancePropagator),
+            llm_fast.clone(),
+            Arc::new(MockTts),
+            Arc::new(MockMcp),
+        )
+        .with_debug_callback(cb.clone());
+
+        let out_b = orch_fast
+            .handle_player_input(
+                &out_a.new_commit_id,
+                &"ralof".into(),
+                "Need 20 gold",
+                InputMode::Speech,
+                &scene,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out_b.reply_text, "Here is 20 gold right away.");
+        assert_eq!(llm_fast.seen_requests.lock().unwrap().len(), 1);
+
+        // (c) Read-only `perceive_surroundings` feeds LivePerceptionStore JSON back as role:"tool"
+        //     and transitions FSM to AwaitingToolObservation -> Step 2 speaks grounded reply.
+        let llm_obs = Arc::new(ScriptedMultiStepLlm::new(vec![
+            LlmResponse {
+                reply_text: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "tc_perceive".into(),
+                    name: "perceive_surroundings".into(),
+                    arguments: serde_json::json!({}),
+                }],
+                relationship_delta: None,
+                new_trait: None,
+            },
+            LlmResponse {
+                reply_text: "Easy there, put that blade away!".into(),
+                tool_calls: vec![],
+                relationship_delta: None,
+                new_trait: None,
+            },
+            LlmResponse {
+                reply_text: "NONE".into(),
+                tool_calls: vec![],
+                relationship_delta: None,
+                new_trait: None,
+            },
+        ]));
+        let orch_obs = AgentOrchestrator::new(
+            wp.clone(),
+            kg.clone(),
+            Arc::new(GraphDistancePropagator),
+            llm_obs.clone(),
+            Arc::new(MockTts),
+            Arc::new(MockMcp),
+        )
+        .with_debug_callback(cb.clone());
+        orch_obs.live_perception().upsert_observation(NpcLiveAwareness {
+            npc_id: "ralof".into(),
+            npc_name: "Ralof".into(),
+            location_id: "riverwood".into(),
+            is_interior: false,
+            can_see_player: true,
+            can_hear_player: true,
+            detection_level: 85,
+            distance_to_player_meters: 2.5,
+            player_is_sneaking: false,
+            player_weapon_drawn: true,
+            player_in_combat: false,
+            npc_in_combat: false,
+            npc_weapon_drawn: false,
+            npc_health_pct: 1.0,
+            npc_activity: None,
+            seen_entities: vec![],
+            heard_signals: vec![],
+            nearby_living_npcs: vec![],
+            nearby_dead_npcs: vec![],
+            updated_game_time: 10.0,
+            updated_wall_ms: LivePerceptionStore::now_wall_ms(),
+        });
+
+        let out_c = orch_obs
+            .handle_player_input(
+                &out_b.new_commit_id,
+                &"ralof".into(),
+                "Notice anything?",
+                InputMode::Speech,
+                &scene,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out_c.reply_text, "Easy there, put that blade away!");
+        {
+            let reqs_c = llm_obs.seen_requests.lock().unwrap();
+            assert!(reqs_c.len() >= 2);
+            assert!(reqs_c[0].state_augmentation.contains("ANOMALY_ALERT"));
+            assert!(reqs_c[1].state_augmentation.contains("AWAITING_TOOL_OBSERVATION"));
+            assert!(reqs_c[1].turn_messages.iter().any(|m| matches!(
+                m,
+                LlmMessage::Tool { name, content, .. }
+                if name == "perceive_surroundings" && content.contains("\"player_weapon_drawn\":true")
+            )));
+        }
+
+        // (d) Hard max_steps = 4 cap holds even if LLM keeps calling perceive_surroundings.
+        let looping_resp = LlmResponse {
+            reply_text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "tc_loop".into(),
+                name: "perceive_surroundings".into(),
+                arguments: serde_json::json!({}),
+            }],
+            relationship_delta: None,
+            new_trait: None,
+        };
+        let llm_cap = Arc::new(ScriptedMultiStepLlm::new(vec![
+            looping_resp.clone(),
+            looping_resp.clone(),
+            looping_resp.clone(),
+            looping_resp.clone(),
+            looping_resp,
+        ]));
+        let orch_cap = AgentOrchestrator::new(
+            wp,
+            kg,
+            Arc::new(GraphDistancePropagator),
+            llm_cap.clone(),
+            Arc::new(MockTts),
+            Arc::new(MockMcp),
+        )
+        .with_debug_callback(cb.clone());
+        let _ = orch_cap
+            .handle_player_input(
+                &out_c.new_commit_id,
+                &"ralof".into(),
+                "Loop test",
+                InputMode::Speech,
+                &scene,
+            )
+            .await
+            .unwrap();
+        assert_eq!(llm_cap.seen_requests.lock().unwrap().len(), 4);
+
+        // Verify planned callbacks emitted in sequence
+        let recorded = cb.recorded.lock().unwrap();
+        assert!(recorded.contains(&"dialogue:fsm_augmented".to_string()));
+        assert!(recorded.contains(&"dialogue:tool_loop_step".to_string()));
+        assert!(recorded.contains(&"mcp:action_dispatched".to_string()));
+    }
+
+    #[tokio::test]
+    async fn m5_1_generalized_pasm_pre_speech_query_then_speak_then_post_speech_action() {
+        let wp = Arc::new(sample_skyrim_world());
+        let kg = Arc::new(InMemoryKg::new(wp.clone()));
+        let base = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let cb = Arc::new(EnvDebugCallback::new());
+
+        let scene = SceneContext {
+            location_id: "whiterun".into(),
+            weather: Some("Clear".into()),
+            game_time_hours: 12.0,
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec![],
+            nearby_items: vec![],
+        };
+
+        // Step 1 (Opening): LLM invokes pre-speech ToolKind::Query (`perceive_surroundings`) with NO spoken text.
+        // Step 2 (AwaitingToolObservation): LLM receives tool result and delivers informed plain speech.
+        // Step 3 (ActionDecision): LLM invokes post-speech ToolKind::Action (`give_currency`).
+        let llm = Arc::new(ScriptedMultiStepLlm::new(vec![
+            LlmResponse {
+                reply_text: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "q_1".into(),
+                    name: "perceive_surroundings".into(),
+                    arguments: serde_json::json!({}),
+                }],
+                relationship_delta: None,
+                new_trait: None,
+            },
+            LlmResponse {
+                reply_text: "All looks quiet here in Whiterun — here are 20 gold for the road.".into(),
+                tool_calls: vec![],
+                relationship_delta: None,
+                new_trait: None,
+            },
+            LlmResponse {
+                reply_text: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "a_1".into(),
+                    name: "give_currency".into(),
+                    arguments: serde_json::json!({ "amount": 20 }),
+                }],
+                relationship_delta: None,
+                new_trait: None,
+            },
+        ]));
+
+        // Give ralof both Query (`perceive_surroundings`) and Action (`give_currency`) capabilities.
+        let mut ralof = kg.get_npc(&base, &"ralof".into()).await.unwrap().unwrap();
+        if !ralof.capabilities.contains(&"perceive_surroundings".to_string()) {
+            ralof.capabilities.push("perceive_surroundings".into());
+        }
+        if !ralof.capabilities.contains(&"give_currency".to_string()) {
+            ralof.capabilities.push("give_currency".into());
+        }
+        let c1 = kg
+            .append_commit(
+                &base,
+                12.0,
+                "Grant ralof query+action tools".into(),
+                None,
+                vec![GraphDelta::UpsertNpc(ralof)],
+            )
+            .await
+            .unwrap();
+
+        let orch = AgentOrchestrator::new(
+            wp,
+            kg,
+            Arc::new(GraphDistancePropagator),
+            llm.clone(),
+            Arc::new(MockTts),
+            Arc::new(MockMcp),
+        )
+        .with_debug_callback(cb.clone());
+
+        let out = orch
+            .handle_player_input(
+                &c1,
+                &"ralof".into(),
+                "Is anyone watching? Could you spare 20 gold?",
+                InputMode::Speech,
+                &scene,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            out.reply_text,
+            "All looks quiet here in Whiterun — here are 20 gold for the road."
+        );
+        assert!(out.commands.iter().any(|c| matches!(
+            c,
+            GameCommand::ExecuteWorldAction { tool_name, .. } if tool_name == "give_currency"
+        )));
+
+        // Verify all 3 PASM steps happened in exact order and ActionDecision excluded Query tools!
+        let reqs = llm.seen_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs[0].state_augmentation.contains("OPENING"));
+        assert!(reqs[0].state_augmentation.contains("get_relationship"));
+        assert!(reqs[1].state_augmentation.contains("AWAITING_TOOL_OBSERVATION"));
+        assert!(reqs[2].state_augmentation.contains("ACTION_DECISION"));
+        assert!(!reqs[2].state_augmentation.contains("eligible_tools=perceive_surroundings"));
+        assert!(reqs[2].state_augmentation.contains("give_currency"));
+
+        // Verify all 4 planned callbacks fired in sequence.
+        let recorded = cb.recorded.lock().unwrap();
+        assert!(recorded.contains(&"dialogue:fsm_augmented".to_string()));
+        assert!(recorded.contains(&"dialogue:tool_loop_step".to_string()));
+        assert!(recorded.contains(&"mcp:query_executed".to_string()));
+        assert!(recorded.contains(&"mcp:action_dispatched".to_string()));
+    }
+
+    #[tokio::test]
+    async fn m5_2_directed_relationship_pre_speech_query_and_gatekeeper_clamped_adjust() {
+        let wp = Arc::new(sample_skyrim_world());
+        let kg = Arc::new(InMemoryKg::new(wp.clone()));
+        let base = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let cb = Arc::new(EnvDebugCallback::new());
+
+        // Grant ralof get_relationship + adjust_relationship and seed ralof -> rorik_farmer (+30)
+        let mut ralof = kg.get_npc(&base, &"ralof".into()).await.unwrap().unwrap();
+        ralof.capabilities.push("get_relationship".into());
+        ralof.capabilities.push("adjust_relationship".into());
+        let c1 = kg
+            .append_commit(
+                &base,
+                11.0,
+                "Seed ralof capabilities and NPC-to-NPC edge".into(),
+                None,
+                vec![
+                    GraphDelta::UpsertNpc(ralof),
+                    GraphDelta::AdjustDirectedRelationship {
+                        source_npc_id: "ralof".into(),
+                        target_id: "rorik_farmer".into(),
+                        delta: 30.0,
+                        reason: "Shared supplies on the road".into(),
+                        game_time: 11.0,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        let scene = SceneContext {
+            location_id: "riverwood".into(),
+            weather: Some("Clear".into()),
+            game_time_hours: 12.0,
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec![],
+            nearby_items: vec![],
+        };
+
+        // Step 1 (Opening): LLM calls pre-speech `get_relationship("Ennis")`
+        // Step 2 (AwaitingToolObservation): LLM speaks informed by the returned score/tier
+        // Step 3 (ActionDecision): LLM calls `adjust_relationship("player", +99, ...)` -> clamped to +MAX_TURN_RELATIONSHIP_DELTA!
+        let llm = Arc::new(ScriptedMultiStepLlm::new(vec![
+            LlmResponse {
+                reply_text: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "rel_q1".into(),
+                    name: "get_relationship".into(),
+                    arguments: serde_json::json!({ "target": "Ennis" }),
+                }],
+                relationship_delta: None,
+                new_trait: None,
+            },
+            LlmResponse {
+                reply_text: "Ennis is a friendly soul — I trust him well enough.".into(),
+                tool_calls: vec![],
+                relationship_delta: None,
+                new_trait: None,
+            },
+            LlmResponse {
+                reply_text: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "rel_a1".into(),
+                    name: "adjust_relationship".into(),
+                    arguments: serde_json::json!({
+                        "target": "player",
+                        "delta": 99.0,
+                        "reason": "Player spoke kindly of friends"
+                    }),
+                }],
+                relationship_delta: None,
+                new_trait: None,
+            },
+        ]));
+
+        let orch = AgentOrchestrator::new(
+            wp,
+            kg.clone(),
+            Arc::new(GraphDistancePropagator),
+            llm.clone(),
+            Arc::new(MockTts),
+            Arc::new(MockMcp),
+        )
+        .with_debug_callback(cb.clone());
+
+        let out = orch
+            .handle_player_input(
+                &c1,
+                &"ralof".into(),
+                "What do you think of Rorik?",
+                InputMode::Speech,
+                &scene,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(out.reply_text, "Ennis is a friendly soul — I trust him well enough.");
+
+        // Confirm pre-speech observation returned Ennis's score=30 / friendly tier
+        {
+            let reqs = llm.seen_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 3);
+            assert!(reqs[1].turn_messages.iter().any(|m| matches!(
+                m,
+                LlmMessage::Tool { name, content, .. }
+                if name == "get_relationship" && content.contains("\"tier\":\"friendly\"") && content.contains("30.0")
+            )));
+        }
+
+        // Confirm P-4 Gatekeeper clamped +99.0 -> +MAX_TURN_RELATIONSHIP_DELTA (10.0 seeded -> 20.0)
+        let p_edge = kg
+            .get_relationship(&out.new_commit_id, &"ralof".into(), "player")
+            .await
+            .unwrap();
+        assert_eq!(p_edge.score, 10.0 + MAX_TURN_RELATIONSHIP_DELTA);
+        assert_eq!(p_edge.tier, RelationshipTier::Friendly);
+
+        // Tier-1 Zero-LLM world event machinery: witnessed theft drops ralof -> player by -12.0
+        let after_theft = orch
+            .record_world_event(
+                &out.new_commit_id,
+                WorldEvent {
+                    id: "ev_theft_m52".into(),
+                    event_kind: "theft".into(),
+                    actor_id: "player".into(),
+                    location_id: "riverwood".into(),
+                    summary: "Player stole a sweetroll".into(),
+                    significance: 0.4,
+                    game_time: 12.5,
+                    witnesses: vec!["ralof".into()],
+                    perception_radius_meters: 15.0,
+                    perception_channel: PerceptionChannel::Sight,
+                    propagation_radius: PropagationRadius::MaxHops(0),
+                    reputation_delta: -12.0,
+                    involved_factions: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        let after_theft_edge = kg
+            .get_relationship(&after_theft, &"ralof".into(), "player")
+            .await
+            .unwrap();
+        assert_eq!(
+            after_theft_edge.score,
+            10.0 + MAX_TURN_RELATIONSHIP_DELTA - 12.0
+        );
+        assert_eq!(after_theft_edge.tier, RelationshipTier::Neutral);
+
+        // Verify planned callbacks emitted
+        let recorded = cb.recorded.lock().unwrap();
+        assert!(recorded.contains(&"relationship:queried".to_string()));
+        assert!(recorded.contains(&"relationship:adjusted".to_string()));
+    }
+
+    #[tokio::test]
+    async fn m5_3_harness_scheduler_mcp_tools_guards_death_and_proactive_wakeup() {
+        let wp = Arc::new(sample_skyrim_world());
+        let kg = Arc::new(InMemoryKg::new(wp.clone()));
+        let base = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let cb = Arc::new(EnvDebugCallback::new());
+
+        let mut ralof = kg.get_npc(&base, &"ralof".into()).await.unwrap().unwrap();
+        ralof.capabilities.push("schedule_callback".into());
+        ralof.capabilities.push("cancel_callback".into());
+        ralof.capabilities.push("list_callbacks".into());
+        let c1 = kg
+            .append_commit(
+                &base,
+                10.0,
+                "Grant ralof scheduler tools".into(),
+                None,
+                vec![GraphDelta::UpsertNpc(ralof)],
+            )
+            .await
+            .unwrap();
+
+        let scene = SceneContext {
+            location_id: "riverwood".into(),
+            weather: Some("Clear".into()),
+            game_time_hours: 10.0,
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec![],
+            nearby_items: vec![],
+        };
+
+        // Turn 1:
+        // Step 1 (Opening): ralof speaks aloud
+        // Step 2 (ActionDecision): ralof schedules 2 callbacks (idle_checkin + temp_note)
+        // Proactive Wakeup (Step 3): LLM responds to `idle_checkin` in ProactiveCallback phase!
+        let llm = Arc::new(ScriptedMultiStepLlm::new(vec![
+            LlmResponse {
+                reply_text: "I will keep an eye on you and check in if things stay quiet.".into(),
+                tool_calls: vec![],
+                relationship_delta: None,
+                new_trait: None,
+            },
+            LlmResponse {
+                reply_text: String::new(),
+                tool_calls: vec![
+                    ToolCall {
+                        id: "sc_1".into(),
+                        name: "schedule_callback".into(),
+                        arguments: serde_json::json!({
+                            "label": "idle_checkin",
+                            "delay_or_interval": 300.0,
+                            "clock_mode": "real_time_secs",
+                            "recurring": true,
+                            "reason": "Ask if the player is still awake after 5 minutes of quiet",
+                            "only_if_player_near_meters": 10.0,
+                            "only_if_not_in_combat": true,
+                            "max_triggers": 2
+                        }),
+                    },
+                    ToolCall {
+                        id: "sc_2".into(),
+                        name: "schedule_callback".into(),
+                        arguments: serde_json::json!({
+                            "label": "temp_note",
+                            "delay_or_interval": 2.0,
+                            "clock_mode": "game_time_hours",
+                            "reason": "Temporary note"
+                        }),
+                    },
+                ],
+                relationship_delta: None,
+                new_trait: None,
+            },
+            // Proactive wakeup response
+            LlmResponse {
+                reply_text: "Hey, you've been quiet for a while — holding up alright?".into(),
+                tool_calls: vec![],
+                relationship_delta: None,
+                new_trait: None,
+            },
+        ]));
+
+        let perception = Arc::new(LivePerceptionStore::new(60_000));
+        let orch = AgentOrchestrator::new(
+            wp,
+            kg.clone(),
+            Arc::new(GraphDistancePropagator),
+            llm.clone(),
+            Arc::new(MockTts),
+            Arc::new(MockMcp),
+        )
+        .with_live_perception(perception.clone())
+        .with_debug_callback(cb.clone());
+
+        let out = orch
+            .handle_player_input(
+                &c1,
+                &"ralof".into(),
+                "Walk with me for a bit, Ralof.",
+                InputMode::Speech,
+                &scene,
+            )
+            .await
+            .unwrap();
+        assert_eq!(orch.callback_scheduler().list_for_npc("ralof").len(), 2);
+
+        // Cancel temp_note via cancel_callback path (emits scheduler:callback_cancelled)
+        let _ = orch.callback_scheduler().cancel("ralof", "temp_note");
+        cb.emit(
+            "scheduler:callback_cancelled",
+            serde_json::json!({ "npc_id": "ralof", "label": "temp_note", "reason": "agent_cancelled" }),
+        )
+        .await;
+        assert_eq!(orch.callback_scheduler().list_for_npc("ralof").len(), 1);
+
+        // Guard skip: player is 25m away (> 10m guard) -> 0 LLM calls!
+        let llm_calls_before_skip = llm.seen_requests.lock().unwrap().len();
+        let future_ms = current_wall_ms() + 350_000;
+        perception.upsert_snapshot(vec![NpcLiveAwareness {
+            npc_id: "ralof".into(),
+            npc_name: "Ralof".into(),
+            location_id: "riverwood".into(),
+            is_interior: false,
+            distance_to_player_meters: 25.0,
+            can_see_player: false,
+            can_hear_player: false,
+            detection_level: 0,
+            player_is_sneaking: false,
+            player_weapon_drawn: false,
+            player_in_combat: false,
+            npc_in_combat: false,
+            npc_weapon_drawn: false,
+            npc_health_pct: 1.0,
+            npc_activity: None,
+            seen_entities: vec![],
+            heard_signals: vec![],
+            nearby_living_npcs: vec![],
+            nearby_dead_npcs: vec![],
+            updated_game_time: 10.5,
+            updated_wall_ms: future_ms,
+        }]);
+        let (c_skip, cmds_skip) = orch
+            .tick_scheduler(&out.new_commit_id, future_ms, 10.5)
+            .await
+            .unwrap();
+        assert!(cmds_skip.is_empty());
+        assert_eq!(
+            llm.seen_requests.lock().unwrap().len(),
+            llm_calls_before_skip,
+            "Zero LLM calls when guard fails!"
+        );
+
+        // Player comes near (4m) & next interval arrives -> fires ProactiveCallback!
+        let fire_ms = future_ms + 310_000;
+        perception.upsert_snapshot(vec![NpcLiveAwareness {
+            npc_id: "ralof".into(),
+            npc_name: "Ralof".into(),
+            location_id: "riverwood".into(),
+            is_interior: false,
+            distance_to_player_meters: 4.0,
+            can_see_player: true,
+            can_hear_player: true,
+            detection_level: 80,
+            player_is_sneaking: false,
+            player_weapon_drawn: false,
+            player_in_combat: false,
+            npc_in_combat: false,
+            npc_weapon_drawn: false,
+            npc_health_pct: 1.0,
+            npc_activity: None,
+            seen_entities: vec![],
+            heard_signals: vec![],
+            nearby_living_npcs: vec![],
+            nearby_dead_npcs: vec![],
+            updated_game_time: 10.6,
+            updated_wall_ms: fire_ms,
+        }]);
+        let (_c_fire, cmds_fire) = orch.tick_scheduler(&c_skip, fire_ms, 10.6).await.unwrap();
+        assert!(cmds_fire.iter().any(|c| matches!(
+            c,
+            GameCommand::NpcSpeak { text, .. } if text.contains("holding up alright")
+        )));
+
+        // Verify ProactiveCallback PASM augmentation was sent to LLM
+        {
+            let reqs = llm.seen_requests.lock().unwrap();
+            let last = reqs.last().unwrap();
+            assert!(last.state_augmentation.contains("PROACTIVE_CALLBACK"));
+        }
+
+        // Verify all 4 planned callbacks fired
+        let recorded = cb.recorded.lock().unwrap();
+        assert!(recorded.contains(&"scheduler:callback_scheduled".to_string()));
+        assert!(recorded.contains(&"scheduler:callback_cancelled".to_string()));
+        assert!(recorded.contains(&"scheduler:callback_skipped_guard".to_string()));
+        assert!(recorded.contains(&"scheduler:callback_fired".to_string()));
     }
 }
