@@ -6,11 +6,14 @@ pub mod model;
 pub mod orchestrator;
 pub mod perception;
 pub mod ports;
+pub mod prompt_engine;
 pub mod protocol;
 pub mod quest_templates;
 pub mod rumor;
 pub mod scheduler;
 pub mod simulation;
+pub mod telemetry;
+pub mod token_budget;
 pub mod triggers;
 pub mod world_pack;
 
@@ -29,6 +32,10 @@ pub use perception::{
     DEFAULT_PERCEPTION_TTL_MS, HeardSignal, LivePerceptionStore, NpcLiveAwareness, SeenEntity,
 };
 pub use ports::*;
+pub use prompt_engine::{
+    PromptBlockKind, PromptOverrideScope, PromptTemplateBlock, PromptTemplateEngine, RenderedBlock,
+    RenderedPrompt, default_global_blocks,
+};
 pub use protocol::{Envelope, GameCommand, GameEvent, InputMode};
 pub use quest_templates::{
     ActiveTemplateQuest, QuestTemplateEngine, QuestTemplateKind, QuestTemplateRequest,
@@ -40,6 +47,14 @@ pub use scheduler::{
     ScheduleCallbackRequest, ScheduledCallback, SchedulerTickOutcome, current_wall_ms,
 };
 pub use simulation::{DefaultWorldSimulationEngine, OFFLINE_EVENT_ARCHETYPES, run_gossip_tick};
+pub use telemetry::{
+    AVAILABLE_OPENAI_MODELS, AiCostTracker, CostTelemetrySnapshot, LlmUsage, ModelPricing,
+    ModelUsageSummary, OPENAI_MODEL_PRICING, estimate_cost_usd, pricing_for_model,
+};
+pub use token_budget::{
+    TokenBudgetPolicy, TokenBudgetStore, compact_turn_messages, estimate_tokens,
+    prune_tool_observation, trim_knowledge_nodes,
+};
 pub use triggers::{
     DEFAULT_TRIGGER_COOLDOWN_GAME_HOURS, SensoryTriggerEngine, SensoryTriggerEvent,
     SensoryTriggerKind, format_anomaly_tag,
@@ -546,6 +561,7 @@ mod tests {
                 tool_calls,
                 relationship_delta: Some(5.0),
                 new_trait: Some("trusts_player".into()),
+                usage: None,
             })
         }
     }
@@ -1443,6 +1459,7 @@ mod tests {
                     tool_calls: vec![],
                     relationship_delta: None,
                     new_trait: None,
+                usage: None,
                 }))
         }
     }
@@ -1472,6 +1489,7 @@ mod tests {
                 tool_calls: vec![],
                 relationship_delta: Some(2.0),
                 new_trait: None,
+                usage: None,
             },
             LlmResponse {
                 reply_text: String::new(),
@@ -1482,6 +1500,7 @@ mod tests {
                 }],
                 relationship_delta: None,
                 new_trait: None,
+                usage: None,
             },
         ]));
         let orch = AgentOrchestrator::new(
@@ -1530,6 +1549,7 @@ mod tests {
             }],
             relationship_delta: None,
             new_trait: None,
+                usage: None,
         }]));
         let orch_fast = AgentOrchestrator::new(
             wp.clone(),
@@ -1566,18 +1586,21 @@ mod tests {
                 }],
                 relationship_delta: None,
                 new_trait: None,
+                usage: None,
             },
             LlmResponse {
                 reply_text: "Easy there, put that blade away!".into(),
                 tool_calls: vec![],
                 relationship_delta: None,
                 new_trait: None,
+                usage: None,
             },
             LlmResponse {
                 reply_text: "NONE".into(),
                 tool_calls: vec![],
                 relationship_delta: None,
                 new_trait: None,
+                usage: None,
             },
         ]));
         let orch_obs = AgentOrchestrator::new(
@@ -1646,6 +1669,7 @@ mod tests {
             }],
             relationship_delta: None,
             new_trait: None,
+                usage: None,
         };
         let llm_cap = Arc::new(ScriptedMultiStepLlm::new(vec![
             looping_resp.clone(),
@@ -1712,12 +1736,14 @@ mod tests {
                 }],
                 relationship_delta: None,
                 new_trait: None,
+                usage: None,
             },
             LlmResponse {
                 reply_text: "All looks quiet here in Whiterun — here are 20 gold for the road.".into(),
                 tool_calls: vec![],
                 relationship_delta: None,
                 new_trait: None,
+                usage: None,
             },
             LlmResponse {
                 reply_text: String::new(),
@@ -1728,6 +1754,7 @@ mod tests {
                 }],
                 relationship_delta: None,
                 new_trait: None,
+                usage: None,
             },
         ]));
 
@@ -1852,12 +1879,14 @@ mod tests {
                 }],
                 relationship_delta: None,
                 new_trait: None,
+                usage: None,
             },
             LlmResponse {
                 reply_text: "Ennis is a friendly soul — I trust him well enough.".into(),
                 tool_calls: vec![],
                 relationship_delta: None,
                 new_trait: None,
+                usage: None,
             },
             LlmResponse {
                 reply_text: String::new(),
@@ -1872,6 +1901,7 @@ mod tests {
                 }],
                 relationship_delta: None,
                 new_trait: None,
+                usage: None,
             },
         ]));
 
@@ -1997,6 +2027,7 @@ mod tests {
                 tool_calls: vec![],
                 relationship_delta: None,
                 new_trait: None,
+                usage: None,
             },
             LlmResponse {
                 reply_text: String::new(),
@@ -2028,6 +2059,7 @@ mod tests {
                 ],
                 relationship_delta: None,
                 new_trait: None,
+                usage: None,
             },
             // Proactive wakeup response
             LlmResponse {
@@ -2035,6 +2067,7 @@ mod tests {
                 tool_calls: vec![],
                 relationship_delta: None,
                 new_trait: None,
+                usage: None,
             },
         ]));
 
@@ -2152,5 +2185,323 @@ mod tests {
         assert!(recorded.contains(&"scheduler:callback_cancelled".to_string()));
         assert!(recorded.contains(&"scheduler:callback_skipped_guard".to_string()));
         assert!(recorded.contains(&"scheduler:callback_fired".to_string()));
+    }
+
+    #[tokio::test]
+    async fn m6_1_cost_telemetry_usage_and_live_model_switch() {
+        let wp = Arc::new(sample_skyrim_world());
+        let kg = Arc::new(InMemoryKg::new(wp.clone()));
+        let base = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let cb = Arc::new(EnvDebugCallback::new());
+
+        let llm = Arc::new(ScriptedMultiStepLlm::new(vec![
+            LlmResponse {
+                reply_text: "Good to see you on the road, friend.".into(),
+                tool_calls: vec![],
+                relationship_delta: None,
+                new_trait: None,
+                usage: Some(LlmUsage {
+                    prompt_tokens: 500,
+                    completion_tokens: 40,
+                    total_tokens: 540,
+                }),
+            },
+            LlmResponse {
+                reply_text: "NONE".into(),
+                tool_calls: vec![],
+                relationship_delta: None,
+                new_trait: None,
+                usage: Some(LlmUsage {
+                    prompt_tokens: 600,
+                    completion_tokens: 10,
+                    total_tokens: 610,
+                }),
+            },
+        ]));
+
+        let orch = AgentOrchestrator::new(
+            wp,
+            kg,
+            Arc::new(GraphDistancePropagator),
+            llm,
+            Arc::new(MockTts),
+            Arc::new(MockMcp),
+        )
+        .with_debug_callback(cb.clone());
+
+        let scene = SceneContext {
+            location_id: "riverwood".into(),
+            weather: Some("Clear".into()),
+            game_time_hours: 10.0,
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec![],
+            nearby_items: vec![],
+        };
+
+        let _ = orch
+            .handle_player_input(&base, &"ralof".into(), "Hello Ralof!", InputMode::Speech, &scene)
+            .await
+            .unwrap();
+
+        let snap = orch.cost_tracker().snapshot();
+        assert_eq!(snap.total_calls, 2);
+        assert_eq!(snap.prompt_tokens, 1100);
+        assert_eq!(snap.completion_tokens, 50);
+        assert_eq!(snap.total_tokens, 1150);
+        assert!(snap.estimated_usd > 0.0);
+
+        let switched = orch.set_active_model("gpt-4.1-mini".into()).await.unwrap();
+        assert_eq!(switched, "gpt-4.1-mini");
+        assert_eq!(orch.cost_tracker().active_model(), "gpt-4.1-mini");
+
+        let recorded = cb.recorded.lock().unwrap();
+        assert!(recorded.contains(&"telemetry:usage_recorded".to_string()));
+        assert!(recorded.contains(&"telemetry:model_switched".to_string()));
+    }
+
+    #[tokio::test]
+    async fn m6_2_token_budget_prunes_tool_obs_compacts_and_signals_soft_cap() {
+        let wp = Arc::new(sample_skyrim_world());
+        let kg = Arc::new(InMemoryKg::new(wp.clone()));
+        let base = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let cb = Arc::new(EnvDebugCallback::new());
+
+        // Seed 6 verbose world events so knowledge nodes exceed a tight 256-char budget
+        let mut head = base.clone();
+        for i in 0..6 {
+            let ev_id = format!("ev_verbose_{i}");
+            head = kg
+                .append_commit(
+                    &head,
+                    10.0 + i as f64,
+                    format!("Verbose event {i}"),
+                    None,
+                    vec![
+                        GraphDelta::UpsertNode(GraphNode {
+                            id: ev_id.clone(),
+                            kind: NodeKind::Event,
+                            label: "rumor".into(),
+                            summary: format!("Long tavern story #{i}: {}", "skyrim ".repeat(15)),
+                            game_time: 10.0 + i as f64,
+                            metadata: HashMap::new(),
+                        }),
+                        GraphDelta::GrantAcl(AclGrant {
+                            node_id: ev_id,
+                            scope: AclScope::Npc("ralof".into()),
+                            known_since_game_time: 10.0,
+                            certainty: 1.0,
+                            distortion_note: None,
+                        }),
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+
+        let mut ralof = kg.get_npc(&head, &"ralof".into()).await.unwrap().unwrap();
+        ralof.capabilities.push("perceive_surroundings".into());
+        head = kg
+            .append_commit(
+                &head,
+                16.0,
+                "Grant perceive_surroundings".into(),
+                None,
+                vec![GraphDelta::UpsertNpc(ralof)],
+            )
+            .await
+            .unwrap();
+
+        let perception = Arc::new(LivePerceptionStore::new(60_000));
+        perception.upsert_snapshot(vec![NpcLiveAwareness {
+            npc_id: "ralof".into(),
+            npc_name: "Ralof".into(),
+            location_id: "riverwood".into(),
+            is_interior: false,
+            distance_to_player_meters: 3.0,
+            can_see_player: true,
+            can_hear_player: true,
+            detection_level: 100,
+            player_is_sneaking: false,
+            player_weapon_drawn: false,
+            player_in_combat: false,
+            npc_in_combat: false,
+            npc_weapon_drawn: false,
+            npc_health_pct: 1.0,
+            npc_activity: Some("patrolling_riverwood_bridge_and_watching_the_road".into()),
+            seen_entities: vec![],
+            heard_signals: vec![],
+            nearby_living_npcs: vec!["0x00013482".into(), "0x0002BFA2".into()],
+            nearby_dead_npcs: vec![],
+            updated_game_time: 16.0,
+            updated_wall_ms: 0,
+        }]);
+
+        let llm = Arc::new(ScriptedMultiStepLlm::new(vec![
+            LlmResponse {
+                reply_text: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "tc_obs".into(),
+                    name: "perceive_surroundings".into(),
+                    arguments: serde_json::json!({}),
+                }],
+                relationship_delta: None,
+                new_trait: None,
+                usage: Some(LlmUsage {
+                    prompt_tokens: 10_000,
+                    completion_tokens: 2_000,
+                    total_tokens: 12_000,
+                }),
+            },
+            LlmResponse {
+                reply_text: "All quiet along the bridge.".into(),
+                tool_calls: vec![],
+                relationship_delta: None,
+                new_trait: None,
+                usage: Some(LlmUsage {
+                    prompt_tokens: 5_000,
+                    completion_tokens: 500,
+                    total_tokens: 5_500,
+                }),
+            },
+            LlmResponse {
+                reply_text: "NONE".into(),
+                tool_calls: vec![],
+                relationship_delta: None,
+                new_trait: None,
+                usage: None,
+            },
+        ]));
+
+        let orch = AgentOrchestrator::new(
+            wp,
+            kg,
+            Arc::new(GraphDistancePropagator),
+            llm.clone(),
+            Arc::new(MockTts),
+            Arc::new(MockMcp),
+        )
+        .with_live_perception(perception)
+        .with_debug_callback(cb.clone());
+
+        // Set tight policy: 256-char context, 64-char tool obs, $0.001 USD soft cap
+        orch.token_budget().set(TokenBudgetPolicy {
+            max_context_chars: 256,
+            max_recent_turns_per_npc: 6,
+            max_tool_observation_chars: 64,
+            max_steps_per_turn: 4,
+            prune_tool_observations_after_turn: true,
+            session_usd_soft_cap: Some(0.001),
+        });
+
+        let scene = SceneContext {
+            location_id: "riverwood".into(),
+            weather: Some("Clear".into()),
+            game_time_hours: 16.0,
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec![],
+            nearby_items: vec![],
+        };
+
+        let out = orch
+            .handle_player_input(&head, &"ralof".into(), "Look around!", InputMode::Speech, &scene)
+            .await
+            .unwrap();
+        assert_eq!(out.reply_text, "All quiet along the bridge.");
+
+        // Verify Step 2 received truncated tool observation
+        {
+            let reqs = llm.seen_requests.lock().unwrap();
+            let step2 = &reqs[1];
+            let tool_msg = step2
+                .turn_messages
+                .iter()
+                .find_map(|m| match m {
+                    LlmMessage::Tool { content, .. } => Some(content.as_str()),
+                    _ => None,
+                })
+                .expect("tool observation must be present");
+            assert!(tool_msg.contains("[truncated"));
+        }
+
+        let recorded = cb.recorded.lock().unwrap();
+        assert!(recorded.contains(&"budget:context_compacted".to_string()));
+        assert!(recorded.contains(&"budget:tool_observation_pruned".to_string()));
+        assert!(recorded.contains(&"budget:soft_cap_reached".to_string()));
+    }
+
+    #[tokio::test]
+    async fn m6_3_prompt_studio_override_and_composed_callbacks() {
+        let wp = Arc::new(sample_skyrim_world());
+        let kg = Arc::new(InMemoryKg::new(wp.clone()));
+        let base = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let cb = Arc::new(EnvDebugCallback::new());
+
+        let llm = Arc::new(ScriptedMultiStepLlm::new(vec![
+            LlmResponse {
+                reply_text: "Stormcloaks never back down.".into(),
+                tool_calls: vec![],
+                relationship_delta: None,
+                new_trait: None,
+                usage: None,
+            },
+            LlmResponse {
+                reply_text: "NONE".into(),
+                tool_calls: vec![],
+                relationship_delta: None,
+                new_trait: None,
+                usage: None,
+            },
+        ]));
+
+        let orch = AgentOrchestrator::new(
+            wp,
+            kg,
+            Arc::new(GraphDistancePropagator),
+            llm.clone(),
+            Arc::new(MockTts),
+            Arc::new(MockMcp),
+        )
+        .with_debug_callback(cb.clone());
+
+        // Upsert an NPC-scoped Mood override via Prompt Studio API
+        orch.upsert_prompt_block(PromptTemplateBlock {
+            id: "npc_ralof_mood".into(),
+            kind: PromptBlockKind::Mood,
+            scope: PromptOverrideScope::Npc("ralof".into()),
+            enabled: true,
+            priority: 25,
+            template: "Mood: Battle-hardened Nord resolve in {{location}}.".into(),
+        })
+        .await;
+
+        let scene = SceneContext {
+            location_id: "riverwood".into(),
+            weather: Some("Clear".into()),
+            game_time_hours: 10.0,
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec![],
+            nearby_items: vec![],
+        };
+
+        let _ = orch
+            .handle_player_input(&base, &"ralof".into(), "How are you holding up?", InputMode::Speech, &scene)
+            .await
+            .unwrap();
+
+        {
+            let reqs = llm.seen_requests.lock().unwrap();
+            let rendered = reqs[0]
+                .rendered_system_prompt
+                .as_deref()
+                .expect("rendered_system_prompt must be populated");
+            assert!(rendered.contains("Battle-hardened Nord resolve in riverwood."));
+        }
+
+        let recorded = cb.recorded.lock().unwrap();
+        assert!(recorded.contains(&"prompt:block_updated".to_string()));
+        assert!(recorded.contains(&"prompt:composed".to_string()));
     }
 }

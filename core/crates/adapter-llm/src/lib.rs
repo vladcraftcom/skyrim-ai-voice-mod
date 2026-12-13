@@ -1,13 +1,16 @@
 use async_trait::async_trait;
-use domain::{DomainError, DomainResult, LLMPort, LlmMessage, LlmRequest, LlmResponse, ToolCall};
+use domain::{
+    DomainError, DomainResult, LLMPort, LlmMessage, LlmRequest, LlmResponse, LlmUsage, ToolCall,
+};
 use serde::{Deserialize, Serialize};
+use std::sync::RwLock;
 
 /// OpenAI-compatible HTTP adapter (works with local llama.cpp server, Ollama, LM Studio, OpenRouter, OpenAI).
 pub struct OpenAiCompatibleLlm {
     client: reqwest::Client,
     base_url: String,
     api_key: Option<String>,
-    model: String,
+    model: RwLock<String>,
 }
 
 impl OpenAiCompatibleLlm {
@@ -16,11 +19,16 @@ impl OpenAiCompatibleLlm {
             client: reqwest::Client::new(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
             api_key,
-            model: model.into(),
+            model: RwLock::new(model.into()),
         }
     }
 
     fn build_system_prompt(req: &LlmRequest) -> String {
+        if let Some(rendered) = &req.rendered_system_prompt
+            && !rendered.trim().is_empty()
+        {
+            return rendered.clone();
+        }
         let facts: Vec<String> = req
             .knowledge
             .nodes
@@ -94,8 +102,20 @@ struct OpenAiFunction {
 }
 
 #[derive(Deserialize)]
+struct OpenAiUsage {
+    #[serde(default)]
+    prompt_tokens: u64,
+    #[serde(default)]
+    completion_tokens: u64,
+    #[serde(default)]
+    total_tokens: u64,
+}
+
+#[derive(Deserialize)]
 struct ChatCompletionResponse {
     choices: Vec<ChatChoice>,
+    #[serde(default)]
+    usage: Option<OpenAiUsage>,
 }
 
 #[derive(Deserialize)]
@@ -227,8 +247,9 @@ impl LLMPort for OpenAiCompatibleLlm {
             });
         }
 
+        let active_model = self.model.read().unwrap().clone();
         let body = ChatCompletionRequest {
-            model: self.model.clone(),
+            model: active_model,
             messages,
             tools,
             temperature: 0.7,
@@ -273,12 +294,36 @@ impl LLMPort for OpenAiCompatibleLlm {
             });
         }
 
+        let usage = parsed.usage.map(|u| LlmUsage {
+            prompt_tokens: u.prompt_tokens,
+            completion_tokens: u.completion_tokens,
+            total_tokens: if u.total_tokens > 0 {
+                u.total_tokens
+            } else {
+                u.prompt_tokens.saturating_add(u.completion_tokens)
+            },
+        });
+
         Ok(LlmResponse {
             reply_text: choice.message.content.unwrap_or_default(),
             tool_calls,
             relationship_delta: None,
             new_trait: None,
+            usage,
         })
+    }
+
+    fn active_model(&self) -> String {
+        self.model.read().unwrap().clone()
+    }
+
+    fn set_model(&self, model: String) -> DomainResult<String> {
+        let trimmed = model.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(DomainError::LlmError("model name must not be empty".into()));
+        }
+        *self.model.write().unwrap() = trimmed.clone();
+        Ok(trimmed)
     }
 }
 
@@ -297,6 +342,7 @@ impl LLMPort for MockLlmAdapter {
                 tool_calls: vec![],
                 relationship_delta: None,
                 new_trait: None,
+                usage: None,
             });
         }
 
@@ -358,6 +404,7 @@ impl LLMPort for MockLlmAdapter {
             tool_calls,
             relationship_delta: Some(2.0),
             new_trait: None,
+            usage: None,
         })
     }
 }
@@ -448,6 +495,7 @@ mod tests {
             vision_context: None,
             turn_messages: vec![],
             state_augmentation: String::new(),
+            rendered_system_prompt: None,
         };
 
         let out = llm.generate(req).await.unwrap();
@@ -562,10 +610,108 @@ mod tests {
                 },
             ],
             state_augmentation: "[PASM PHASE: AWAITING_TOOL_OBSERVATION | turn=1]".into(),
+            rendered_system_prompt: None,
         };
 
         let out = llm.generate(req).await.unwrap();
         assert_eq!(out.reply_text, "I see you holding that blade.");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn openai_compatible_adapter_parses_usage_and_switches_model_live() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(
+                req_text.contains("\"model\":\"gpt-4.1-mini\""),
+                "expected switched model in request body, got: {req_text}"
+            );
+
+            let body = serde_json::json!({
+                "choices": [{
+                    "message": { "content": "By Ysmir, my blade is ready." }
+                }],
+                "usage": {
+                    "prompt_tokens": 420,
+                    "completion_tokens": 35,
+                    "total_tokens": 455
+                }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let llm = OpenAiCompatibleLlm::new(format!("http://{addr}/v1"), "gpt-4o-mini", None);
+        assert_eq!(llm.active_model(), "gpt-4o-mini");
+        assert_eq!(llm.set_model("gpt-4.1-mini".into()).unwrap(), "gpt-4.1-mini");
+        assert_eq!(llm.active_model(), "gpt-4.1-mini");
+
+        let req = LlmRequest {
+            npc: domain::NpcProfile {
+                id: "ralof".into(),
+                name: "Ralof".into(),
+                race: "Nord".into(),
+                gender: "Male".into(),
+                current_location: "riverwood".into(),
+                factions: vec![],
+                traits: vec![],
+                base_lore: "Stormcloak".into(),
+                player_relationship: 10.0,
+                capabilities: vec![],
+                voice_profile: None,
+                backstory: String::new(),
+                motivations: vec![],
+                values_and_taboos: vec![],
+                speech_style: String::new(),
+                social_links: vec![],
+                knowledge_boundaries: vec![],
+                quest_archetypes: vec![],
+                is_dead: false,
+            },
+            knowledge: domain::SubgraphView {
+                commit_id: "c1".into(),
+                viewed_as_npc: Some("ralof".into()),
+                npc_profile: None,
+                nodes: vec![],
+                edges: vec![],
+                grants: vec![],
+                reputation: None,
+            },
+            scene: domain::SceneContext {
+                location_id: "riverwood".into(),
+                weather: None,
+                game_time_hours: 10.0,
+                player_activity: None,
+                npc_activity: None,
+                nearby_npcs: vec![],
+                nearby_items: vec![],
+            },
+            user_message: "Ready?".into(),
+            system_directives: "Stay in character".into(),
+            available_tools: vec![],
+            vision_context: None,
+            turn_messages: vec![],
+            state_augmentation: String::new(),
+            rendered_system_prompt: None,
+        };
+
+        let out = llm.generate(req).await.unwrap();
+        assert_eq!(out.reply_text, "By Ysmir, my blade is ready.");
+        let usage = out.usage.expect("usage should be parsed");
+        assert_eq!(usage.prompt_tokens, 420);
+        assert_eq!(usage.completion_tokens, 35);
+        assert_eq!(usage.total_tokens, 455);
         server.await.unwrap();
     }
 }

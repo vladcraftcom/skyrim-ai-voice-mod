@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <sstream>
 #include <vector>
 
@@ -168,6 +169,10 @@ bool GameCommandExecutor::DispatchCommandJson(const std::string& json) {
     }
     if (json.find("\"type\":\"look_at\"") != std::string::npos) {
         ExecuteLookAt(json);
+        return true;
+    }
+    if (json.find("\"type\":\"show_ai_cost_menu\"") != std::string::npos) {
+        ExecuteShowAiCostMenu(json);
         return true;
     }
     return false;
@@ -778,6 +783,90 @@ void GameCommandExecutor::ExecuteLookAt(const std::string& json) {
             true,
             "Turned " + npcId + " to yaw " + std::to_string(newYaw) + " rad",
             data.str()
+        );
+    });
+}
+
+namespace {
+    class AiCostMenuCallback : public RE::IMessageBoxCallback {
+    public:
+        explicit AiCostMenuCallback(std::vector<std::string> models)
+            : models_(std::move(models)) {}
+
+        void operator()(std::uint8_t a_button) override {
+            if (a_button < models_.size()) {
+                const auto& chosen = models_[a_button];
+                WriteExecLog("AiCostMenu: player selected model " + chosen);
+                SidecarClient::GetSingleton()->SendSetLlmModel(chosen);
+                std::string hud = "Skyrim AI: Switching model to " + chosen;
+                RE::SendHUDMessage::ShowHUDMessage(hud.c_str());
+            } else {
+                WriteExecLog("AiCostMenu: closed without model change");
+            }
+        }
+
+    private:
+        std::vector<std::string> models_;
+    };
+}
+
+void GameCommandExecutor::ExecuteShowAiCostMenu(const std::string& json) {
+    std::string reqId = ExtractJsonString(json, "request_id");
+    std::string activeModel = ExtractJsonString(json, "active_model");
+    if (activeModel.empty()) activeModel = "gpt-4o-mini";
+    long long promptTokens = static_cast<long long>(ExtractJsonNumber(json, "prompt_tokens", 0.0));
+    long long completionTokens = static_cast<long long>(ExtractJsonNumber(json, "completion_tokens", 0.0));
+    long long totalTokens = static_cast<long long>(ExtractJsonNumber(json, "total_tokens", 0.0));
+    double estimatedUsd = ExtractJsonNumber(json, "estimated_usd", 0.0);
+    long long callsCount = static_cast<long long>(ExtractJsonNumber(json, "calls_count", 0.0));
+
+    auto* taskIfc = SKSE::GetTaskInterface();
+    if (!taskIfc) {
+        SidecarClient::GetSingleton()->SendCommandAck(
+            reqId, "show_ai_cost_menu", false, "SKSE TaskInterface unavailable", "{}");
+        return;
+    }
+
+    taskIfc->AddTask([reqId, activeModel, promptTokens, completionTokens, totalTokens, estimatedUsd, callsCount]() {
+        auto* msgData = RE::UIMessageDataFactory::Create<RE::MessageBoxData>();
+        if (!msgData) {
+            SidecarClient::GetSingleton()->SendCommandAck(
+                reqId, "show_ai_cost_menu", false, "UIMessageDataFactory::Create<MessageBoxData> returned null", "{}");
+            return;
+        }
+
+        std::ostringstream body;
+        body << "Skyrim AI Cost Control & Model Selector\n"
+             << "Active Model: " << activeModel << "\n"
+             << "Calls: " << callsCount
+             << " | Tokens: " << totalTokens
+             << " (in " << promptTokens << " / out " << completionTokens << ")\n"
+             << "Estimated Session Cost: $" << std::fixed << std::setprecision(4) << estimatedUsd << " USD\n\n"
+             << "Select an OpenAI model to switch live:";
+
+        std::vector<std::string> selectable = { "gpt-4o-mini", "gpt-4.1-mini", "gpt-4o" };
+        msgData->bodyText = body.str().c_str();
+        for (const auto& m : selectable) {
+            std::string btn = (m == activeModel) ? ("* " + m) : m;
+            msgData->buttonText.push_back(RE::BSString(btn.c_str()));
+        }
+        msgData->buttonText.push_back(RE::BSString("Close"));
+        msgData->cancelButtonIndex = static_cast<std::int8_t>(selectable.size());
+        msgData->isCancellable = true;
+        msgData->useHtml = false;
+        msgData->verticalButtons = true;
+        msgData->callback = RE::make_smart<AiCostMenuCallback>(selectable);
+
+        RE::MessageBoxMenu::QueueMessage(msgData);
+        const std::uint32_t qSize = RE::MessageBoxMenu::GetQueueSize();
+
+        WriteExecLog("ShowAiCostMenu modal queued: active=" + activeModel + " queue_size=" + std::to_string(qSize));
+        SidecarClient::GetSingleton()->SendCommandAck(
+            reqId,
+            "show_ai_cost_menu",
+            true,
+            "Queued native MessageBoxMenu AI Cost Control dialog",
+            "{\"active_model\":\"" + EscapeJsonVal(activeModel) + "\",\"queue_size\":" + std::to_string(qSize) + "}"
         );
     });
 }

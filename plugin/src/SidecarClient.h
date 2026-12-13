@@ -28,6 +28,8 @@ public:
     void SendPerceptionSnapshotJson(const std::string& locationId, bool isInterior, double gameTimeHours, const std::string& observationsJsonArray);
     void SendCommandAck(const std::string& requestId, const std::string& command, bool success, const std::string& detail, const std::string& dataJson = "{}");
     void SendPlayerConsentResult(const std::string& requestId, const std::string& npcId, bool accepted, const std::string& itemFormId, int amount);
+    void SendSetLlmModel(const std::string& model);
+    void SendRequestAiCostMenu();
 
     // Sends `session_save` and waits briefly for `save_commit_ack` (never hangs Skyrim if sidecar is offline).
     std::string RequestSaveCommit(const std::string& saveName, double gameTimeHours, uint32_t timeoutMs = 800);

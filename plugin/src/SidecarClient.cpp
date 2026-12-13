@@ -286,6 +286,21 @@ void SidecarClient::SendPlayerConsentResult(const std::string& requestId, const 
     EnqueueJson(oss.str());
 }
 
+void SidecarClient::SendSetLlmModel(const std::string& model) {
+    std::ostringstream oss;
+    oss << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":0.0,\"body\":{"
+        << "\"type\":\"set_llm_model\",\"payload\":{"
+        << "\"model\":\"" << EscapeJson(model) << "\"}}}";
+    EnqueueJson(oss.str());
+}
+
+void SidecarClient::SendRequestAiCostMenu() {
+    std::ostringstream oss;
+    oss << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":0.0,\"body\":{"
+        << "\"type\":\"request_ai_cost_menu\"}}";
+    EnqueueJson(oss.str());
+}
+
 void SidecarClient::SendCrimeDetected(const std::string& actorId, const std::string& crimeKind, const std::string& locationId, double gameTimeHours, const std::vector<std::string>& witnesses, float reputationDelta) {
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(2)

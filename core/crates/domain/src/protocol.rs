@@ -135,6 +135,12 @@ pub enum GameEvent {
         item_form_id: String,
         amount: i32,
     },
+    /// Player requested a live OpenAI model switch from the in-game Cost Control Menu (journal#153).
+    SetLlmModel {
+        model: String,
+    },
+    /// Player requested to open the native in-game AI Cost Control & Model Selector menu (journal#153).
+    RequestAiCostMenu,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -247,6 +253,17 @@ pub enum GameCommand {
         /// Relative yaw offset in degrees (used when target_actor_id is None).
         #[serde(default)]
         angle_offset_deg: f32,
+    },
+    /// Opens a native Skyrim `MessageBoxMenu` showing live AI token/USD spending and clickable OpenAI model buttons (journal#153).
+    ShowAiCostMenu {
+        request_id: String,
+        active_model: String,
+        available_models: Vec<String>,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        total_tokens: u64,
+        estimated_usd: f64,
+        calls_count: u64,
     },
 }
 

@@ -11,16 +11,21 @@ use crate::model::{
 };
 use crate::perception::{LivePerceptionStore, NpcLiveAwareness};
 use crate::ports::{
-    DebugCallbackPort, KnowledgeGraphPort, LLMPort, LlmMessage, LlmRequest, NoopDebugCallback,
-    PropagationPolicyPort, SimulatedOutcome, SimulationPolicyPort, TTSPort, ToolCall,
-    ToolDefinition, ToolKind, VisionPort, WorldActionMCPPort,
+    DebugCallbackPort, KnowledgeGraphPort, LLMPort, LlmMessage, LlmRequest, LlmResponse,
+    NoopDebugCallback, PropagationPolicyPort, SimulatedOutcome, SimulationPolicyPort, TTSPort,
+    ToolCall, ToolDefinition, ToolKind, VisionPort, WorldActionMCPPort,
 };
+use crate::prompt_engine::{PromptTemplateBlock, PromptTemplateEngine};
 use crate::protocol::{GameCommand, InputMode};
 use crate::scheduler::{
     CallbackClockMode, CallbackGuards, NpcCallbackScheduler, ScheduleCallbackRequest,
     ScheduledCallback, current_wall_ms,
 };
 use crate::simulation::{DefaultWorldSimulationEngine, run_gossip_tick};
+use crate::telemetry::AiCostTracker;
+use crate::token_budget::{
+    TokenBudgetStore, compact_turn_messages, prune_tool_observation, trim_knowledge_nodes,
+};
 use crate::triggers::format_anomaly_tag;
 use crate::world_pack::WorldPack;
 use serde::{Deserialize, Serialize};
@@ -97,6 +102,9 @@ pub struct AgentOrchestrator {
     live_perception: Arc<LivePerceptionStore>,
     dialogue_fsm: Arc<DialogueStateMachine>,
     callback_scheduler: Arc<NpcCallbackScheduler>,
+    cost_tracker: Arc<AiCostTracker>,
+    token_budget: Arc<TokenBudgetStore>,
+    prompt_engine: Arc<PromptTemplateEngine>,
     prewarm_cache: RwLock<HashMap<EntityId, PrewarmedContext>>,
     summarize_every_turns: u32,
     turn_counters: RwLock<HashMap<EntityId, u32>>,
@@ -111,6 +119,7 @@ impl AgentOrchestrator {
         tts: Arc<dyn TTSPort>,
         mcp: Arc<dyn WorldActionMCPPort>,
     ) -> Self {
+        let initial_model = llm.active_model();
         Self {
             world_pack,
             kg,
@@ -125,6 +134,9 @@ impl AgentOrchestrator {
             live_perception: Arc::new(LivePerceptionStore::default()),
             dialogue_fsm: Arc::new(DialogueStateMachine::new()),
             callback_scheduler: Arc::new(NpcCallbackScheduler::default()),
+            cost_tracker: Arc::new(AiCostTracker::new(initial_model)),
+            token_budget: Arc::new(TokenBudgetStore::default()),
+            prompt_engine: Arc::new(PromptTemplateEngine::default()),
             prewarm_cache: RwLock::new(HashMap::new()),
             summarize_every_turns: 4,
             turn_counters: RwLock::new(HashMap::new()),
@@ -166,6 +178,95 @@ impl AgentOrchestrator {
 
     pub fn callback_scheduler(&self) -> Arc<NpcCallbackScheduler> {
         self.callback_scheduler.clone()
+    }
+
+    pub fn cost_tracker(&self) -> Arc<AiCostTracker> {
+        self.cost_tracker.clone()
+    }
+
+    pub fn token_budget(&self) -> Arc<TokenBudgetStore> {
+        self.token_budget.clone()
+    }
+
+    pub fn prompt_engine(&self) -> Arc<PromptTemplateEngine> {
+        self.prompt_engine.clone()
+    }
+
+    /// Updates or inserts a Prompt Studio template block (journal#166) and emits `prompt:block_updated`.
+    pub async fn upsert_prompt_block(&self, block: PromptTemplateBlock) -> PromptTemplateBlock {
+        let updated = self.prompt_engine.upsert_block(block);
+        self.debug_cb
+            .emit(
+                "prompt:block_updated",
+                serde_json::json!({
+                    "id": updated.id,
+                    "kind": updated.kind,
+                    "scope": updated.scope,
+                    "enabled": updated.enabled,
+                    "priority": updated.priority,
+                }),
+            )
+            .await;
+        updated
+    }
+
+    /// Switches the active LLM model at runtime (journal#153) and emits `telemetry:model_switched`.
+    pub async fn set_active_model(&self, model: String) -> DomainResult<String> {
+        let old_model = self.llm.active_model();
+        let new_model = self.llm.set_model(model)?;
+        self.cost_tracker.set_active_model(new_model.clone());
+        self.debug_cb
+            .emit(
+                "telemetry:model_switched",
+                serde_json::json!({
+                    "old_model": old_model,
+                    "new_model": new_model,
+                }),
+            )
+            .await;
+        Ok(new_model)
+    }
+
+    /// Invokes `LLMPort::generate`, records any reported token usage in `AiCostTracker`,
+    /// and emits `telemetry:usage_recorded` (journal#153).
+    async fn invoke_llm(&self, req: LlmRequest, npc_id: &str) -> DomainResult<LlmResponse> {
+        let model = self.llm.active_model();
+        let resp = self.llm.generate(req).await?;
+        if let Some(usage) = resp.usage {
+            let (delta_usd, snap) = self.cost_tracker.record_usage(&model, usage);
+            self.debug_cb
+                .emit(
+                    "telemetry:usage_recorded",
+                    serde_json::json!({
+                        "npc_id": npc_id,
+                        "model": model,
+                        "prompt_tokens": usage.prompt_tokens,
+                        "completion_tokens": usage.completion_tokens,
+                        "total_tokens": usage.total_tokens,
+                        "delta_usd": delta_usd,
+                        "session_total_tokens": snap.total_tokens,
+                        "session_estimated_usd": snap.estimated_usd,
+                    }),
+                )
+                .await;
+            if let Some(soft_cap) = self.token_budget.get().session_usd_soft_cap
+                && snap.estimated_usd >= soft_cap
+            {
+                self.debug_cb
+                    .emit(
+                        "budget:soft_cap_reached",
+                        serde_json::json!({
+                            "npc_id": npc_id,
+                            "model": model,
+                            "session_estimated_usd": snap.estimated_usd,
+                            "session_usd_soft_cap": soft_cap,
+                            "session_total_tokens": snap.total_tokens,
+                        }),
+                    )
+                    .await;
+            }
+        }
+        Ok(resp)
     }
 
     pub fn with_summarize_every_turns(mut self, turns: u32) -> Self {
@@ -843,40 +944,46 @@ impl AgentOrchestrator {
 
         // Turn 1: NPC A speaks to NPC B
         let resp_a = self
-            .llm
-            .generate(LlmRequest {
-                npc: npc_a.clone(),
-                knowledge: view_a.clone(),
-                scene: scene.clone(),
-                user_message: gossip_prompt,
-                system_directives: format!(
-                    "Short 1-2 sentence radiant banter with {} in {}.",
-                    npc_b.name, location_id
-                ),
-                available_tools: vec![],
-                vision_context: None,
-                turn_messages: vec![],
-                state_augmentation: String::new(),
-            })
+            .invoke_llm(
+                LlmRequest {
+                    npc: npc_a.clone(),
+                    knowledge: view_a.clone(),
+                    scene: scene.clone(),
+                    user_message: gossip_prompt,
+                    system_directives: format!(
+                        "Short 1-2 sentence radiant banter with {} in {}.",
+                        npc_b.name, location_id
+                    ),
+                    available_tools: vec![],
+                    vision_context: None,
+                    turn_messages: vec![],
+                    state_augmentation: String::new(),
+                    rendered_system_prompt: None,
+                },
+                &npc_a.id,
+            )
             .await?;
 
         // Turn 2: NPC B replies to NPC A
         let resp_b = self
-            .llm
-            .generate(LlmRequest {
-                npc: npc_b.clone(),
-                knowledge: view_b.clone(),
-                scene: scene.clone(),
-                user_message: format!("{} says: \"{}\"", npc_a.name, resp_a.reply_text),
-                system_directives: format!(
-                    "Short 1-2 sentence radiant banter reply to {} in {}.",
-                    npc_a.name, location_id
-                ),
-                available_tools: vec![],
-                vision_context: None,
-                turn_messages: vec![],
-                state_augmentation: String::new(),
-            })
+            .invoke_llm(
+                LlmRequest {
+                    npc: npc_b.clone(),
+                    knowledge: view_b.clone(),
+                    scene: scene.clone(),
+                    user_message: format!("{} says: \"{}\"", npc_a.name, resp_a.reply_text),
+                    system_directives: format!(
+                        "Short 1-2 sentence radiant banter reply to {} in {}.",
+                        npc_a.name, location_id
+                    ),
+                    available_tools: vec![],
+                    vision_context: None,
+                    turn_messages: vec![],
+                    state_augmentation: String::new(),
+                    rendered_system_prompt: None,
+                },
+                &npc_b.id,
+            )
             .await?;
 
         let mut deltas = Vec::new();
@@ -1430,6 +1537,27 @@ impl AgentOrchestrator {
             )
             .await;
 
+        let proactive_directives =
+            "Initiate a brief, natural in-character remark based on your scheduled reminder.";
+        let rendered_prompt = self.prompt_engine.compose(
+            &npc,
+            &knowledge,
+            &scene,
+            proactive_directives,
+            anomaly_tag.as_deref(),
+        );
+        self.debug_cb
+            .emit(
+                "prompt:composed",
+                serde_json::json!({
+                    "npc_id": npc.id,
+                    "block_count": rendered_prompt.blocks.len(),
+                    "block_ids": rendered_prompt.blocks.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(),
+                    "char_len": rendered_prompt.full_text.len(),
+                }),
+            )
+            .await;
+
         let req = LlmRequest {
             npc: npc.clone(),
             knowledge,
@@ -1438,14 +1566,15 @@ impl AgentOrchestrator {
                 "[SCHEDULED CALLBACK '{}' FIRED]: {}",
                 cb.label, cb.reason
             ),
-            system_directives: "Initiate a brief, natural in-character remark based on your scheduled reminder.".into(),
+            system_directives: proactive_directives.into(),
             available_tools: eligible_tools,
             vision_context: None,
             turn_messages: vec![],
             state_augmentation,
+            rendered_system_prompt: Some(rendered_prompt.full_text),
         };
 
-        let llm_resp = self.llm.generate(req).await?;
+        let llm_resp = self.invoke_llm(req, &npc.id).await?;
         let reply_text = if llm_resp.reply_text.trim().is_empty() {
             "...".to_string()
         } else {
@@ -1596,8 +1725,43 @@ impl AgentOrchestrator {
 
         // 4. Generalized Multi-Step PASM Communication Iteration + Bounded Agentic Tool Loop
         //    ([Pre-Speech Query Tools] -> Speak -> [Post-Speech ActionDecision Tools])
-        //    (journal#146, journal#148, journal#150, journal#160, INV-3: zero text/regex parsing!).
-        const MAX_ITERATION_STEPS: usize = 4;
+        //    (journal#146, journal#148, journal#150, journal#160, journal#161, INV-3: zero text/regex parsing!).
+        let budget = self.token_budget.get();
+        let (knowledge, dropped_nodes) = trim_knowledge_nodes(&knowledge, budget.max_context_chars);
+        if dropped_nodes > 0 {
+            self.debug_cb
+                .emit(
+                    "budget:context_compacted",
+                    serde_json::json!({
+                        "npc_id": npc.id,
+                        "kind": "knowledge_nodes",
+                        "dropped_count": dropped_nodes,
+                        "max_context_chars": budget.max_context_chars,
+                    }),
+                )
+                .await;
+        }
+
+        let rendered_prompt = self.prompt_engine.compose(
+            &npc,
+            &knowledge,
+            scene,
+            &system_directives,
+            anomaly_tag.as_deref(),
+        );
+        self.debug_cb
+            .emit(
+                "prompt:composed",
+                serde_json::json!({
+                    "npc_id": npc.id,
+                    "block_count": rendered_prompt.blocks.len(),
+                    "block_ids": rendered_prompt.blocks.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(),
+                    "char_len": rendered_prompt.full_text.len(),
+                }),
+            )
+            .await;
+
+        let max_iteration_steps = budget.max_steps_per_turn.max(1);
         let (mut current_phase, mut state_augmentation) =
             self.dialogue_fsm
                 .begin_turn(npc_id, anomaly_tag.as_deref(), None);
@@ -1629,7 +1793,24 @@ impl AgentOrchestrator {
         let mut relationship_delta: Option<f32> = None;
         let mut new_trait: Option<String> = None;
 
-        for step in 1..=MAX_ITERATION_STEPS {
+        for step in 1..=max_iteration_steps {
+            let (compacted_msgs, dropped_msgs) =
+                compact_turn_messages(&turn_messages, budget.max_context_chars);
+            if dropped_msgs > 0 {
+                turn_messages = compacted_msgs;
+                self.debug_cb
+                    .emit(
+                        "budget:context_compacted",
+                        serde_json::json!({
+                            "npc_id": npc.id,
+                            "kind": "turn_messages",
+                            "step": step,
+                            "dropped_count": dropped_msgs,
+                            "max_context_chars": budget.max_context_chars,
+                        }),
+                    )
+                    .await;
+            }
             let fsm_snapshot = self.dialogue_fsm.state_for(npc_id);
             self.debug_cb
                 .emit(
@@ -1654,9 +1835,10 @@ impl AgentOrchestrator {
                 vision_context: vision_context.clone(),
                 turn_messages: turn_messages.clone(),
                 state_augmentation: state_augmentation.clone(),
+                rendered_system_prompt: Some(rendered_prompt.full_text.clone()),
             };
 
-            let llm_resp = self.llm.generate(request).await?;
+            let llm_resp = self.invoke_llm(request, &npc.id).await?;
             if relationship_delta.is_none() {
                 relationship_delta = llm_resp.relationship_delta;
             }
@@ -1794,10 +1976,26 @@ impl AgentOrchestrator {
                     if is_query_tool(&call.name) {
                         called_read_only = true;
                         let obs_json = self.execute_query_tool(commit_id, &npc, call).await;
+                        let (bounded_obs, dropped_chars) =
+                            prune_tool_observation(&obs_json, budget.max_tool_observation_chars);
+                        if dropped_chars > 0 {
+                            self.debug_cb
+                                .emit(
+                                    "budget:tool_observation_pruned",
+                                    serde_json::json!({
+                                        "npc_id": npc.id,
+                                        "tool": call.name,
+                                        "original_chars": obs_json.chars().count(),
+                                        "dropped_chars": dropped_chars,
+                                        "max_tool_observation_chars": budget.max_tool_observation_chars,
+                                    }),
+                                )
+                                .await;
+                        }
                         tool_results.push(LlmMessage::Tool {
                             tool_call_id: call.id.clone(),
                             name: call.name.clone(),
-                            content: obs_json,
+                            content: bounded_obs,
                         });
                         continue;
                     }
@@ -1953,7 +2151,7 @@ impl AgentOrchestrator {
                 turn_messages.extend(tool_results);
 
                 // Loop if we still need a spoken reply OR if the model queried read-only perception.
-                if (spoken_reply.is_none() || called_read_only) && step < MAX_ITERATION_STEPS {
+                if (spoken_reply.is_none() || called_read_only) && step < max_iteration_steps {
                     let (next_phase, next_aug) =
                         self.dialogue_fsm.enter_tool_observation(npc_id, &called_names);
                     current_phase = next_phase;
@@ -1975,7 +2173,7 @@ impl AgentOrchestrator {
                 // post-speech `ToolKind::Action` MCP tool(s) for what it just said.
                 if !action_tool_names.is_empty()
                     && executed_side_effect_tools == 0
-                    && step < MAX_ITERATION_STEPS
+                    && step < max_iteration_steps
                 {
                     turn_messages.push(LlmMessage::Assistant {
                         content: spoken_reply.clone(),

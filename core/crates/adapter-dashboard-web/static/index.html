@@ -140,12 +140,30 @@
       <button class="tab-btn" data-tab="aftermath">Aftermath (<span id="aftermathCount">0</span>)</button>
       <button class="tab-btn" data-tab="gossip">Memory (<span id="gossipCount">0</span>)</button>
       <button class="tab-btn" data-tab="awareness">Live (<span id="awarenessCount">0</span>)</button>
+      <button class="tab-btn" data-tab="studio">Studio</button>
     </div>
     <div class="scroll" id="journalList"></div>
     <div class="scroll" id="questList" style="display:none"></div>
     <div class="scroll" id="aftermathList" style="display:none"></div>
     <div class="scroll" id="gossipList" style="display:none"></div>
     <div class="scroll" id="awarenessList" style="display:none"></div>
+    <div class="scroll" id="studioPanel" style="display:none">
+      <div class="journal-entry">
+        <div class="journal-kind">AI Cost Control &amp; OpenAI Model Selector</div>
+        <div id="costSummary" style="margin:6px 0;font-size:12px">Loading...</div>
+        <div style="display:flex;gap:6px;align-items:center">
+          <select id="modelSelect"></select>
+          <button id="btnSwitchModel">Switch Model</button>
+          <button id="btnResetCost">Reset</button>
+        </div>
+      </div>
+      <div class="journal-entry">
+        <div class="journal-kind">Modular Prompt Studio</div>
+        <div id="promptBlocks" style="margin:6px 0"></div>
+        <button id="btnPreviewPrompt">Preview Prompt for Selected NPC</button>
+        <pre id="promptPreview" style="white-space:pre-wrap;font-size:11px;margin-top:6px;color:#cbd5e1"></pre>
+      </div>
+    </div>
   </aside>
 </main>
 
@@ -453,9 +471,59 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
     document.getElementById('aftermathList').style.display = tab === 'aftermath' ? 'block' : 'none';
     document.getElementById('gossipList').style.display = tab === 'gossip' ? 'block' : 'none';
     document.getElementById('awarenessList').style.display = tab === 'awareness' ? 'block' : 'none';
+    document.getElementById('studioPanel').style.display = tab === 'studio' ? 'block' : 'none';
     if (tab === 'awareness') loadAwareness();
+    if (tab === 'studio') loadStudio();
   };
 });
+
+async function loadStudio() {
+  const cost = await fetchJson('/api/telemetry/cost');
+  document.getElementById('costSummary').innerHTML =
+    `Model: <strong>${cost.active_model}</strong> | Calls: ${cost.total_calls} | Tokens: ${cost.total_tokens} (in ${cost.prompt_tokens} / out ${cost.completion_tokens}) | Est: <strong>$${cost.estimated_usd.toFixed(4)}</strong>`;
+  const sel = document.getElementById('modelSelect');
+  sel.innerHTML = cost.available_models.map(m =>
+    `<option value="${m}" ${m === cost.active_model ? 'selected' : ''}>${m}</option>`
+  ).join('');
+  const pr = await fetchJson('/api/prompts');
+  document.getElementById('promptBlocks').innerHTML = pr.blocks.map(b =>
+    `<div style="margin-bottom:6px;padding:6px;border:1px solid var(--border);border-radius:4px">
+      <strong>${b.id}</strong> <span class="badge">${b.kind}</span>
+      <label style="float:right;font-size:11px"><input type="checkbox" ${b.enabled ? 'checked' : ''} onchange="togglePromptBlock('${b.id}', this.checked)"> enabled</label>
+      <div style="font-size:11px;color:var(--muted);margin-top:3px">${b.template.slice(0, 120)}</div>
+    </div>`
+  ).join('');
+  window._promptBlocks = pr.blocks;
+}
+window.togglePromptBlock = async (id, enabled) => {
+  const blk = (window._promptBlocks || []).find(b => b.id === id);
+  if (!blk) return;
+  await fetchJson('/api/prompts/block', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...blk, enabled })
+  });
+  await loadStudio();
+};
+document.getElementById('btnSwitchModel').onclick = async () => {
+  const model = document.getElementById('modelSelect').value;
+  await fetchJson('/api/telemetry/model', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model })
+  });
+  await loadStudio();
+};
+document.getElementById('btnResetCost').onclick = async () => {
+  await fetchJson('/api/telemetry/reset', { method: 'POST' });
+  await loadStudio();
+};
+document.getElementById('btnPreviewPrompt').onclick = async () => {
+  const npc_id = document.getElementById('simNpc').value || '0x0002BF9E';
+  const prev = await fetchJson('/api/prompts/preview', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ npc_id, game_time_hours: state.gameTime })
+  });
+  document.getElementById('promptPreview').textContent = prev.full_text || JSON.stringify(prev, null, 2);
+};
 setInterval(loadAwareness, 2000);
 document.getElementById('btnSilentCrime').onclick = async () => {
   await fetchJson('/api/sim/world_event', {

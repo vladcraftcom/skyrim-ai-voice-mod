@@ -154,7 +154,146 @@ pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
         .route("/api/sim/gossip_tick", post(sim_gossip_tick_handler))
         .route("/api/debug/scheduler", get(debug_scheduler_list_handler))
         .route("/api/sim/tick-scheduler", post(sim_tick_scheduler_handler))
+        .route("/api/telemetry/cost", get(telemetry_cost_handler))
+        .route("/api/telemetry/model", post(telemetry_set_model_handler))
+        .route("/api/telemetry/reset", post(telemetry_reset_handler))
+        .route(
+            "/api/telemetry/budget",
+            get(telemetry_get_budget_handler).post(telemetry_set_budget_handler),
+        )
+        .route("/api/prompts", get(prompts_list_handler))
+        .route("/api/prompts/block", post(prompts_upsert_block_handler))
+        .route("/api/prompts/preview", post(prompts_preview_handler))
         .with_state(runtime)
+}
+
+#[derive(Deserialize)]
+pub struct SetModelRequest {
+    pub model: String,
+}
+
+async fn telemetry_cost_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
+    (StatusCode::OK, Json(rt.orchestrator.cost_tracker().snapshot())).into_response()
+}
+
+async fn telemetry_set_model_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(req): Json<SetModelRequest>,
+) -> impl IntoResponse {
+    match rt.orchestrator.set_active_model(req.model).await {
+        Ok(active_model) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "active_model": active_model,
+                "snapshot": rt.orchestrator.cost_tracker().snapshot(),
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn telemetry_reset_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
+    let snap = rt.orchestrator.cost_tracker().reset();
+    (StatusCode::OK, Json(snap)).into_response()
+}
+
+async fn telemetry_get_budget_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
+    (StatusCode::OK, Json(rt.orchestrator.token_budget().get())).into_response()
+}
+
+async fn telemetry_set_budget_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(policy): Json<domain::TokenBudgetPolicy>,
+) -> impl IntoResponse {
+    let updated = rt.orchestrator.token_budget().set(policy);
+    (StatusCode::OK, Json(updated)).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct PromptPreviewRequest {
+    pub npc_id: String,
+    #[serde(default)]
+    pub commit_id: Option<String>,
+    #[serde(default)]
+    pub game_time_hours: Option<f64>,
+    #[serde(default)]
+    pub directives: Option<String>,
+}
+
+async fn prompts_list_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
+    let blocks = rt.orchestrator.prompt_engine().list_blocks();
+    (StatusCode::OK, Json(serde_json::json!({ "blocks": blocks }))).into_response()
+}
+
+async fn prompts_upsert_block_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(block): Json<domain::PromptTemplateBlock>,
+) -> impl IntoResponse {
+    let updated = rt.orchestrator.upsert_prompt_block(block).await;
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true, "block": updated }))).into_response()
+}
+
+async fn prompts_preview_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(req): Json<PromptPreviewRequest>,
+) -> impl IntoResponse {
+    let cid = match req.commit_id {
+        Some(c) => c,
+        None => match rt.kg.head().await {
+            Ok(Some(c)) => c,
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "no active commit" })),
+                )
+                    .into_response();
+            }
+        },
+    };
+    let gt = req.game_time_hours.unwrap_or(10.0);
+    let npc = match rt.kg.get_npc(&cid, &req.npc_id).await {
+        Ok(Some(n)) => n,
+        _ => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": format!("NPC '{}' not found", req.npc_id) })),
+            )
+                .into_response();
+        }
+    };
+    let knowledge = match rt.kg.query_for_npc(&cid, &req.npc_id, gt).await {
+        Ok(k) => k,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let scene = SceneContext {
+        location_id: npc.current_location.clone(),
+        weather: Some("Clear".into()),
+        game_time_hours: gt,
+        player_activity: None,
+        npc_activity: None,
+        nearby_npcs: vec![],
+        nearby_items: vec![],
+    };
+    let directives = req
+        .directives
+        .unwrap_or_else(|| "Respond naturally in-character.".into());
+    let rendered = rt
+        .orchestrator
+        .prompt_engine()
+        .compose(&npc, &knowledge, &scene, &directives, None);
+    (StatusCode::OK, Json(rendered)).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -1098,5 +1237,65 @@ mod tests {
         assert!(journal_m3.iter().any(|e| e.kind == "memory_committed"));
         assert!(journal_m3.iter().any(|e| e.kind == "social_gossip"));
         assert!(journal_m3.iter().any(|e| e.kind == "radiant_banter"));
+
+        // M6: Prompt Studio & Cost/Budget Telemetry endpoints
+        let prompts: serde_json::Value = client
+            .get(format!("http://{addr}/api/prompts"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(prompts["blocks"].as_array().unwrap().len() >= 5);
+
+        client
+            .post(format!("http://{addr}/api/prompts/block"))
+            .json(&serde_json::json!({
+                "id": "npc_ralof_studio_test",
+                "kind": "mood",
+                "scope": { "scope": "npc", "target_id": "0x0002BF9E" },
+                "enabled": true,
+                "priority": 25,
+                "template": "Mood: Studio override active for {{name}}."
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        let preview: serde_json::Value = client
+            .post(format!("http://{addr}/api/prompts/preview"))
+            .json(&serde_json::json!({ "npc_id": "0x0002BF9E", "game_time_hours": 42.0 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(preview["full_text"]
+            .as_str()
+            .unwrap()
+            .contains("Studio override active for Ralof."));
+
+        let switched: serde_json::Value = client
+            .post(format!("http://{addr}/api/telemetry/model"))
+            .json(&serde_json::json!({ "model": "gpt-4.1-mini" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(switched["active_model"].as_str().unwrap(), "gpt-4.1-mini");
+
+        let budget: serde_json::Value = client
+            .get(format!("http://{addr}/api/telemetry/budget"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(budget["max_context_chars"].as_u64().unwrap() >= 256);
     }
 }

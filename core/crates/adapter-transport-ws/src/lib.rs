@@ -1324,6 +1324,44 @@ impl SidecarRuntime {
                 );
                 Ok(Vec::new())
             }
+            GameEvent::SetLlmModel { model } => {
+                let active = self.orchestrator.set_active_model(model).await?;
+                self.record_journal(
+                    None,
+                    "model_switched",
+                    format!("Switched active OpenAI model to '{active}'"),
+                    serde_json::json!({ "active_model": active }),
+                );
+                Ok(vec![GameCommand::ShowNotification {
+                    text: format!("Skyrim AI: Active model switched to {active}"),
+                }])
+            }
+            GameEvent::RequestAiCostMenu => {
+                let snap = self.orchestrator.cost_tracker().snapshot();
+                let req_id = format!("req_cost_{}", uuid::Uuid::new_v4().simple());
+                self.debug_cb
+                    .emit(
+                        "ui:cost_menu_opened",
+                        serde_json::json!({
+                            "request_id": req_id,
+                            "active_model": snap.active_model,
+                            "total_tokens": snap.total_tokens,
+                            "estimated_usd": snap.estimated_usd,
+                            "total_calls": snap.total_calls,
+                        }),
+                    )
+                    .await;
+                Ok(vec![GameCommand::ShowAiCostMenu {
+                    request_id: req_id,
+                    active_model: snap.active_model,
+                    available_models: snap.available_models,
+                    prompt_tokens: snap.prompt_tokens,
+                    completion_tokens: snap.completion_tokens,
+                    total_tokens: snap.total_tokens,
+                    estimated_usd: snap.estimated_usd,
+                    calls_count: snap.total_calls,
+                }])
+            }
         }
     }
 }
@@ -2274,5 +2312,38 @@ mod tests {
         assert!(matches!(cmds1[0], GameCommand::ShowNotification { .. }));
         let journal = runtime.journal.lock().unwrap().clone();
         assert!(journal.iter().any(|e| e.kind == "sensory_trigger"));
+    }
+
+    #[tokio::test]
+    async fn m6_1_cost_menu_and_model_switch_ws_roundtrip() {
+        let runtime = build_runtime();
+        let menu_cmds = runtime
+            .process_game_event(GameEvent::RequestAiCostMenu)
+            .await
+            .unwrap();
+        assert_eq!(menu_cmds.len(), 1);
+        assert!(matches!(
+            menu_cmds[0],
+            GameCommand::ShowAiCostMenu {
+                ref active_model,
+                ..
+            } if !active_model.is_empty()
+        ));
+
+        let switch_cmds = runtime
+            .process_game_event(GameEvent::SetLlmModel {
+                model: "gpt-4.1-mini".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(switch_cmds.len(), 1);
+        assert!(matches!(
+            switch_cmds[0],
+            GameCommand::ShowNotification { ref text } if text.contains("gpt-4.1-mini")
+        ));
+        assert_eq!(
+            runtime.orchestrator.cost_tracker().active_model(),
+            "gpt-4.1-mini"
+        );
     }
 }

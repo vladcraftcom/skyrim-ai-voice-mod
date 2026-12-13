@@ -5,6 +5,7 @@ use crate::model::{
     SubgraphView, VoiceProfile, WorldEvent,
 };
 use crate::protocol::{GameCommand, GameEvent};
+use crate::telemetry::LlmUsage;
 use crate::world_pack::WorldPack;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -80,6 +81,9 @@ pub struct LlmRequest {
     /// Fresh PASM State-Based Prompt Augmentation injected on EVERY LLM call.
     #[serde(default)]
     pub state_augmentation: String,
+    /// Optional pre-composed modular system prompt from `PromptTemplateEngine` (journal#166).
+    #[serde(default)]
+    pub rendered_system_prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -89,6 +93,9 @@ pub struct LlmResponse {
     pub tool_calls: Vec<ToolCall>,
     pub relationship_delta: Option<f32>,
     pub new_trait: Option<String>,
+    /// Optional provider-reported token usage (OpenAI `usage.prompt_tokens` / `completion_tokens`, journal#153).
+    #[serde(default)]
+    pub usage: Option<LlmUsage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -246,6 +253,16 @@ pub trait ASRPort: Send + Sync {
 #[async_trait]
 pub trait LLMPort: Send + Sync {
     async fn generate(&self, request: LlmRequest) -> DomainResult<LlmResponse>;
+
+    /// Returns the currently active model identifier (e.g. `"gpt-4o-mini"`, journal#153).
+    fn active_model(&self) -> String {
+        "mock-llm".to_string()
+    }
+
+    /// Switches the active model at runtime without restarting the sidecar (journal#153).
+    fn set_model(&self, model: String) -> DomainResult<String> {
+        Ok(model)
+    }
 }
 
 /// Outbound Port: Text-to-speech + NPC voice-profile resolution.
