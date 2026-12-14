@@ -151,6 +151,10 @@ bool GameCommandExecutor::DispatchCommandJson(const std::string& json) {
         ExecuteSpawnActor(json);
         return true;
     }
+    if (json.find("\"type\":\"spawn_skirmish\"") != std::string::npos) {
+        ExecuteSpawnSkirmish(json);
+        return true;
+    }
     if (json.find("\"type\":\"spawn_custom_item\"") != std::string::npos) {
         ExecuteSpawnCustomItem(json);
         return true;
@@ -442,10 +446,13 @@ void GameCommandExecutor::ExecuteSpawnItem(const std::string& json) {
 }
 
 void GameCommandExecutor::ExecuteSpawnCourierNote(const std::string& json) {
-    std::string reqId = ExtractJsonString(json, "request_id");
-    std::string title = ExtractJsonString(json, "title");
-    std::string sender = ExtractJsonString(json, "sender");
-    std::string body = ExtractJsonString(json, "body");
+    // Extract from inner "payload" object so "body" doesn't match the outer Envelope.body field!
+    size_t payloadPos = json.find("\"payload\"");
+    std::string pjson = (payloadPos != std::string::npos) ? json.substr(payloadPos) : json;
+    std::string reqId = ExtractJsonString(pjson, "request_id");
+    std::string title = ExtractJsonString(pjson, "title");
+    std::string sender = ExtractJsonString(pjson, "sender");
+    std::string body = ExtractJsonString(pjson, "body");
     if (title.empty()) title = "Courier's Letter";
 
     auto* taskIfc = SKSE::GetTaskInterface();
@@ -539,13 +546,35 @@ void GameCommandExecutor::ExecuteSpawnCourierNote(const std::string& json) {
         std::string hudMsg = "Courier approaching with: " + title;
         RE::SendHUDMessage::ShowHUDMessage(hudMsg.c_str());
 
+        // M17-3 (journal#343): Show readable native Skyrim letter dialog with the dynamic LLM-generated
+        // sender, title, and body text so the player can read every word of the letter in-game.
+        bool letterDialogQueued = false;
+        if (!body.empty()) {
+            if (auto* msgData = RE::UIMessageDataFactory::Create<RE::MessageBoxData>()) {
+                std::string fullLetter = title;
+                if (!sender.empty()) {
+                    fullLetter += "\nFrom: " + sender;
+                }
+                fullLetter += "\n\n" + body;
+                msgData->bodyText = fullLetter.c_str();
+                msgData->buttonText.push_back(RE::BSString("Accept & Keep Letter"));
+                msgData->cancelButtonIndex = 0;
+                msgData->isCancellable = true;
+                msgData->useHtml = false;
+                msgData->verticalButtons = false;
+                RE::MessageBoxMenu::QueueMessage(msgData);
+                letterDialogQueued = true;
+            }
+        }
+
         std::ostringstream data;
         data << "{\"courier_id\":\"" << courierHex << "\","
              << "\"note_form_id\":\"" << WitnessResolver::FormatFormId(noteForm->GetFormID()) << "\","
              << "\"quest_found\":" << (courierQuest ? "true" : "false") << ","
              << "\"quest_running\":" << (courierQuest && courierQuest->IsRunning() ? "true" : "false") << ","
              << "\"container_found\":" << (courierContainer ? "true" : "false") << ","
-             << "\"vm_dispatched\":" << (vmDispatched ? "true" : "false") << "}";
+             << "\"vm_dispatched\":" << (vmDispatched ? "true" : "false") << ","
+             << "\"letter_dialog_queued\":" << (letterDialogQueued ? "true" : "false") << "}";
 
         WriteExecLog("SpawnCourierNote ok: courier=" + courierHex + " vm=" + (vmDispatched ? "true" : "false") + " title=" + title);
         SidecarClient::GetSingleton()->SendCommandAck(
@@ -1453,6 +1482,173 @@ void GameCommandExecutor::ExecuteSpawnCustomItem(const std::string& json) {
             "\",\"base_form_id\":\"" + EscapeJsonVal(baseFormHex) +
             "\",\"custom_name\":\"" + EscapeJsonVal(customName) +
             "\",\"temper_health_mult\":" + std::to_string(temperMult) + "}"
+        );
+    });
+}
+
+void GameCommandExecutor::ExecuteSpawnSkirmish(const std::string& json) {
+    std::string reqId = ExtractJsonString(json, "request_id");
+    std::string encounterId = ExtractJsonString(json, "encounter_id");
+    std::string sideAHex = ExtractJsonString(json, "side_a_base_form_id");
+    std::string sideBHex = ExtractJsonString(json, "side_b_base_form_id");
+    std::string sideALabel = ExtractJsonString(json, "side_a_label");
+    std::string sideBLabel = ExtractJsonString(json, "side_b_label");
+    std::string summary = ExtractJsonString(json, "summary");
+    int sideACount = static_cast<int>(ExtractJsonNumber(json, "side_a_count", 2.0));
+    int sideBCount = static_cast<int>(ExtractJsonNumber(json, "side_b_count", 2.0));
+    float distMeters = static_cast<float>(ExtractJsonNumber(json, "distance_meters", 14.0));
+    if (sideACount < 1) sideACount = 1;
+    if (sideACount > 5) sideACount = 5;
+    if (sideBCount < 1) sideBCount = 1;
+    if (sideBCount > 5) sideBCount = 5;
+    if (distMeters < 6.0f) distMeters = 6.0f;
+    if (distMeters > 35.0f) distMeters = 35.0f;
+
+    auto* taskIfc = SKSE::GetTaskInterface();
+    if (!taskIfc) {
+        SidecarClient::GetSingleton()->SendCommandAck(
+            reqId, "spawn_skirmish", false, "SKSE TaskInterface unavailable", "{}");
+        return;
+    }
+
+    taskIfc->AddTask([reqId, encounterId, sideAHex, sideBHex, sideALabel, sideBLabel, summary, sideACount, sideBCount, distMeters]() {
+        auto* player = RE::PlayerCharacter::GetSingleton();
+        auto* dataHandler = RE::TESDataHandler::GetSingleton();
+        if (!player || !dataHandler || !player->GetParentCell()) {
+            SidecarClient::GetSingleton()->SendCommandAck(
+                reqId, "spawn_skirmish", false, "Player or parent cell unavailable", "{}");
+            return;
+        }
+
+        auto resolveNpcBase = [&](const std::string& hex, const std::string& labelHint) -> RE::TESNPC* {
+            RE::FormID fid = ParseHexFormId(hex);
+            if (fid != 0) {
+                if (auto* npc = RE::TESForm::LookupByID<RE::TESNPC>(fid)) {
+                    return npc;
+                }
+            }
+            // Fallback scan of real TESNPC records by keyword (handles leveled lists / mod load orders)
+            std::string lowerHint = labelHint;
+            std::transform(lowerHint.begin(), lowerHint.end(), lowerHint.begin(), ::tolower);
+            // Extract first word of labelHint (e.g. "Orc Hunter" -> "orc", "Raging Frost Troll" -> "troll")
+            std::string keyword = lowerHint;
+            if (lowerHint.find("troll") != std::string::npos) keyword = "troll";
+            else if (lowerHint.find("orc") != std::string::npos) keyword = "orc";
+            else if (lowerHint.find("wolf") != std::string::npos) keyword = "wolf";
+            else if (lowerHint.find("draugr") != std::string::npos) keyword = "draugr";
+            else if (lowerHint.find("guard") != std::string::npos) keyword = "guard";
+            else if (lowerHint.find("stormcloak") != std::string::npos) keyword = "stormcloak";
+            else if (lowerHint.find("imperial") != std::string::npos) keyword = "imperial";
+            else if (auto sp = lowerHint.find(' '); sp != std::string::npos) keyword = lowerHint.substr(0, sp);
+
+            RE::TESNPC* banditFallback = nullptr;
+            for (auto* npc : dataHandler->GetFormArray<RE::TESNPC>()) {
+                if (!npc || !npc->GetName() || npc->GetName()[0] == '\0') continue;
+                std::string n = npc->GetName();
+                std::transform(n.begin(), n.end(), n.begin(), ::tolower);
+                if (!keyword.empty() && n.find(keyword) != std::string::npos) {
+                    return npc;
+                }
+                if (!banditFallback && n.find("bandit") != std::string::npos) {
+                    banditFallback = npc;
+                }
+            }
+            return banditFallback;
+        };
+
+        auto* baseA = resolveNpcBase(sideAHex, sideALabel);
+        auto* baseB = resolveNpcBase(sideBHex, sideBLabel);
+        if (!baseA || !baseB) {
+            SidecarClient::GetSingleton()->SendCommandAck(
+                reqId, "spawn_skirmish", false,
+                "Could not resolve skirmish base forms: A=" + sideAHex + " B=" + sideBHex, "{}");
+            return;
+        }
+
+        auto* cell = player->GetParentCell();
+        auto* world = player->GetWorldspace();
+        const auto pPos = player->GetPosition();
+        const float heading = player->GetAngleZ();
+        const float fwdX = std::sin(heading);
+        const float fwdY = std::cos(heading);
+        const float rightX = std::cos(heading);
+        const float rightY = -std::sin(heading);
+        const float centerDist = distMeters * WitnessResolver::kUnitsPerMeter;
+        const float flankOffset = 4.0f * WitnessResolver::kUnitsPerMeter;
+
+        std::vector<RE::Actor*> squadA;
+        std::vector<RE::Actor*> squadB;
+        std::vector<std::string> idsA;
+        std::vector<std::string> idsB;
+
+        auto spawnSquad = [&](RE::TESBoundObject* baseObj, int count, float sideSign,
+                              const std::string& label, std::vector<RE::Actor*>& actors,
+                              std::vector<std::string>& ids) {
+            for (int i = 0; i < count; ++i) {
+                float spread = (static_cast<float>(i) - 0.5f * static_cast<float>(count - 1)) * 1.8f * WitnessResolver::kUnitsPerMeter;
+                RE::NiPoint3 pos{
+                    pPos.x + fwdX * (centerDist + spread) + rightX * (sideSign * flankOffset),
+                    pPos.y + fwdY * (centerDist + spread) + rightY * (sideSign * flankOffset),
+                    pPos.z + 20.0f
+                };
+                RE::NiPoint3 rot{ 0.0f, 0.0f, heading + (sideSign > 0.0f ? -1.57f : 1.57f) };
+                auto handle = dataHandler->CreateReferenceAtLocation(
+                    baseObj, pos, rot, cell, world, nullptr, nullptr, RE::ObjectRefHandle{}, false, false);
+                if (auto refPtr = handle.get(); auto* ref = refPtr.get()) {
+                    ref->MoveToNearestNavmesh();
+                    if (!label.empty()) {
+                        ref->SetDisplayName(RE::BSFixedString(label.c_str()), true);
+                    }
+                    if (auto* actor = ref->As<RE::Actor>()) {
+                        actors.push_back(actor);
+                    }
+                    ids.push_back(WitnessResolver::FormatFormId(ref->GetFormID()));
+                }
+            }
+        };
+
+        spawnSquad(baseA, sideACount, -1.0f, sideALabel, squadA, idsA);
+        spawnSquad(baseB, sideBCount, 1.0f, sideBLabel, squadB, idsB);
+
+        if (squadA.empty() || squadB.empty()) {
+            SidecarClient::GetSingleton()->SendCommandAck(
+                reqId, "spawn_skirmish", false, "Failed to spawn both skirmish squads", "{}");
+            return;
+        }
+
+        // Initiate mutual live combat between opposing squads so battle erupts organically!
+        for (size_t i = 0; i < squadA.size(); ++i) {
+            squadA[i]->StartCombat(squadB[i % squadB.size()]);
+        }
+        for (size_t i = 0; i < squadB.size(); ++i) {
+            squadB[i]->StartCombat(squadA[i % squadA.size()]);
+        }
+
+        std::string hudMsg = "[SKIRMISH] " + (summary.empty()
+            ? ((sideALabel.empty() ? "Squad A" : sideALabel) + " vs " + (sideBLabel.empty() ? "Squad B" : sideBLabel))
+            : summary);
+        RE::SendHUDMessage::ShowHUDMessage(hudMsg.c_str());
+
+        std::ostringstream data;
+        data << "{\"encounter_id\":\"" << EscapeJsonVal(encounterId) << "\",\"side_a_ids\":[";
+        for (size_t i = 0; i < idsA.size(); ++i) {
+            if (i > 0) data << ",";
+            data << "\"" << idsA[i] << "\"";
+        }
+        data << "],\"side_b_ids\":[";
+        for (size_t i = 0; i < idsB.size(); ++i) {
+            if (i > 0) data << ",";
+            data << "\"" << idsB[i] << "\"";
+        }
+        data << "]}";
+
+        WriteExecLog("SpawnSkirmish ok: " + hudMsg + " A=" + std::to_string(idsA.size()) + " B=" + std::to_string(idsB.size()));
+        SidecarClient::GetSingleton()->SendCommandAck(
+            reqId,
+            "spawn_skirmish",
+            true,
+            "Spawned skirmish (" + std::to_string(idsA.size()) + " vs " + std::to_string(idsB.size()) + ")",
+            data.str()
         );
     });
 }

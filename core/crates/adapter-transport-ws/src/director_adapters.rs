@@ -6,6 +6,7 @@
 //! - `LLMPort` (`SkyrimLlmDirectorAdapter`)
 //! - `DebugCallbackPort` (`SkyrimTelemetryAdapter`)
 
+use crate::scenario_router::{PendingScenarioQueue, SkyrimArchetypeRegistry};
 use crate::SessionJournalEntry;
 use async_trait::async_trait;
 use chrono::Utc;
@@ -219,12 +220,15 @@ impl KnowledgeAdapterPort for SkyrimKgConsequenceAdapter {
     }
 }
 
-/// Adapter 2: Bridges `consequence_engine::GameStreamAdapterPort` to Skyrim WS commands + SSE/Journal.
+/// Adapter 2: Bridges `consequence_engine::GameStreamAdapterPort` to Skyrim WS commands + SSE/Journal,
+/// with verified `SkyrimArchetypeRegistry` resolution and location-aware `PendingScenarioQueue` (M17-2).
 pub struct SkyrimGameStreamAdapter {
     pub outbound_cmd_tx: broadcast::Sender<Envelope<GameCommand>>,
     pub events_tx: broadcast::Sender<SessionJournalEntry>,
     pub journal: Arc<Mutex<Vec<SessionJournalEntry>>>,
     pub debug_cb: Arc<dyn DebugCallbackPort>,
+    pub archetypes: Arc<SkyrimArchetypeRegistry>,
+    pub pending_scenarios: Arc<PendingScenarioQueue>,
 }
 
 impl SkyrimGameStreamAdapter {
@@ -243,6 +247,193 @@ impl SkyrimGameStreamAdapter {
             .await;
         receivers
     }
+
+    /// Materializes a single `GameDirective` immediately into Skyrim WS `GameCommand`s + SSE/Journal.
+    /// Used both for immediate dispatch and when draining `PendingScenarioQueue` on `LocationEntered`.
+    pub async fn materialize_directive(&self, dir: &GameDirective, game_time_hours: f64) -> usize {
+        match dir {
+            GameDirective::DeliverContract {
+                quest_id,
+                sender,
+                title,
+                body,
+                target_location_id,
+                ..
+            } => {
+                let cmd = GameCommand::SpawnCourierNote {
+                    request_id: Some(format!(
+                        "req_courier_{}",
+                        &Uuid::new_v4().simple().to_string()[..8]
+                    )),
+                    quest_id: quest_id.clone(),
+                    sender: sender.clone(),
+                    title: title.clone(),
+                    body: body.clone(),
+                    target_location_id: target_location_id.clone(),
+                };
+                self.push_cmd(cmd, game_time_hours).await;
+                1
+            }
+            GameDirective::SpawnCustomArtifact {
+                item_id,
+                base_archetype_id,
+                custom_name,
+                lore_description,
+                power_multiplier,
+                value_bonus,
+                target_actor_id,
+                ..
+            } => {
+                let resolved_form = self.archetypes.resolve_item(base_archetype_id);
+                let cmd = GameCommand::SpawnCustomItem {
+                    request_id: format!(
+                        "req_item_{}",
+                        &Uuid::new_v4().simple().to_string()[..8]
+                    ),
+                    item_id: item_id.clone(),
+                    base_form_id: resolved_form,
+                    custom_name: custom_name.clone(),
+                    lore_description: lore_description.clone(),
+                    temper_health_mult: *power_multiplier,
+                    value_bonus: *value_bonus,
+                    target_actor_id: target_actor_id.clone(),
+                    near_actor_id: "player".into(),
+                };
+                self.push_cmd(cmd, game_time_hours).await;
+                1
+            }
+            GameDirective::SpawnActors {
+                archetype_id,
+                count,
+                custom_name,
+                hostile_to_player,
+                ..
+            } => {
+                let resolved_form = self.archetypes.resolve_actor(archetype_id);
+                let cmd = GameCommand::SpawnActor {
+                    request_id: format!(
+                        "req_actor_{}",
+                        &Uuid::new_v4().simple().to_string()[..8]
+                    ),
+                    base_form_id: resolved_form,
+                    near_actor_id: "player".into(),
+                    distance_meters: 8.0,
+                    count: (*count).clamp(1, 6),
+                    hostile: *hostile_to_player,
+                    custom_name: custom_name.clone(),
+                };
+                self.push_cmd(cmd, game_time_hours).await;
+                1
+            }
+            GameDirective::SpawnSkirmish {
+                encounter_id,
+                side_a_archetype_id,
+                side_a_count,
+                side_a_label,
+                side_b_archetype_id,
+                side_b_count,
+                side_b_label,
+                summary,
+                ..
+            } => {
+                let side_a_form = self.archetypes.resolve_actor(side_a_archetype_id);
+                let side_b_form = self.archetypes.resolve_actor(side_b_archetype_id);
+                let cmd = GameCommand::SpawnSkirmish {
+                    request_id: format!(
+                        "req_skirmish_{}",
+                        &Uuid::new_v4().simple().to_string()[..8]
+                    ),
+                    encounter_id: encounter_id.clone(),
+                    side_a_base_form_id: side_a_form,
+                    side_a_count: (*side_a_count).clamp(1, 5),
+                    side_a_label: side_a_label.clone(),
+                    side_b_base_form_id: side_b_form,
+                    side_b_count: (*side_b_count).clamp(1, 5),
+                    side_b_label: side_b_label.clone(),
+                    distance_meters: 14.0,
+                    summary: summary.clone(),
+                };
+                self.push_cmd(cmd, game_time_hours).await;
+                1
+            }
+            GameDirective::NotifyPlayer {
+                category,
+                title,
+                summary,
+                detail,
+                game_time_hours: gt,
+            } => {
+                let entry = SessionJournalEntry {
+                    id: Uuid::new_v4().to_string(),
+                    timestamp: Utc::now().to_rfc3339(),
+                    commit_id: None,
+                    kind: format!("overlay_{}", category.to_ascii_lowercase()),
+                    summary: format!("[{}] {}: {}", category.to_ascii_uppercase(), title, summary),
+                    payload: serde_json::json!({
+                        "category": category,
+                        "npc_name": title,
+                        "summary": summary,
+                        "detail": detail,
+                        "game_time_hours": gt,
+                        "hud_routed": true,
+                    }),
+                };
+                if let Ok(mut list) = self.journal.lock() {
+                    list.push(entry.clone());
+                }
+                let _ = self.events_tx.send(entry);
+
+                let cmd = GameCommand::DebugOverlayEvent {
+                    category: category.clone(),
+                    npc_name: title.clone(),
+                    summary: summary.clone(),
+                    detail: detail.clone(),
+                    game_time_hours: *gt,
+                };
+                let receivers = self.outbound_cmd_tx.send(Envelope::new(*gt, cmd)).unwrap_or(0);
+                self.debug_cb
+                    .emit(
+                        "overlay:event_emitted",
+                        serde_json::json!({
+                            "category": category,
+                            "npc_name": title,
+                            "summary": summary,
+                            "detail": detail,
+                            "game_time_hours": gt,
+                            "hud_routed": true,
+                            "receivers": receivers,
+                        }),
+                    )
+                    .await;
+                1
+            }
+            GameDirective::AgentReactionDirective {
+                actor_id,
+                location_id,
+                reaction_prompt,
+                urgency,
+            } => {
+                let entry = SessionJournalEntry {
+                    id: Uuid::new_v4().to_string(),
+                    timestamp: Utc::now().to_rfc3339(),
+                    commit_id: None,
+                    kind: "director_agent_reaction".into(),
+                    summary: format!("[DIRECTOR -> {actor_id} @ {location_id}] {reaction_prompt}"),
+                    payload: serde_json::json!({
+                        "actor_id": actor_id,
+                        "location_id": location_id,
+                        "reaction_prompt": reaction_prompt,
+                        "urgency": urgency,
+                    }),
+                };
+                if let Ok(mut list) = self.journal.lock() {
+                    list.push(entry.clone());
+                }
+                let _ = self.events_tx.send(entry);
+                1
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -254,132 +445,47 @@ impl GameStreamAdapterPort for SkyrimGameStreamAdapter {
     ) -> EngineResult<usize> {
         let mut dispatched = 0usize;
         for dir in directives {
-            match dir {
-                GameDirective::DeliverContract {
-                    quest_id,
-                    sender,
-                    title,
-                    body,
-                    target_location_id,
-                    ..
-                } => {
-                    let cmd = GameCommand::SpawnCourierNote {
-                        request_id: Some(format!(
-                            "req_courier_{}",
-                            &Uuid::new_v4().simple().to_string()[..8]
-                        )),
-                        quest_id: quest_id.clone(),
-                        sender: sender.clone(),
-                        title: title.clone(),
-                        body: body.clone(),
-                        target_location_id: target_location_id.clone(),
-                    };
-                    self.push_cmd(cmd, game_time_hours).await;
-                    dispatched += 1;
+            let defer_location: Option<&str> = match dir {
+                GameDirective::SpawnActors { location_id, .. }
+                    if !self.pending_scenarios.should_materialize_now(location_id) =>
+                {
+                    Some(location_id.as_str())
+                }
+                GameDirective::SpawnSkirmish { location_id, .. }
+                    if !self.pending_scenarios.should_materialize_now(location_id) =>
+                {
+                    Some(location_id.as_str())
                 }
                 GameDirective::SpawnCustomArtifact {
-                    item_id,
-                    base_archetype_id,
-                    custom_name,
-                    lore_description,
-                    power_multiplier,
-                    value_bonus,
                     target_actor_id,
+                    target_location_id,
                     ..
-                } => {
-                    let cmd = GameCommand::SpawnCustomItem {
-                        request_id: format!(
-                            "req_item_{}",
-                            &Uuid::new_v4().simple().to_string()[..8]
-                        ),
-                        item_id: item_id.clone(),
-                        base_form_id: base_archetype_id.clone(),
-                        custom_name: custom_name.clone(),
-                        lore_description: lore_description.clone(),
-                        temper_health_mult: *power_multiplier,
-                        value_bonus: *value_bonus,
-                        target_actor_id: target_actor_id.clone(),
-                        near_actor_id: "player".into(),
-                    };
-                    self.push_cmd(cmd, game_time_hours).await;
-                    dispatched += 1;
+                } if target_actor_id.as_deref() != Some("player")
+                    && !self
+                        .pending_scenarios
+                        .should_materialize_now(target_location_id) =>
+                {
+                    Some(target_location_id.as_str())
                 }
-                GameDirective::NotifyPlayer {
-                    category,
-                    title,
-                    summary,
-                    detail,
-                    game_time_hours: gt,
-                } => {
-                    let entry = SessionJournalEntry {
-                        id: Uuid::new_v4().to_string(),
-                        timestamp: Utc::now().to_rfc3339(),
-                        commit_id: None,
-                        kind: format!("overlay_{}", category.to_ascii_lowercase()),
-                        summary: format!("[{}] {}: {}", category.to_ascii_uppercase(), title, summary),
-                        payload: serde_json::json!({
-                            "category": category,
-                            "npc_name": title,
-                            "summary": summary,
-                            "detail": detail,
-                            "game_time_hours": gt,
-                            "hud_routed": true,
-                        }),
-                    };
-                    if let Ok(mut list) = self.journal.lock() {
-                        list.push(entry.clone());
-                    }
-                    let _ = self.events_tx.send(entry);
+                _ => None,
+            };
 
-                    let cmd = GameCommand::DebugOverlayEvent {
-                        category: category.clone(),
-                        npc_name: title.clone(),
-                        summary: summary.clone(),
-                        detail: detail.clone(),
-                        game_time_hours: *gt,
-                    };
-                    let receivers = self.outbound_cmd_tx.send(Envelope::new(*gt, cmd)).unwrap_or(0);
-                    self.debug_cb
-                        .emit(
-                            "overlay:event_emitted",
-                            serde_json::json!({
-                                "category": category,
-                                "npc_name": title,
-                                "summary": summary,
-                                "detail": detail,
-                                "game_time_hours": gt,
-                                "hud_routed": true,
-                                "receivers": receivers,
-                            }),
-                        )
-                        .await;
-                    dispatched += 1;
-                }
-                GameDirective::AgentReactionDirective {
-                    actor_id,
-                    location_id,
-                    reaction_prompt,
-                    urgency,
-                } => {
-                    let entry = SessionJournalEntry {
-                        id: Uuid::new_v4().to_string(),
-                        timestamp: Utc::now().to_rfc3339(),
-                        commit_id: None,
-                        kind: "director_agent_reaction".into(),
-                        summary: format!("[DIRECTOR -> {actor_id} @ {location_id}] {reaction_prompt}"),
-                        payload: serde_json::json!({
-                            "actor_id": actor_id,
-                            "location_id": location_id,
-                            "reaction_prompt": reaction_prompt,
-                            "urgency": urgency,
+            if let Some(loc) = defer_location {
+                self.pending_scenarios
+                    .enqueue(loc, game_time_hours, dir.clone());
+                self.debug_cb
+                    .emit(
+                        "director:scenario_queued",
+                        serde_json::json!({
+                            "location_id": loc,
+                            "game_time_hours": game_time_hours,
+                            "directive": dir,
                         }),
-                    };
-                    if let Ok(mut list) = self.journal.lock() {
-                        list.push(entry.clone());
-                    }
-                    let _ = self.events_tx.send(entry);
-                    dispatched += 1;
-                }
+                    )
+                    .await;
+                dispatched += 1;
+            } else {
+                dispatched += self.materialize_directive(dir, game_time_hours).await;
             }
         }
         Ok(dispatched)
@@ -389,6 +495,7 @@ impl GameStreamAdapterPort for SkyrimGameStreamAdapter {
 /// Adapter 3: Bridges `consequence_engine::DirectorLlmPort` to `domain::LLMPort`.
 pub struct SkyrimLlmDirectorAdapter {
     pub llm: Arc<dyn LLMPort>,
+    pub archetypes: Arc<SkyrimArchetypeRegistry>,
 }
 
 #[async_trait]
@@ -464,7 +571,7 @@ impl DirectorLlmPort for SkyrimLlmDirectorAdapter {
                 nearby_items: vec![],
             },
             user_message: format!(
-                "Event: [{}] {} in {} ({})\nActor: {}\nLocal residents: {}\nRecent local history: {}\nBase item FormID to use: {}",
+                "Event: [{}] {} in {} ({})\nActor: {}\nLocal residents: {}\nRecent local history: {}\nBase item FormID to use: {}\nAvailable semantic archetypes for optional extra_directives: {}",
                 signal.event_kind,
                 signal.summary,
                 snapshot.location_name,
@@ -473,6 +580,7 @@ impl DirectorLlmPort for SkyrimLlmDirectorAdapter {
                 if local_names.is_empty() { "none".into() } else { local_names.join(", ") },
                 if snapshot.recent_facts.is_empty() { "none".into() } else { snapshot.recent_facts.join("; ") },
                 fallback_archetype_id,
+                self.archetypes.prompt_menu(),
             ),
             system_directives,
             available_tools: vec![],

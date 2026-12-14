@@ -144,6 +144,62 @@ pub enum GameDirective {
         reaction_prompt: String,
         urgency: f32,
     },
+    /// Spawns one or more NPCs/creatures/patrols at `location_id` (semantic `archetype_id`
+    /// resolved by the host game adapter; zero game-specific FormIDs in engine core).
+    SpawnActors {
+        encounter_id: String,
+        archetype_id: String,
+        #[serde(default = "default_one")]
+        count: u32,
+        #[serde(default)]
+        custom_name: Option<String>,
+        location_id: String,
+        #[serde(default)]
+        hostile_to_player: bool,
+        #[serde(default)]
+        faction_tag: Option<String>,
+    },
+    /// Spawns a live multi-sided battle/skirmish at `location_id` (e.g., Orcs vs. Frost Trolls
+    /// in Skyrim, or Duty vs. Bloodsuckers in S.T.A.L.K.E.R. 2).
+    SpawnSkirmish {
+        encounter_id: String,
+        location_id: String,
+        side_a_archetype_id: String,
+        #[serde(default = "default_two")]
+        side_a_count: u32,
+        #[serde(default)]
+        side_a_label: Option<String>,
+        side_b_archetype_id: String,
+        #[serde(default = "default_two")]
+        side_b_count: u32,
+        #[serde(default)]
+        side_b_label: Option<String>,
+        #[serde(default)]
+        summary: String,
+    },
+}
+
+fn default_one() -> u32 {
+    1
+}
+
+fn default_two() -> u32 {
+    2
+}
+
+/// Composite scenario execution request submitted to `ConsequenceDirector::execute_scenario`
+/// (e.g. from the Director Scenario Execution Router, LLM Director, or Dev MCP).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScenarioDirectiveRequest {
+    #[serde(default)]
+    pub scenario_id: Option<String>,
+    pub location_id: String,
+    #[serde(default)]
+    pub location_name: Option<String>,
+    pub summary: String,
+    #[serde(default)]
+    pub knowledge_writes: Vec<KnowledgeWriteIntent>,
+    pub directives: Vec<GameDirective>,
 }
 
 /// Optional bespoke consequence draft returned by `DirectorLlmPort`.
@@ -170,6 +226,9 @@ pub struct LlmConsequenceDraft {
     pub power_multiplier: Option<f32>,
     #[serde(default)]
     pub agent_reaction_prompt: Option<String>,
+    /// Optional additional scenario directives proposed by the LLM Director (e.g., `SpawnActors`, `SpawnSkirmish`).
+    #[serde(default)]
+    pub extra_directives: Vec<GameDirective>,
 }
 
 /// Concrete cascading consequence plan produced, committed, and dispatched by `ConsequenceDirector`.

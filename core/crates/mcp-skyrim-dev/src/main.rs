@@ -344,6 +344,40 @@ fn tool_definitions() -> Value {
                 }
             },
             {
+                "name": "skyrim_spawn_skirmish",
+                "description": "Spawn a live multi-sided Skyrim battle/skirmish (e.g. Orcs vs Frost Trolls, Imperials vs Stormcloaks) on navmesh with mutual StartCombat (M17-2).",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["side_a_base_form_id", "side_b_base_form_id"],
+                    "properties": {
+                        "side_a_base_form_id": { "type": "string", "description": "Hex FormID for Side A (e.g. 0x00039D2E Orc Warrior)." },
+                        "side_a_count": { "type": "integer", "description": "Number of Side A fighters (1..5, default 2)." },
+                        "side_a_label": { "type": "string" },
+                        "side_b_base_form_id": { "type": "string", "description": "Hex FormID for Side B (e.g. 0x00023ABB Frost Troll)." },
+                        "side_b_count": { "type": "integer", "description": "Number of Side B fighters (1..5, default 2)." },
+                        "side_b_label": { "type": "string" },
+                        "distance_meters": { "type": "number", "description": "Distance ahead of player (default 14.0)." },
+                        "summary": { "type": "string" },
+                        "timeout_ms": { "type": "integer" }
+                    }
+                }
+            },
+            {
+                "name": "skyrim_execute_director_scenario",
+                "description": "Submit a composite ScenarioDirectiveRequest (courier letter, custom items, NPCs, skirmish) to POST /api/director/scenario with location-aware deferred materialization (M17-2).",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["location_id", "summary", "directives"],
+                    "properties": {
+                        "scenario_id": { "type": "string" },
+                        "location_id": { "type": "string" },
+                        "location_name": { "type": "string" },
+                        "summary": { "type": "string" },
+                        "directives": { "type": "array", "items": { "type": "object" } }
+                    }
+                }
+            },
+            {
                 "name": "skyrim_trigger_world_consequence",
                 "description": "Trigger a cascading WorldConsequenceOrchestrator plan (KG aftermath + vanilla Skyrim Courier contract + runtime custom legendary item, M15-2).",
                 "inputSchema": {
@@ -987,6 +1021,63 @@ async fn call_tool(name: &str, args: &Value, http: &reqwest::Client) -> Value {
                 .post(format!("{}/api/dev/command", sidecar_base_url()))
                 .json(&body)
                 .timeout(std::time::Duration::from_millis(timeout_ms + 3000))
+                .send()
+                .await
+            {
+                Ok(resp) => resp
+                    .json::<Value>()
+                    .await
+                    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })),
+                Err(e) => json!({ "ok": false, "error": format!("sidecar POST failed: {e}") }),
+            }
+        }
+        "skyrim_spawn_skirmish" => {
+            let Some(side_a) = args.get("side_a_base_form_id").and_then(|v| v.as_str()) else {
+                return json!({ "ok": false, "error": "missing side_a_base_form_id" });
+            };
+            let Some(side_b) = args.get("side_b_base_form_id").and_then(|v| v.as_str()) else {
+                return json!({ "ok": false, "error": "missing side_b_base_form_id" });
+            };
+            let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(8000);
+            let request_id = format!("req_{}", Uuid::new_v4().simple());
+            let body = json!({
+                "command": {
+                    "type": "spawn_skirmish",
+                    "payload": {
+                        "request_id": request_id,
+                        "encounter_id": format!("mcp_skirmish_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                        "side_a_base_form_id": side_a,
+                        "side_a_count": args.get("side_a_count").and_then(|v| v.as_u64()).unwrap_or(2),
+                        "side_a_label": args.get("side_a_label").and_then(|v| v.as_str()),
+                        "side_b_base_form_id": side_b,
+                        "side_b_count": args.get("side_b_count").and_then(|v| v.as_u64()).unwrap_or(2),
+                        "side_b_label": args.get("side_b_label").and_then(|v| v.as_str()),
+                        "distance_meters": args.get("distance_meters").and_then(|v| v.as_f64()).unwrap_or(14.0),
+                        "summary": args.get("summary").and_then(|v| v.as_str()).unwrap_or("Skirmish erupted")
+                    }
+                },
+                "wait_request_id": request_id,
+                "timeout_ms": timeout_ms
+            });
+            match http
+                .post(format!("{}/api/dev/command", sidecar_base_url()))
+                .json(&body)
+                .timeout(std::time::Duration::from_millis(timeout_ms + 3000))
+                .send()
+                .await
+            {
+                Ok(resp) => resp
+                    .json::<Value>()
+                    .await
+                    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })),
+                Err(e) => json!({ "ok": false, "error": format!("sidecar POST failed: {e}") }),
+            }
+        }
+        "skyrim_execute_director_scenario" => {
+            match http
+                .post(format!("{}/api/director/scenario", sidecar_base_url()))
+                .json(args)
+                .timeout(std::time::Duration::from_secs(10))
                 .send()
                 .await
             {

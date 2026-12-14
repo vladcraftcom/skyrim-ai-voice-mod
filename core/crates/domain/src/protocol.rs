@@ -354,6 +354,33 @@ pub enum GameCommand {
         #[serde(default = "default_player_anchor")]
         near_actor_id: String,
     },
+    /// M17-2 (journal#343): Spawns a live multi-sided skirmish (Side A vs Side B) on navmesh with mutual StartCombat.
+    SpawnSkirmish {
+        request_id: String,
+        encounter_id: String,
+        side_a_base_form_id: String,
+        #[serde(default = "default_skirmish_count")]
+        side_a_count: u32,
+        #[serde(default)]
+        side_a_label: Option<String>,
+        side_b_base_form_id: String,
+        #[serde(default = "default_skirmish_count")]
+        side_b_count: u32,
+        #[serde(default)]
+        side_b_label: Option<String>,
+        #[serde(default = "default_skirmish_distance")]
+        distance_meters: f32,
+        #[serde(default)]
+        summary: String,
+    },
+}
+
+fn default_skirmish_count() -> u32 {
+    2
+}
+
+fn default_skirmish_distance() -> f32 {
+    14.0
 }
 
 fn default_temper_mult() -> f32 {

@@ -1,4 +1,5 @@
 pub mod director_adapters;
+pub mod scenario_router;
 
 use async_trait::async_trait;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -287,6 +288,9 @@ pub struct SidecarRuntime {
     ai_life: Mutex<AiLifeLoopState>,
     world_sim: Mutex<world_sim::WorldSimEngine>,
     pub consequence_director: Arc<consequence_engine::ConsequenceDirector>,
+    pub archetypes: Arc<scenario_router::SkyrimArchetypeRegistry>,
+    pub pending_scenarios: Arc<scenario_router::PendingScenarioQueue>,
+    game_stream_adapter: Arc<director_adapters::SkyrimGameStreamAdapter>,
     pub debug_gate: Arc<DebugGateState>,
 }
 
@@ -306,6 +310,8 @@ impl SidecarRuntime {
         let world_sim_catalog = world_sim::catalogs::catalog_for_game(&world_pack.game_id);
         let director_catalog = consequence_engine::catalog_for_game(&world_pack.game_id);
         let journal = Arc::new(Mutex::new(Vec::new()));
+        let archetypes = Arc::new(scenario_router::SkyrimArchetypeRegistry::new());
+        let pending_scenarios = Arc::new(scenario_router::PendingScenarioQueue::new());
         let kg_adapter = Arc::new(director_adapters::SkyrimKgConsequenceAdapter {
             world_pack: Arc::clone(&world_pack),
             kg: Arc::clone(&kg),
@@ -316,9 +322,12 @@ impl SidecarRuntime {
             events_tx: events_tx.clone(),
             journal: Arc::clone(&journal),
             debug_cb: Arc::clone(&debug_cb),
+            archetypes: Arc::clone(&archetypes),
+            pending_scenarios: Arc::clone(&pending_scenarios),
         });
         let llm_adapter = Arc::new(director_adapters::SkyrimLlmDirectorAdapter {
             llm: orchestrator.llm(),
+            archetypes: Arc::clone(&archetypes),
         });
         let telemetry_adapter = Arc::new(director_adapters::SkyrimTelemetryAdapter {
             debug_cb: Arc::clone(&debug_cb),
@@ -326,7 +335,7 @@ impl SidecarRuntime {
         let consequence_director = Arc::new(consequence_engine::ConsequenceDirector::new(
             director_catalog,
             kg_adapter,
-            game_stream_adapter,
+            Arc::clone(&game_stream_adapter) as Arc<dyn consequence_engine::GameStreamAdapterPort>,
             llm_adapter,
             telemetry_adapter,
             consequence_engine::ConsequencePolicy::default(),
@@ -356,8 +365,25 @@ impl SidecarRuntime {
                 world_sim_catalog,
             )),
             consequence_director,
+            archetypes,
+            pending_scenarios,
+            game_stream_adapter,
             debug_gate: Arc::new(DebugGateState::new(debug_token, step_debug)),
         }
+    }
+
+    /// M17-2: Executes an arbitrary composite scenario through the decoupled `ConsequenceDirector`
+    /// (with location-aware deferred materialization via `PendingScenarioQueue`).
+    pub async fn execute_director_scenario(
+        &self,
+        req: consequence_engine::ScenarioDirectiveRequest,
+    ) -> DomainResult<(consequence_engine::ConsequencePlan, usize)> {
+        let gt = self.current_game_time();
+        let _ = self.ensure_head(gt).await?;
+        self.consequence_director
+            .execute_scenario(&req, gt)
+            .await
+            .map_err(|e| domain::DomainError::InvalidWorldPack(e.to_string()))
     }
 
     /// M16-2: Returns current `ConsequenceDirector` status (policy, LLM/template counts, cooldown).
@@ -1464,6 +1490,8 @@ impl SidecarRuntime {
                 | "crime"
                 | "world"
                 | "consequence"
+                | "scenario"
+                | "skirmish"
                 | "courier"
                 | "worldview"
                 | "ambient"
@@ -2211,6 +2239,35 @@ impl SidecarRuntime {
                 game_time_hours,
             } => {
                 self.bump_game_time(game_time_hours);
+                self.pending_scenarios.set_player_location(&location_id);
+                // M17-2: Materialize any deferred Director scenarios queued for this settlement!
+                let pending_entries = self.pending_scenarios.drain_for_location(&location_id);
+                if !pending_entries.is_empty() {
+                    let count = pending_entries.len();
+                    for entry in &pending_entries {
+                        self.game_stream_adapter
+                            .materialize_directive(&entry.directive, game_time_hours)
+                            .await;
+                    }
+                    self.debug_cb
+                        .emit(
+                            "director:scenario_materialized",
+                            serde_json::json!({
+                                "location_id": location_id,
+                                "materialized_count": count,
+                                "game_time_hours": game_time_hours,
+                            }),
+                        )
+                        .await;
+                    self.push_overlay_event(
+                        "scenario",
+                        &location_id,
+                        format!("Materialized {count} deferred director scenario directive(s) upon arrival"),
+                        "Location-aware deferred materialization",
+                        game_time_hours,
+                    )
+                    .await;
+                }
                 // M14-1 (journal#300): Immediately evict stale spawn-zone agents from previous
                 // settlements so teleporting Whiterun -> Riften cleanly rebinds the 5-NPC pool.
                 let evicted = self
@@ -5279,6 +5336,141 @@ mod tests {
         );
         assert!(runtime.director_status().seconds_until_next_eligible > 0);
         // Allow async EnvHttpDebugCallback tasks to flush when MULTITOOL_CALLBACK_URL is set.
+        if std::env::var("MULTITOOL_CALLBACK_URL").is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn m17_2_scenario_router_deferred_materialization_and_skirmish() {
+        let runtime = build_runtime();
+        let mut rx = runtime.outbound_cmd_tx.subscribe();
+
+        // 1. Player starts in Whiterun.
+        runtime
+            .process_game_event(GameEvent::LocationEntered {
+                location_id: "whiterun".into(),
+                game_time_hours: 34.0,
+            })
+            .await
+            .unwrap();
+        while rx.try_recv().is_ok() {}
+
+        // 2. Submit composite scenario targeting Riverwood (different settlement!):
+        //    - Courier letter dispatches IMMEDIATELY
+        //    - Orcs vs Frost Trolls skirmish + custom Skyforge sword QUEUE for Riverwood
+        let req = consequence_engine::ScenarioDirectiveRequest {
+            scenario_id: Some("scen_m17_riverwood_clash".into()),
+            location_id: "riverwood".into(),
+            location_name: Some("Riverwood".into()),
+            summary: "Orc hunters clashed with Frost Trolls outside Riverwood!".into(),
+            knowledge_writes: vec![],
+            directives: vec![
+                consequence_engine::GameDirective::DeliverContract {
+                    quest_id: "q_m17_riverwood".into(),
+                    sender: "Gerdur".into(),
+                    title: "Urgent: Trolls at Riverwood".into(),
+                    body: "Frost trolls attacked orc hunters near our bridge! Please help!".into(),
+                    target_location_id: "riverwood".into(),
+                    reward_currency: 500,
+                },
+                consequence_engine::GameDirective::SpawnSkirmish {
+                    encounter_id: "enc_m17_orcs_trolls".into(),
+                    location_id: "riverwood".into(),
+                    side_a_archetype_id: "orc_warrior".into(),
+                    side_a_count: 2,
+                    side_a_label: Some("Orc Hunter".into()),
+                    side_b_archetype_id: "frost_troll".into(),
+                    side_b_count: 2,
+                    side_b_label: Some("Raging Frost Troll".into()),
+                    summary: "Orc Hunters vs Frost Trolls".into(),
+                },
+                consequence_engine::GameDirective::SpawnCustomArtifact {
+                    item_id: "item_m17_blade".into(),
+                    base_archetype_id: "skyforge_sword".into(),
+                    custom_name: "Trollbane Edge".into(),
+                    lore_description: "Dropped during the Riverwood skirmish.".into(),
+                    power_multiplier: 1.7,
+                    value_bonus: 400,
+                    target_actor_id: None,
+                    target_location_id: "riverwood".into(),
+                },
+            ],
+        };
+
+        let (plan, dispatched) = runtime.execute_director_scenario(req).await.unwrap();
+        assert_eq!(plan.consequence_id, "scen_m17_riverwood_clash");
+        assert_eq!(dispatched, 3);
+
+        // Verify Courier dispatched immediately while Skirmish & CustomItem queued for Riverwood!
+        let mut immediate_courier = false;
+        let mut immediate_skirmish = false;
+        while let Ok(env) = rx.try_recv() {
+            match env.body {
+                GameCommand::SpawnCourierNote { .. } => immediate_courier = true,
+                GameCommand::SpawnSkirmish { .. } => immediate_skirmish = true,
+                _ => {}
+            }
+        }
+        assert!(immediate_courier, "Courier letter must dispatch immediately even from Whiterun");
+        assert!(!immediate_skirmish, "Riverwood skirmish must NOT spawn while player is in Whiterun");
+        assert_eq!(
+            runtime.pending_scenarios.snapshot().get("riverwood").map(|v| v.len()),
+            Some(2),
+            "Skirmish + CustomArtifact must be queued in PendingScenarioQueue['riverwood']"
+        );
+
+        // 3. Player arrives in Riverwood -> deferred scenarios materialize automatically!
+        runtime
+            .process_game_event(GameEvent::LocationEntered {
+                location_id: "riverwood".into(),
+                game_time_hours: 35.0,
+            })
+            .await
+            .unwrap();
+
+        assert!(
+            runtime.pending_scenarios.snapshot().is_empty(),
+            "PendingScenarioQueue['riverwood'] must be drained after arrival"
+        );
+
+        let mut saw_skirmish = false;
+        let mut saw_custom_item = false;
+        let mut saw_scenario_hud = false;
+        while let Ok(env) = rx.try_recv() {
+            match env.body {
+                GameCommand::SpawnSkirmish {
+                    side_a_base_form_id,
+                    side_b_base_form_id,
+                    side_a_count,
+                    side_b_count,
+                    ..
+                } => {
+                    assert_eq!(side_a_base_form_id, "0x00039D2E");
+                    assert_eq!(side_b_base_form_id, "0x00023ABB");
+                    assert_eq!(side_a_count, 2);
+                    assert_eq!(side_b_count, 2);
+                    saw_skirmish = true;
+                }
+                GameCommand::SpawnCustomItem {
+                    base_form_id,
+                    custom_name,
+                    ..
+                } => {
+                    assert_eq!(base_form_id, "0x0009F25D");
+                    assert_eq!(custom_name, "Trollbane Edge");
+                    saw_custom_item = true;
+                }
+                GameCommand::DebugOverlayEvent { category, .. } if category == "scenario" => {
+                    saw_scenario_hud = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_skirmish, "SpawnSkirmish must materialize on LocationEntered('riverwood')");
+        assert!(saw_custom_item, "SpawnCustomItem must materialize on LocationEntered('riverwood')");
+        assert!(saw_scenario_hud, "[SCENARIO] HUD notice must emit on materialization");
+
         if std::env::var("MULTITOOL_CALLBACK_URL").is_ok() {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }

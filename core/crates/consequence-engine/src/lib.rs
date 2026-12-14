@@ -16,7 +16,7 @@ pub use engine::ConsequenceDirector;
 pub use model::{
     ActorRef, ConsequencePlan, ConsequencePolicy, DirectorStatus, EngineError, EngineResult,
     EvaluationOutcome, GameDirective, InboundWorldSignal, KnowledgeSnapshot, KnowledgeWriteIntent,
-    LlmConsequenceDraft,
+    LlmConsequenceDraft, ScenarioDirectiveRequest,
 };
 pub use ports::{
     DirectorLlmPort, DirectorTelemetryPort, GameStreamAdapterPort, KnowledgeAdapterPort,
@@ -244,6 +244,7 @@ mod tests {
                 base_archetype_id: Some("0x0009F25D".into()),
                 power_multiplier: Some(1.85),
                 agent_reaction_prompt: Some("Speak with awe about Skyforge Dawnbreaker.".into()),
+                extra_directives: vec![],
             }),
         });
         let telemetry = Arc::new(RecordingTelemetry::new());
@@ -355,5 +356,111 @@ mod tests {
             }
             _ => panic!("expected fallback Triggered"),
         }
+    }
+
+    #[tokio::test]
+    async fn m17_1_composite_skirmish_and_npc_scenario_skyrim_and_stalker2() {
+        // 1. Skyrim composite scenario: Orcs vs. Frost Trolls skirmish + wandering scout NPC + Courier letter
+        let kg_sky = Arc::new(MockKnowledgeAdapter {
+            snapshot: KnowledgeSnapshot::default(),
+            committed: Mutex::new(Vec::new()),
+        });
+        let stream_sky = Arc::new(MockGameStreamAdapter {
+            dispatched: Mutex::new(Vec::new()),
+        });
+        let telemetry = Arc::new(RecordingTelemetry::new());
+        let sky_dir = ConsequenceDirector::new(
+            skyrim_director_catalog(),
+            kg_sky.clone(),
+            stream_sky.clone(),
+            Arc::new(NoopDirectorLlm),
+            telemetry.clone(),
+            ConsequencePolicy::default(),
+        );
+        let sky_req = ScenarioDirectiveRequest {
+            scenario_id: Some("scen_orcs_vs_trolls".into()),
+            location_id: "riverwood".into(),
+            location_name: Some("Riverwood".into()),
+            summary: "Orc hunters clashed with frost trolls near Riverwood bridge.".into(),
+            knowledge_writes: vec![],
+            directives: vec![
+                GameDirective::DeliverContract {
+                    quest_id: "q_riverwood_clash".into(),
+                    sender: "Gerdur".into(),
+                    title: "Urgent: Monsters at Riverwood".into(),
+                    body: "Orc hunters are fighting frost trolls outside Riverwood! Come quickly!".into(),
+                    target_location_id: "riverwood".into(),
+                    reward_currency: 500,
+                },
+                GameDirective::SpawnSkirmish {
+                    encounter_id: "enc_orcs_trolls".into(),
+                    location_id: "riverwood".into(),
+                    side_a_archetype_id: "orc_warrior".into(),
+                    side_a_count: 2,
+                    side_a_label: Some("Orc Hunter".into()),
+                    side_b_archetype_id: "frost_troll".into(),
+                    side_b_count: 2,
+                    side_b_label: Some("Raging Frost Troll".into()),
+                    summary: "Orc Hunters vs Frost Trolls".into(),
+                },
+                GameDirective::SpawnActors {
+                    encounter_id: "enc_scout".into(),
+                    archetype_id: "whiterun_guard".into(),
+                    count: 1,
+                    custom_name: Some("Whiterun Scout".into()),
+                    location_id: "riverwood".into(),
+                    hostile_to_player: false,
+                    faction_tag: Some("whiterun".into()),
+                },
+            ],
+        };
+        let (plan_sky, count_sky) = sky_dir.execute_scenario(&sky_req, 35.0).await.unwrap();
+        assert_eq!(plan_sky.consequence_id, "scen_orcs_vs_trolls");
+        assert_eq!(count_sky, 3);
+        assert_eq!(stream_sky.dispatched.lock().unwrap().len(), 3);
+
+        // 2. S.T.A.L.K.E.R. 2 composite scenario: Duty vs. Bloodsuckers skirmish (0 Skyrim leaks!)
+        let kg_z = Arc::new(MockKnowledgeAdapter {
+            snapshot: KnowledgeSnapshot::default(),
+            committed: Mutex::new(Vec::new()),
+        });
+        let stream_z = Arc::new(MockGameStreamAdapter {
+            dispatched: Mutex::new(Vec::new()),
+        });
+        let zone_dir = ConsequenceDirector::new(
+            stalker2_director_catalog(),
+            kg_z,
+            stream_z.clone(),
+            Arc::new(NoopDirectorLlm),
+            telemetry.clone(),
+            ConsequencePolicy::default(),
+        );
+        let zone_req = ScenarioDirectiveRequest {
+            scenario_id: Some("scen_zone_skirmish".into()),
+            location_id: "slag_heap".into(),
+            location_name: Some("Slag Heap".into()),
+            summary: "Duty patrol ambushed by mutants near Slag Heap.".into(),
+            knowledge_writes: vec![],
+            directives: vec![GameDirective::SpawnSkirmish {
+                encounter_id: "enc_duty_mutants".into(),
+                location_id: "slag_heap".into(),
+                side_a_archetype_id: "stalker2_duty_trooper".into(),
+                side_a_count: 3,
+                side_a_label: Some("Duty Patrol".into()),
+                side_b_archetype_id: "stalker2_bloodsucker".into(),
+                side_b_count: 2,
+                side_b_label: Some("Zone Bloodsucker".into()),
+                summary: "Duty vs Bloodsuckers at Slag Heap".into(),
+            }],
+        };
+        let (plan_z, count_z) = zone_dir.execute_scenario(&zone_req, 12.0).await.unwrap();
+        assert_eq!(count_z, 1);
+        let z_json = serde_json::to_string(&plan_z).unwrap().to_ascii_lowercase();
+        for forbidden in ["skyrim", "whiterun", "riverwood", "septim", "jarl", "dragon"] {
+            assert!(!z_json.contains(forbidden), "Skyrim leak '{forbidden}' in STALKER 2 scenario: {z_json}");
+        }
+        let events = telemetry.events.lock().unwrap().clone();
+        assert!(events.contains(&"director:consequence_committed".to_string()));
+        assert!(events.contains(&"director:directives_dispatched".to_string()));
     }
 }

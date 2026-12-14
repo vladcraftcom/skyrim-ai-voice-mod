@@ -197,6 +197,9 @@ pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
         .route("/api/world-sim/consequences", get(world_sim_consequences_list_handler))
         .route("/api/director/status", get(director_status_handler))
         .route("/api/director/config", post(director_config_handler))
+        .route("/api/director/scenario", post(director_scenario_handler))
+        .route("/api/director/scenarios/pending", get(director_pending_scenarios_handler))
+        .route("/api/director/archetypes", get(director_archetypes_handler))
         .with_state(runtime)
 }
 
@@ -350,6 +353,59 @@ async fn director_config_handler(
 ) -> impl IntoResponse {
     rt.update_director_policy(policy);
     (StatusCode::OK, Json(rt.director_status())).into_response()
+}
+
+/// M17-2: Director Scenario Execution Router — executes or queues any composite scenario
+/// (courier letter, custom items, NPC spawns, multi-sided skirmishes) with location-aware deferred spawn.
+async fn director_scenario_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(req): Json<consequence_engine::ScenarioDirectiveRequest>,
+) -> impl IntoResponse {
+    match rt.execute_director_scenario(req).await {
+        Ok((plan, dispatched)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ok",
+                "dispatched": dispatched,
+                "plan": plan,
+                "pending_scenarios": rt.pending_scenarios.snapshot(),
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// M17-2: Lists all location-scoped deferred scenarios waiting for player arrival.
+async fn director_pending_scenarios_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+) -> impl IntoResponse {
+    let snap = rt.pending_scenarios.snapshot();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "player_location": rt.pending_scenarios.player_location(),
+            "pending_by_location": snap,
+        })),
+    )
+        .into_response()
+}
+
+/// M17-2: Lists verified semantic Skyrim archetypes (`actor` + `item`) available to the Director & LLM.
+async fn director_archetypes_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
+    let entries = rt.archetypes.list();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "count": entries.len(),
+            "archetypes": entries,
+        })),
+    )
+        .into_response()
 }
 
 async fn life_loop_config_handler(

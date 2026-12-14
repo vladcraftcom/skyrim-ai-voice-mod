@@ -33,4 +33,5 @@ private:
     void ExecuteSimulateAttackNpc(const std::string& json);
     void ExecuteQueryGameState(const std::string& json);
     void ExecuteSpawnCustomItem(const std::string& json);
+    void ExecuteSpawnSkirmish(const std::string& json);
 };

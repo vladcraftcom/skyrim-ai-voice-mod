@@ -7,6 +7,7 @@ use crate::catalogs::{ConsequenceCatalog, ConsequenceTemplate};
 use crate::model::{
     ConsequencePlan, ConsequencePolicy, DirectorStatus, EngineError, EngineResult,
     EvaluationOutcome, GameDirective, InboundWorldSignal, KnowledgeWriteIntent,
+    ScenarioDirectiveRequest,
 };
 use crate::ports::{
     DirectorLlmPort, DirectorTelemetryPort, GameStreamAdapterPort, KnowledgeAdapterPort,
@@ -281,6 +282,116 @@ impl ConsequenceDirector {
         })
     }
 
+    /// M17-1: Executes an arbitrary composite scenario (courier letters, custom items, NPC spawns,
+    /// multi-sided skirmishes, KG aftermath) through the decoupled `KnowledgeAdapterPort` and
+    /// `GameStreamAdapterPort`. 100% game-agnostic.
+    pub async fn execute_scenario(
+        &self,
+        req: &ScenarioDirectiveRequest,
+        game_time_hours: f64,
+    ) -> EngineResult<(ConsequencePlan, usize)> {
+        let uid = &Uuid::new_v4().simple().to_string()[..8];
+        let scenario_id = req
+            .scenario_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("scen_{uid}"));
+        let location_name = req
+            .location_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| req.location_id.clone());
+
+        let mut writes = req.knowledge_writes.clone();
+        if writes.is_empty() && !req.summary.trim().is_empty() {
+            let mut meta = HashMap::new();
+            meta.insert("scenario_id".into(), serde_json::json!(scenario_id));
+            writes.push(KnowledgeWriteIntent::SettlementAftermath {
+                node_id: scenario_id.clone(),
+                label: "director_scenario".into(),
+                location_id: req.location_id.clone(),
+                summary: req.summary.clone(),
+                metadata: meta,
+            });
+        }
+
+        let commit_ref = self
+            .knowledge
+            .commit_intents(
+                &scenario_id,
+                &format!("DirectorScenario: {} @ {}", scenario_id, location_name),
+                game_time_hours,
+                &writes,
+            )
+            .await?;
+
+        let plan = ConsequencePlan {
+            consequence_id: scenario_id.clone(),
+            source_signal_id: scenario_id.clone(),
+            template_id: "director_scenario".into(),
+            game_id: self.catalog.game_id.clone(),
+            generated_by_llm: false,
+            location_id: req.location_id.clone(),
+            location_name: location_name.clone(),
+            primary_actor_id: None,
+            primary_actor_name: None,
+            aftermath_summary: req.summary.clone(),
+            knowledge_writes: writes,
+            game_directives: req.directives.clone(),
+            commit_ref: Some(commit_ref.clone()),
+            game_time_hours,
+        };
+
+        self.telemetry
+            .emit(
+                "director:consequence_committed",
+                serde_json::json!({
+                    "consequence_id": plan.consequence_id,
+                    "source_signal_id": plan.source_signal_id,
+                    "template_id": plan.template_id,
+                    "game_id": plan.game_id,
+                    "generated_by_llm": false,
+                    "location_id": plan.location_id,
+                    "location_name": plan.location_name,
+                    "aftermath_summary": plan.aftermath_summary,
+                    "commit_ref": commit_ref,
+                    "write_intents_count": plan.knowledge_writes.len(),
+                }),
+            )
+            .await;
+
+        let dispatched_count = self
+            .game_stream
+            .dispatch_directives(&plan.game_directives, game_time_hours)
+            .await?;
+
+        self.telemetry
+            .emit(
+                "director:directives_dispatched",
+                serde_json::json!({
+                    "consequence_id": plan.consequence_id,
+                    "game_id": plan.game_id,
+                    "directives_count": plan.game_directives.len(),
+                    "dispatched_count": dispatched_count,
+                    "generated_by_llm": false,
+                }),
+            )
+            .await;
+
+        {
+            let mut st = self.state.lock().unwrap();
+            st.total_generated += 1;
+            st.template_generated += 1;
+            st.recent_plans.push(plan.clone());
+            if st.recent_plans.len() > 50 {
+                let excess = st.recent_plans.len() - 50;
+                st.recent_plans.drain(0..excess);
+            }
+        }
+
+        Ok((plan, dispatched_count))
+    }
+
     fn pick_template<'a>(
         &'a self,
         signal: &InboundWorldSignal,
@@ -464,6 +575,12 @@ impl ConsequenceDirector {
                 reaction_prompt: agent_reaction_prompt,
                 urgency: signal.significance.clamp(0.0, 1.0),
             });
+        }
+
+        if let Some(draft) = llm_draft {
+            for extra in draft.extra_directives {
+                game_directives.push(extra);
+            }
         }
 
         ConsequencePlan {
