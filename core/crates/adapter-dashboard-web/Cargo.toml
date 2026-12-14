@@ -8,6 +8,7 @@ authors.workspace = true
 [dependencies]
 adapter-transport-ws = { path = "../adapter-transport-ws" }
 axum.workspace = true
+consequence-engine = { path = "../consequence-engine" }
 domain = { path = "../domain" }
 futures-util.workspace = true
 serde.workspace = true

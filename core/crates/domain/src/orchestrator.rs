@@ -180,6 +180,10 @@ impl AgentOrchestrator {
         self
     }
 
+    pub fn llm(&self) -> Arc<dyn LLMPort> {
+        Arc::clone(&self.llm)
+    }
+
     pub fn with_live_perception(mut self, store: Arc<LivePerceptionStore>) -> Self {
         self.live_perception = store;
         self

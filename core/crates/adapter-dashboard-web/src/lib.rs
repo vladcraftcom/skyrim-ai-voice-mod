@@ -195,6 +195,8 @@ pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
         .route("/api/world-sim/tick", post(world_sim_tick_handler))
         .route("/api/world-sim/consequence", post(world_sim_consequence_handler))
         .route("/api/world-sim/consequences", get(world_sim_consequences_list_handler))
+        .route("/api/director/status", get(director_status_handler))
+        .route("/api/director/config", post(director_config_handler))
         .with_state(runtime)
 }
 
@@ -272,19 +274,82 @@ async fn world_sim_consequence_handler(
     }
 }
 
-/// M15-2: Lists recent `WorldConsequencePlan`s (newest first) for Web Dashboard & Android Companion App.
+/// M16-2: Lists recent `ConsequencePlan`s (newest first) for Web Dashboard & Android Companion App.
 async fn world_sim_consequences_list_handler(
     State(rt): State<Arc<SidecarRuntime>>,
 ) -> impl IntoResponse {
     let plans = rt.recent_consequences();
+    let views: Vec<serde_json::Value> = plans
+        .iter()
+        .map(|p| {
+            let custom_item = p.game_directives.iter().find_map(|d| match d {
+                consequence_engine::GameDirective::SpawnCustomArtifact {
+                    custom_name,
+                    base_archetype_id,
+                    power_multiplier,
+                    lore_description,
+                    ..
+                } => Some(serde_json::json!({
+                    "custom_name": custom_name,
+                    "base_form_id": base_archetype_id,
+                    "temper_health_mult": power_multiplier,
+                    "lore_description": lore_description,
+                })),
+                _ => None,
+            });
+            let courier_contract = p.game_directives.iter().find_map(|d| match d {
+                consequence_engine::GameDirective::DeliverContract {
+                    sender,
+                    title,
+                    body,
+                    reward_currency,
+                    ..
+                } => Some(serde_json::json!({
+                    "sender": sender,
+                    "title": title,
+                    "body": body,
+                    "reward_gold": reward_currency,
+                })),
+                _ => None,
+            });
+            serde_json::json!({
+                "consequence_id": p.consequence_id,
+                "template_id": p.template_id,
+                "game_id": p.game_id,
+                "generated_by_llm": p.generated_by_llm,
+                "location_id": p.location_id,
+                "location_name": p.location_name,
+                "aftermath_summary": p.aftermath_summary,
+                "commit_ref": p.commit_ref,
+                "game_time_hours": p.game_time_hours,
+                "custom_item": custom_item,
+                "courier_contract": courier_contract,
+            })
+        })
+        .collect();
     (
         StatusCode::OK,
         Json(serde_json::json!({
-            "count": plans.len(),
-            "consequences": plans,
+            "count": views.len(),
+            "director": rt.director_status(),
+            "consequences": views,
         })),
     )
         .into_response()
+}
+
+/// M16-2: Returns standalone `ConsequenceDirector` status (policy, LLM/template counts, cooldown).
+async fn director_status_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
+    (StatusCode::OK, Json(rt.director_status())).into_response()
+}
+
+/// M16-2: Updates `ConsequenceDirector` policy at runtime.
+async fn director_config_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(policy): Json<consequence_engine::ConsequencePolicy>,
+) -> impl IntoResponse {
+    rt.update_director_policy(policy);
+    (StatusCode::OK, Json(rt.director_status())).into_response()
 }
 
 async fn life_loop_config_handler(

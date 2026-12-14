@@ -561,14 +561,31 @@ public class MainActivity extends Activity {
                         while ((line = br.readLine()) != null) sb.append(line);
                     }
                     JSONObject root = new JSONObject(sb.toString());
+                    JSONObject dir = root.optJSONObject("director");
                     JSONArray arr = root.optJSONArray("consequences");
                     StringBuilder out = new StringBuilder();
+                    if (dir != null) {
+                        JSONObject pol = dir.optJSONObject("policy");
+                        boolean enabled = pol != null && pol.optBoolean("enabled", true);
+                        boolean useLlm = pol != null && pol.optBoolean("use_llm", true);
+                        long cd = pol != null ? pol.optLong("cooldown_secs", 45) : 45;
+                        int total = dir.optInt("total_generated", 0);
+                        int llmCount = dir.optInt("llm_generated", 0);
+                        out.append("AUTO-DIRECTOR: ").append(enabled ? "ON" : "OFF")
+                           .append(" • ").append(useLlm ? "LLM" : "TEMPLATE")
+                           .append(" • cooldown ").append(cd).append("s")
+                           .append(" • ").append(total).append(" total (").append(llmCount).append(" AI)\n")
+                           .append("────────────────────────────────\n\n");
+                    }
                     if (arr == null || arr.length() == 0) {
-                        out.append("No world consequences generated yet.\nTap 'Forge Consequence' above to trigger one live!");
+                        out.append("No world consequences generated yet.\nTap 'Forge Consequence' above or wait for a high-significance WorldSim event!");
                     } else {
                         for (int i = 0; i < arr.length(); i++) {
                             JSONObject p = arr.getJSONObject(i);
-                            out.append("• [").append(p.optString("location_name")).append("] ")
+                            String modeBadge = p.optBoolean("generated_by_llm", false)
+                                    ? "[AI-GENERATED]" : "[TEMPLATE]";
+                            out.append("• ").append(modeBadge).append(" [")
+                               .append(p.optString("location_name")).append("] ")
                                .append(p.optString("aftermath_summary")).append("\n");
                             JSONObject item = p.optJSONObject("custom_item");
                             if (item != null) {

@@ -1,3 +1,5 @@
+pub mod director_adapters;
+
 use async_trait::async_trait;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
@@ -267,7 +269,7 @@ pub struct SidecarRuntime {
     pub kg: Arc<dyn KnowledgeGraphPort>,
     pub orchestrator: Arc<AgentOrchestrator>,
     pub debug_cb: Arc<dyn DebugCallbackPort>,
-    journal: Mutex<Vec<SessionJournalEntry>>,
+    journal: Arc<Mutex<Vec<SessionJournalEntry>>>,
     events_tx: broadcast::Sender<SessionJournalEntry>,
     outbound_cmd_tx: broadcast::Sender<Envelope<GameCommand>>,
     ack_tx: broadcast::Sender<CommandAckRecord>,
@@ -284,8 +286,7 @@ pub struct SidecarRuntime {
     world_loop_meta: Mutex<OfflineWorldLoopMeta>,
     ai_life: Mutex<AiLifeLoopState>,
     world_sim: Mutex<world_sim::WorldSimEngine>,
-    consequence_orchestrator: world_sim::WorldConsequenceOrchestrator,
-    recent_consequences: Mutex<Vec<world_sim::WorldConsequencePlan>>,
+    pub consequence_director: Arc<consequence_engine::ConsequenceDirector>,
     pub debug_gate: Arc<DebugGateState>,
 }
 
@@ -303,13 +304,39 @@ impl SidecarRuntime {
             .unwrap_or_else(|_| "dev-debug-token".to_string());
         let step_debug = std::env::var("MULTITOOL_STEP_DEBUG").ok().as_deref() == Some("1");
         let world_sim_catalog = world_sim::catalogs::catalog_for_game(&world_pack.game_id);
-        let consequence_catalog = world_sim::consequence_catalog_for_game(&world_pack.game_id);
+        let director_catalog = consequence_engine::catalog_for_game(&world_pack.game_id);
+        let journal = Arc::new(Mutex::new(Vec::new()));
+        let kg_adapter = Arc::new(director_adapters::SkyrimKgConsequenceAdapter {
+            world_pack: Arc::clone(&world_pack),
+            kg: Arc::clone(&kg),
+            debug_cb: Arc::clone(&debug_cb),
+        });
+        let game_stream_adapter = Arc::new(director_adapters::SkyrimGameStreamAdapter {
+            outbound_cmd_tx: outbound_cmd_tx.clone(),
+            events_tx: events_tx.clone(),
+            journal: Arc::clone(&journal),
+            debug_cb: Arc::clone(&debug_cb),
+        });
+        let llm_adapter = Arc::new(director_adapters::SkyrimLlmDirectorAdapter {
+            llm: orchestrator.llm(),
+        });
+        let telemetry_adapter = Arc::new(director_adapters::SkyrimTelemetryAdapter {
+            debug_cb: Arc::clone(&debug_cb),
+        });
+        let consequence_director = Arc::new(consequence_engine::ConsequenceDirector::new(
+            director_catalog,
+            kg_adapter,
+            game_stream_adapter,
+            llm_adapter,
+            telemetry_adapter,
+            consequence_engine::ConsequencePolicy::default(),
+        ));
         Self {
             world_pack,
             kg,
             orchestrator,
             debug_cb,
-            journal: Mutex::new(Vec::new()),
+            journal,
             events_tx,
             outbound_cmd_tx,
             ack_tx,
@@ -328,129 +355,83 @@ impl SidecarRuntime {
             world_sim: Mutex::new(world_sim::WorldSimEngine::with_wall_clock_seed(
                 world_sim_catalog,
             )),
-            consequence_orchestrator: world_sim::WorldConsequenceOrchestrator::new(
-                consequence_catalog,
-            ),
-            recent_consequences: Mutex::new(Vec::new()),
+            consequence_director,
             debug_gate: Arc::new(DebugGateState::new(debug_token, step_debug)),
         }
     }
 
-    /// M15-2 (journal#311): Returns recent `WorldConsequencePlan`s (newest first) for Dashboard & Android app.
-    pub fn recent_consequences(&self) -> Vec<world_sim::WorldConsequencePlan> {
-        self.recent_consequences
-            .lock()
-            .map(|list| list.iter().rev().cloned().collect())
-            .unwrap_or_default()
+    /// M16-2: Returns current `ConsequenceDirector` status (policy, LLM/template counts, cooldown).
+    pub fn director_status(&self) -> consequence_engine::DirectorStatus {
+        self.consequence_director.status()
     }
 
-    /// M15-2 (journal#311): Triggers a cascading `WorldConsequencePlan` via the portable
-    /// `WorldConsequenceOrchestrator`: commits local aftermath to KG, dispatches vanilla Courier
-    /// contract (`SpawnCourierNote`) + runtime custom legendary item (`SpawnCustomItem`), and
-    /// emits `world_sim:consequence_created` + high-signal `[CONSEQUENCE]` HUD event.
+    /// M16-2: Updates `ConsequenceDirector` policy at runtime (Dashboard / Android Companion).
+    pub fn update_director_policy(&self, policy: consequence_engine::ConsequencePolicy) {
+        self.consequence_director.update_policy(policy);
+    }
+
+    /// M16-2: Returns recent `ConsequencePlan`s (newest first) from the decoupled `consequence-engine`.
+    pub fn recent_consequences(&self) -> Vec<consequence_engine::ConsequencePlan> {
+        self.consequence_director.recent_plans()
+    }
+
+    /// M16-2 (upgrades M15-2): Triggers a cascading `ConsequencePlan` through the decoupled
+    /// `consequence_engine::ConsequenceDirector` (with Skyrim KG + GameStream + LLM + Telemetry adapters).
     pub async fn trigger_world_consequence(
         &self,
         template_id: Option<&str>,
         target_actor_override: Option<&str>,
-    ) -> DomainResult<world_sim::WorldConsequencePlan> {
+    ) -> DomainResult<consequence_engine::ConsequencePlan> {
         let gt = self.current_game_time();
-        let head = self.ensure_head(gt).await?;
+        let _ = self.ensure_head(gt).await?;
 
-        let plan = self
-            .consequence_orchestrator
-            .evaluate_by_template_id(template_id, &self.world_pack, gt)
-            .ok_or_else(|| domain::DomainError::InvalidWorldPack("no consequence templates configured".into()))?;
+        let npc = self.world_pack.npcs.iter().find(|n| !n.is_dead);
+        let loc_id = npc
+            .map(|n| n.current_location.clone())
+            .or_else(|| self.world_pack.locations.first().map(|l| l.id.clone()))
+            .unwrap_or_else(|| "riverwood".into());
+        let loc_name = self
+            .world_pack
+            .locations
+            .iter()
+            .find(|l| l.id == loc_id)
+            .map(|l| l.name.clone())
+            .unwrap_or_else(|| loc_id.clone());
 
-        // 1. Commit local settlement aftermath & NPC memory facts to Save-DAG KG.
-        let deltas = self.consequence_orchestrator.to_kg_deltas(&plan);
-        let commit_id = if !deltas.is_empty() {
-            let next = self
-                .kg
-                .append_commit(
-                    &head,
-                    gt,
-                    format!("WorldConsequence: {} @ {}", plan.template_id, plan.location_name),
-                    None,
-                    deltas,
-                )
-                .await?;
-            next
-        } else {
-            head
+        let signal = consequence_engine::InboundWorldSignal {
+            signal_id: format!("sig_manual_{}", &Uuid::new_v4().simple().to_string()[..8]),
+            game_id: self.world_pack.game_id.clone(),
+            event_kind: template_id.unwrap_or("legendary_forging").to_string(),
+            category: "craft".into(),
+            location_id: loc_id,
+            location_name: loc_name,
+            summary: format!(
+                "Notable event involving {} triggered consequence evaluation",
+                npc.map(|n| n.name.as_str()).unwrap_or("a local artisan")
+            ),
+            primary_actor_id: npc.map(|n| n.id.clone()),
+            primary_actor_name: npc.map(|n| n.name.clone()),
+            secondary_actor_id: None,
+            secondary_actor_name: None,
+            significance: 1.0,
+            game_time_hours: gt,
+            metadata: std::collections::HashMap::new(),
         };
 
-        // 2. Emit `world_sim:consequence_created` debug callback.
-        self.debug_cb
-            .emit(
-                "world_sim:consequence_created",
-                serde_json::json!({
-                    "consequence_id": plan.consequence_id,
-                    "template_id": plan.template_id,
-                    "game_id": plan.game_id,
-                    "location_id": plan.location_id,
-                    "location_name": plan.location_name,
-                    "primary_npc_name": plan.primary_npc_name,
-                    "aftermath_summary": plan.aftermath_summary,
-                    "commit_id": commit_id,
-                    "has_courier": plan.courier_contract.is_some(),
-                    "has_custom_item": plan.custom_item.is_some(),
-                }),
-            )
-            .await;
+        let outcome = self
+            .consequence_director
+            .evaluate_signal(&signal, template_id, target_actor_override, true)
+            .await
+            .map_err(|e| domain::DomainError::InvalidWorldPack(e.to_string()))?;
 
-        // 3. Dispatch vanilla Skyrim Courier contract (`SpawnCourierNote`).
-        if let Some(ref courier) = plan.courier_contract {
-            let cmd = GameCommand::SpawnCourierNote {
-                request_id: Some(format!("req_courier_{}", &Uuid::new_v4().simple().to_string()[..8])),
-                quest_id: courier.quest_id.clone(),
-                sender: courier.sender.clone(),
-                title: courier.title.clone(),
-                body: courier.body.clone(),
-                target_location_id: courier.target_location_id.clone(),
-            };
-            self.push_game_command(cmd).await;
-        }
-
-        // 4. Dispatch runtime custom legendary item instantiation (`SpawnCustomItem`).
-        if let Some(ref item) = plan.custom_item {
-            let target_actor = target_actor_override
-                .map(|s| s.to_string())
-                .or_else(|| item.target_npc_id.clone());
-            let cmd = GameCommand::SpawnCustomItem {
-                request_id: format!("req_item_{}", &Uuid::new_v4().simple().to_string()[..8]),
-                item_id: item.item_id.clone(),
-                base_form_id: item.base_form_id.clone(),
-                custom_name: item.custom_name.clone(),
-                lore_description: item.lore_description.clone(),
-                temper_health_mult: item.temper_health_mult,
-                value_bonus: item.value_bonus,
-                target_actor_id: target_actor,
-                near_actor_id: "player".into(),
-            };
-            self.push_game_command(cmd).await;
-        }
-
-        // 5. Store in ring buffer & emit high-signal `[CONSEQUENCE]` HUD + SSE event.
-        if let Ok(mut list) = self.recent_consequences.lock() {
-            list.push(plan.clone());
-            if list.len() > 50 {
-                let excess = list.len() - 50;
-                list.drain(0..excess);
+        match outcome {
+            consequence_engine::EvaluationOutcome::Triggered { plan, .. } => Ok(*plan),
+            consequence_engine::EvaluationOutcome::Skipped { reason } => {
+                Err(domain::DomainError::InvalidWorldPack(format!(
+                    "director skipped forced consequence: {reason}"
+                )))
             }
         }
-        self.push_overlay_event(
-            "consequence",
-            plan.location_name.clone(),
-            plan.aftermath_summary.clone(),
-            plan.custom_item
-                .as_ref()
-                .map(|i| format!("Custom Item: {} ({})", i.custom_name, i.base_form_id))
-                .unwrap_or_default(),
-            gt,
-        )
-        .await;
-
-        Ok(plan)
     }
 
     /// Selects the nearest living NPCs within the configured proximity economy circle (M11-2).
@@ -1110,6 +1091,32 @@ impl SidecarRuntime {
             gt,
         )
         .await;
+
+        // M16-2: Automatically feed live `world-sim` events into the decoupled `ConsequenceDirector`
+        // (rate-limited by `ConsequencePolicy::cooldown_secs` & `min_significance`).
+        let signal = consequence_engine::InboundWorldSignal {
+            signal_id: out.event.id.clone(),
+            game_id: self.world_pack.game_id.clone(),
+            event_kind: out.event.event_kind.clone(),
+            category: out.category.clone(),
+            location_id: out.event.location_id.clone(),
+            location_name: out.location_name.clone(),
+            summary: out.hud_summary.clone(),
+            primary_actor_id: out.primary_npc_id.clone(),
+            primary_actor_name: out.primary_npc_name.clone(),
+            secondary_actor_id: out.secondary_npc_id.clone(),
+            secondary_actor_name: out.secondary_npc_name.clone(),
+            significance: out.event.significance,
+            game_time_hours: gt,
+            metadata: std::collections::HashMap::new(),
+        };
+        if let Err(err) = self
+            .consequence_director
+            .evaluate_signal(&signal, None, Some("player"), false)
+            .await
+        {
+            tracing::warn!(error = %err, "ConsequenceDirector auto-evaluation failed");
+        }
 
         Ok(Some(out))
     }
@@ -5168,8 +5175,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(plan.template_id, "legendary_blade_forged");
-        assert!(plan.courier_contract.is_some());
-        assert!(plan.custom_item.is_some());
+        assert!(plan
+            .game_directives
+            .iter()
+            .any(|d| matches!(d, consequence_engine::GameDirective::DeliverContract { .. })));
+        assert!(plan
+            .game_directives
+            .iter()
+            .any(|d| matches!(d, consequence_engine::GameDirective::SpawnCustomArtifact { .. })));
 
         let mut saw_courier = false;
         let mut saw_custom_item = false;
@@ -5203,5 +5216,71 @@ mod tests {
         assert!(saw_custom_item, "must dispatch SpawnCustomItem");
         assert!(saw_consequence_hud, "must emit high-signal [CONSEQUENCE] HUD event");
         assert_eq!(runtime.recent_consequences().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn m16_2_skyrim_adapters_and_auto_world_sim_director() {
+        let runtime = build_runtime();
+        let mut rx = runtime.outbound_cmd_tx.subscribe();
+
+        // Configure auto-director with low significance threshold + 60s cooldown so first world-sim
+        // tick triggers automatically and immediate second tick is rate-limited.
+        runtime.update_director_policy(consequence_engine::ConsequencePolicy {
+            enabled: true,
+            use_llm: true, // MockLlmAdapter returns non-JSON -> tests graceful fallback to Skyrim catalog
+            min_significance: 0.1,
+            cooldown_secs: 60,
+            max_per_session: 10,
+        });
+        assert_eq!(runtime.director_status().total_generated, 0);
+
+        runtime
+            .process_game_event(GameEvent::SessionLoad {
+                save_name: "Whiterun_M16_2_Test".into(),
+                commit_id: String::new(),
+            })
+            .await
+            .unwrap();
+        while rx.try_recv().is_ok() {}
+
+        // 1. First live world-sim tick automatically triggers ConsequenceDirector.
+        let tick1 = runtime.run_world_sim_ticker_step(false).await.unwrap();
+        assert!(tick1.is_some());
+        assert_eq!(
+            runtime.director_status().total_generated,
+            1,
+            "first high-significance world-sim tick must auto-trigger ConsequenceDirector"
+        );
+
+        let mut saw_courier = false;
+        let mut saw_custom_item = false;
+        let mut saw_consequence_hud = false;
+        while let Ok(env) = rx.try_recv() {
+            match env.body {
+                GameCommand::SpawnCourierNote { .. } => saw_courier = true,
+                GameCommand::SpawnCustomItem { .. } => saw_custom_item = true,
+                GameCommand::DebugOverlayEvent { category, .. } if category == "consequence" => {
+                    saw_consequence_hud = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_courier, "auto-director must dispatch SpawnCourierNote via SkyrimGameStreamAdapter");
+        assert!(saw_custom_item, "auto-director must dispatch SpawnCustomItem via SkyrimGameStreamAdapter");
+        assert!(saw_consequence_hud, "auto-director must emit [CONSEQUENCE] HUD event");
+
+        // 2. Immediate second world-sim tick MUST be rate-limited by cooldown (zero spam).
+        let tick2 = runtime.run_world_sim_ticker_step(false).await.unwrap();
+        assert!(tick2.is_some());
+        assert_eq!(
+            runtime.director_status().total_generated,
+            1,
+            "second rapid world-sim tick must be skipped by ConsequencePolicy cooldown"
+        );
+        assert!(runtime.director_status().seconds_until_next_eligible > 0);
+        // Allow async EnvHttpDebugCallback tasks to flush when MULTITOOL_CALLBACK_URL is set.
+        if std::env::var("MULTITOOL_CALLBACK_URL").is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
     }
 }

@@ -1,0 +1,524 @@
+//! Skyrim Host Adapters for the standalone, decoupled `consequence-engine` crate (M16-2).
+//!
+//! Bridges `consequence-engine`'s game-agnostic ports to:
+//! - `KnowledgeGraphPort` + `WorldPack` (`SkyrimKgConsequenceAdapter`)
+//! - `SidecarRuntime` WebSocket/SSE/Journal stream (`SkyrimGameStreamAdapter`)
+//! - `LLMPort` (`SkyrimLlmDirectorAdapter`)
+//! - `DebugCallbackPort` (`SkyrimTelemetryAdapter`)
+
+use crate::SessionJournalEntry;
+use async_trait::async_trait;
+use chrono::Utc;
+use consequence_engine::{
+    ActorRef, DirectorLlmPort, DirectorTelemetryPort, EngineError, EngineResult, GameDirective,
+    GameStreamAdapterPort, InboundWorldSignal, KnowledgeAdapterPort, KnowledgeSnapshot,
+    KnowledgeWriteIntent, LlmConsequenceDraft,
+};
+use domain::{
+    AclGrant, AclScope, DebugCallbackPort, Envelope, GameCommand, GraphDelta, GraphNode,
+    KnowledgeGraphPort, LLMPort, LlmRequest, NodeKind, NpcProfile, SceneContext, SubgraphView,
+    WorldPack,
+};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+/// Adapter 1: Bridges `consequence_engine::KnowledgeAdapterPort` to Skyrim's Save-DAG `KnowledgeGraphPort`.
+pub struct SkyrimKgConsequenceAdapter {
+    pub world_pack: Arc<WorldPack>,
+    pub kg: Arc<dyn KnowledgeGraphPort>,
+    pub debug_cb: Arc<dyn DebugCallbackPort>,
+}
+
+#[async_trait]
+impl KnowledgeAdapterPort for SkyrimKgConsequenceAdapter {
+    async fn fetch_context(
+        &self,
+        location_id: &str,
+        primary_actor_id: Option<&str>,
+    ) -> EngineResult<KnowledgeSnapshot> {
+        let location_name = self
+            .world_pack
+            .locations
+            .iter()
+            .find(|l| l.id == location_id)
+            .map(|l| l.name.clone())
+            .unwrap_or_else(|| location_id.to_string());
+
+        let mut local_actors: Vec<ActorRef> = self
+            .world_pack
+            .npcs
+            .iter()
+            .filter(|n| !n.is_dead && n.current_location == location_id)
+            .take(8)
+            .map(|n| ActorRef {
+                actor_id: n.id.clone(),
+                name: n.name.clone(),
+                role: n.traits.first().cloned(),
+                factions: n.factions.clone(),
+                is_dead: n.is_dead,
+            })
+            .collect();
+
+        if let Some(pid) = primary_actor_id
+            && !local_actors.iter().any(|a| a.actor_id == pid)
+            && let Some(npc) = self.world_pack.npcs.iter().find(|n| n.id == pid)
+        {
+            local_actors.insert(
+                0,
+                ActorRef {
+                    actor_id: npc.id.clone(),
+                    name: npc.name.clone(),
+                    role: npc.traits.first().cloned(),
+                    factions: npc.factions.clone(),
+                    is_dead: npc.is_dead,
+                },
+            );
+        }
+
+        let mut recent_facts = Vec::new();
+        if let Ok(Some(head)) = self.kg.head().await
+            && let Ok(events) = self.kg.list_world_events(&head).await
+        {
+            for ev in events
+                .iter()
+                .rev()
+                .filter(|e| e.location_id == location_id)
+                .take(5)
+            {
+                recent_facts.push(ev.summary.clone());
+            }
+        }
+
+        Ok(KnowledgeSnapshot {
+            location_id: location_id.to_string(),
+            location_name,
+            local_actors,
+            recent_facts,
+            player_standing: 0.0,
+        })
+    }
+
+    async fn commit_intents(
+        &self,
+        consequence_id: &str,
+        summary: &str,
+        game_time_hours: f64,
+        intents: &[KnowledgeWriteIntent],
+    ) -> EngineResult<String> {
+        let head = match self
+            .kg
+            .head()
+            .await
+            .map_err(|e| EngineError::KnowledgeAdapter(e.to_string()))?
+        {
+            Some(h) => h,
+            None => self
+                .kg
+                .init_from_world_pack(&self.world_pack, game_time_hours)
+                .await
+                .map_err(|e| EngineError::KnowledgeAdapter(e.to_string()))?,
+        };
+
+        let mut deltas = Vec::new();
+        for intent in intents {
+            match intent {
+                KnowledgeWriteIntent::SettlementAftermath {
+                    node_id,
+                    label,
+                    location_id,
+                    summary,
+                    metadata,
+                } => {
+                    deltas.push(GraphDelta::UpsertNode(GraphNode {
+                        id: node_id.clone(),
+                        kind: NodeKind::Event,
+                        label: label.clone(),
+                        summary: summary.clone(),
+                        game_time: game_time_hours,
+                        metadata: metadata.clone(),
+                    }));
+                    deltas.push(GraphDelta::GrantAcl(AclGrant {
+                        node_id: node_id.clone(),
+                        scope: AclScope::Location(location_id.clone()),
+                        known_since_game_time: game_time_hours,
+                        certainty: 1.0,
+                        distortion_note: None,
+                    }));
+                }
+                KnowledgeWriteIntent::ActorMemoryFact {
+                    node_id,
+                    actor_id,
+                    summary,
+                    hud_memory_notice,
+                } => {
+                    let mut meta = HashMap::new();
+                    meta.insert("owner_npc_id".into(), serde_json::json!(actor_id));
+                    meta.insert("consequence_id".into(), serde_json::json!(consequence_id));
+                    if let Some(notice) = hud_memory_notice {
+                        meta.insert("hud_memory_notice".into(), serde_json::json!(notice));
+                    }
+                    deltas.push(GraphDelta::UpsertNode(GraphNode {
+                        id: node_id.clone(),
+                        kind: NodeKind::PersonalFact,
+                        label: "consequence_memory".into(),
+                        summary: summary.clone(),
+                        game_time: game_time_hours,
+                        metadata: meta,
+                    }));
+                    deltas.push(GraphDelta::GrantAcl(AclGrant {
+                        node_id: node_id.clone(),
+                        scope: AclScope::Npc(actor_id.clone()),
+                        known_since_game_time: game_time_hours,
+                        certainty: 1.0,
+                        distortion_note: None,
+                    }));
+                }
+                KnowledgeWriteIntent::ActorRelationshipDelta {
+                    source_actor_id,
+                    target_actor_id,
+                    delta,
+                    reason,
+                } => {
+                    deltas.push(GraphDelta::AdjustDirectedRelationship {
+                        source_npc_id: source_actor_id.clone(),
+                        target_id: target_actor_id.clone(),
+                        delta: *delta,
+                        reason: reason.clone(),
+                        game_time: game_time_hours,
+                    });
+                }
+            }
+        }
+
+        if deltas.is_empty() {
+            return Ok(head);
+        }
+        let delta_count = deltas.len();
+        let next = self
+            .kg
+            .append_commit(&head, game_time_hours, summary.to_string(), None, deltas)
+            .await
+            .map_err(|e| EngineError::KnowledgeAdapter(e.to_string()))?;
+
+        self.debug_cb
+            .emit(
+                "kg:commit_created",
+                serde_json::json!({
+                    "commit_id": next,
+                    "parent_id": head,
+                    "deltas": delta_count,
+                    "summary": summary,
+                    "save_label": serde_json::Value::Null,
+                }),
+            )
+            .await;
+
+        Ok(next)
+    }
+}
+
+/// Adapter 2: Bridges `consequence_engine::GameStreamAdapterPort` to Skyrim WS commands + SSE/Journal.
+pub struct SkyrimGameStreamAdapter {
+    pub outbound_cmd_tx: broadcast::Sender<Envelope<GameCommand>>,
+    pub events_tx: broadcast::Sender<SessionJournalEntry>,
+    pub journal: Arc<Mutex<Vec<SessionJournalEntry>>>,
+    pub debug_cb: Arc<dyn DebugCallbackPort>,
+}
+
+impl SkyrimGameStreamAdapter {
+    async fn push_cmd(&self, cmd: GameCommand, game_time_hours: f64) -> usize {
+        let cmd_json = serde_json::to_value(&cmd).unwrap_or_default();
+        let env = Envelope::new(game_time_hours, cmd);
+        let receivers = self.outbound_cmd_tx.send(env).unwrap_or(0);
+        self.debug_cb
+            .emit(
+                "game:command_pushed",
+                serde_json::json!({
+                    "command": cmd_json,
+                    "receivers": receivers,
+                }),
+            )
+            .await;
+        receivers
+    }
+}
+
+#[async_trait]
+impl GameStreamAdapterPort for SkyrimGameStreamAdapter {
+    async fn dispatch_directives(
+        &self,
+        directives: &[GameDirective],
+        game_time_hours: f64,
+    ) -> EngineResult<usize> {
+        let mut dispatched = 0usize;
+        for dir in directives {
+            match dir {
+                GameDirective::DeliverContract {
+                    quest_id,
+                    sender,
+                    title,
+                    body,
+                    target_location_id,
+                    ..
+                } => {
+                    let cmd = GameCommand::SpawnCourierNote {
+                        request_id: Some(format!(
+                            "req_courier_{}",
+                            &Uuid::new_v4().simple().to_string()[..8]
+                        )),
+                        quest_id: quest_id.clone(),
+                        sender: sender.clone(),
+                        title: title.clone(),
+                        body: body.clone(),
+                        target_location_id: target_location_id.clone(),
+                    };
+                    self.push_cmd(cmd, game_time_hours).await;
+                    dispatched += 1;
+                }
+                GameDirective::SpawnCustomArtifact {
+                    item_id,
+                    base_archetype_id,
+                    custom_name,
+                    lore_description,
+                    power_multiplier,
+                    value_bonus,
+                    target_actor_id,
+                    ..
+                } => {
+                    let cmd = GameCommand::SpawnCustomItem {
+                        request_id: format!(
+                            "req_item_{}",
+                            &Uuid::new_v4().simple().to_string()[..8]
+                        ),
+                        item_id: item_id.clone(),
+                        base_form_id: base_archetype_id.clone(),
+                        custom_name: custom_name.clone(),
+                        lore_description: lore_description.clone(),
+                        temper_health_mult: *power_multiplier,
+                        value_bonus: *value_bonus,
+                        target_actor_id: target_actor_id.clone(),
+                        near_actor_id: "player".into(),
+                    };
+                    self.push_cmd(cmd, game_time_hours).await;
+                    dispatched += 1;
+                }
+                GameDirective::NotifyPlayer {
+                    category,
+                    title,
+                    summary,
+                    detail,
+                    game_time_hours: gt,
+                } => {
+                    let entry = SessionJournalEntry {
+                        id: Uuid::new_v4().to_string(),
+                        timestamp: Utc::now().to_rfc3339(),
+                        commit_id: None,
+                        kind: format!("overlay_{}", category.to_ascii_lowercase()),
+                        summary: format!("[{}] {}: {}", category.to_ascii_uppercase(), title, summary),
+                        payload: serde_json::json!({
+                            "category": category,
+                            "npc_name": title,
+                            "summary": summary,
+                            "detail": detail,
+                            "game_time_hours": gt,
+                            "hud_routed": true,
+                        }),
+                    };
+                    if let Ok(mut list) = self.journal.lock() {
+                        list.push(entry.clone());
+                    }
+                    let _ = self.events_tx.send(entry);
+
+                    let cmd = GameCommand::DebugOverlayEvent {
+                        category: category.clone(),
+                        npc_name: title.clone(),
+                        summary: summary.clone(),
+                        detail: detail.clone(),
+                        game_time_hours: *gt,
+                    };
+                    let receivers = self.outbound_cmd_tx.send(Envelope::new(*gt, cmd)).unwrap_or(0);
+                    self.debug_cb
+                        .emit(
+                            "overlay:event_emitted",
+                            serde_json::json!({
+                                "category": category,
+                                "npc_name": title,
+                                "summary": summary,
+                                "detail": detail,
+                                "game_time_hours": gt,
+                                "hud_routed": true,
+                                "receivers": receivers,
+                            }),
+                        )
+                        .await;
+                    dispatched += 1;
+                }
+                GameDirective::AgentReactionDirective {
+                    actor_id,
+                    location_id,
+                    reaction_prompt,
+                    urgency,
+                } => {
+                    let entry = SessionJournalEntry {
+                        id: Uuid::new_v4().to_string(),
+                        timestamp: Utc::now().to_rfc3339(),
+                        commit_id: None,
+                        kind: "director_agent_reaction".into(),
+                        summary: format!("[DIRECTOR -> {actor_id} @ {location_id}] {reaction_prompt}"),
+                        payload: serde_json::json!({
+                            "actor_id": actor_id,
+                            "location_id": location_id,
+                            "reaction_prompt": reaction_prompt,
+                            "urgency": urgency,
+                        }),
+                    };
+                    if let Ok(mut list) = self.journal.lock() {
+                        list.push(entry.clone());
+                    }
+                    let _ = self.events_tx.send(entry);
+                    dispatched += 1;
+                }
+            }
+        }
+        Ok(dispatched)
+    }
+}
+
+/// Adapter 3: Bridges `consequence_engine::DirectorLlmPort` to `domain::LLMPort`.
+pub struct SkyrimLlmDirectorAdapter {
+    pub llm: Arc<dyn LLMPort>,
+}
+
+#[async_trait]
+impl DirectorLlmPort for SkyrimLlmDirectorAdapter {
+    async fn synthesize_consequence(
+        &self,
+        signal: &InboundWorldSignal,
+        snapshot: &KnowledgeSnapshot,
+        fallback_archetype_id: &str,
+    ) -> EngineResult<Option<LlmConsequenceDraft>> {
+        let system_directives = concat!(
+            "You are the Skyrim Global AI Consequence Director. Given an off-screen world event and local settlement context, ",
+            "invent a vivid, lore-friendly cascading RPG consequence (aftermath, courier contract, and custom legendary item). ",
+            "Respond ONLY with compact JSON matching: ",
+            "{\"aftermath_summary\":\"<1-2 sentences>\",\"local_actor_memory\":\"<1 sentence>\",",
+            "\"contract_sender\":\"<NPC or patron name>\",\"contract_title\":\"<short courier letter title>\",",
+            "\"contract_body\":\"<2 sentences addressed to the Dragonborn>\",\"reward_currency\":650,",
+            "\"custom_item_name\":\"<unique legendary Skyrim weapon/item name>\",\"custom_item_lore\":\"<1 sentence>\",",
+            "\"base_archetype_id\":\"<keep provided hex FormID>\",\"power_multiplier\":1.65,",
+            "\"agent_reaction_prompt\":\"<1 sentence directing local NPCs how to react>\"}. ",
+            "No markdown fences."
+        )
+        .to_string();
+
+        let local_names: Vec<String> = snapshot
+            .local_actors
+            .iter()
+            .take(5)
+            .map(|a| a.name.clone())
+            .collect();
+
+        let npc_stub = NpcProfile {
+            id: "global_director".into(),
+            name: "World Consequence Director".into(),
+            race: "System".into(),
+            gender: "Unknown".into(),
+            current_location: signal.location_id.clone(),
+            factions: vec![],
+            traits: vec![],
+            base_lore: String::new(),
+            player_relationship: 0.0,
+            capabilities: vec![],
+            voice_profile: None,
+            backstory: String::new(),
+            motivations: vec![],
+            values_and_taboos: vec![],
+            speech_style: String::new(),
+            social_links: vec![],
+            knowledge_boundaries: vec![],
+            quest_archetypes: vec![],
+            is_dead: false,
+            birthsign: None,
+        };
+
+        let req = LlmRequest {
+            npc: npc_stub,
+            knowledge: SubgraphView {
+                commit_id: String::new(),
+                viewed_as_npc: None,
+                npc_profile: None,
+                nodes: vec![],
+                edges: vec![],
+                grants: vec![],
+                reputation: None,
+            },
+            scene: SceneContext {
+                location_id: signal.location_id.clone(),
+                game_time_hours: signal.game_time_hours,
+                weather: Some("Clear".into()),
+                player_activity: None,
+                npc_activity: None,
+                nearby_npcs: local_names.clone(),
+                nearby_items: vec![],
+            },
+            user_message: format!(
+                "Event: [{}] {} in {} ({})\nActor: {}\nLocal residents: {}\nRecent local history: {}\nBase item FormID to use: {}",
+                signal.event_kind,
+                signal.summary,
+                snapshot.location_name,
+                signal.category,
+                signal.primary_actor_name.as_deref().unwrap_or("Local figure"),
+                if local_names.is_empty() { "none".into() } else { local_names.join(", ") },
+                if snapshot.recent_facts.is_empty() { "none".into() } else { snapshot.recent_facts.join("; ") },
+                fallback_archetype_id,
+            ),
+            system_directives,
+            available_tools: vec![],
+            vision_context: None,
+            turn_messages: vec![],
+            state_augmentation: String::new(),
+            rendered_system_prompt: None,
+        };
+
+        let Ok(resp) = self.llm.generate(req).await else {
+            return Ok(None);
+        };
+        let trimmed = resp
+            .reply_text
+            .trim()
+            .trim_start_matches("```json")
+            .trim_start_matches("```")
+            .trim_end_matches("```")
+            .trim();
+        let Ok(mut draft) = serde_json::from_str::<LlmConsequenceDraft>(trimmed) else {
+            return Ok(None);
+        };
+        if draft.aftermath_summary.trim().is_empty() {
+            return Ok(None);
+        }
+        // Always enforce valid Skyrim hex FormID for base_archetype_id.
+        let valid_hex = draft
+            .base_archetype_id
+            .as_deref()
+            .map(|s| s.starts_with("0x") && s.len() >= 6)
+            .unwrap_or(false);
+        if !valid_hex {
+            draft.base_archetype_id = Some(fallback_archetype_id.to_string());
+        }
+        Ok(Some(draft))
+    }
+}
+
+/// Adapter 4: Bridges `consequence_engine::DirectorTelemetryPort` to `domain::DebugCallbackPort`.
+pub struct SkyrimTelemetryAdapter {
+    pub debug_cb: Arc<dyn DebugCallbackPort>,
+}
+
+#[async_trait]
+impl DirectorTelemetryPort for SkyrimTelemetryAdapter {
+    async fn emit(&self, event_name: &str, payload: serde_json::Value) {
+        self.debug_cb.emit(event_name, payload).await;
+    }
+}
