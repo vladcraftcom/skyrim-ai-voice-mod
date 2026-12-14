@@ -264,6 +264,7 @@
       <button class="tab-btn" data-tab="gossip">Memory (<span id="gossipCount">0</span>)</button>
       <button class="tab-btn" data-tab="quests">Quests (<span id="questCount">0</span>)</button>
       <button class="tab-btn" data-tab="aftermath">Aftermath (<span id="aftermathCount">0</span>)</button>
+      <button class="tab-btn" data-tab="replay">Replay (<span id="replayCount">0</span>)</button>
     </div>
 
     <div class="scroll" id="rumorsPanel">
@@ -336,6 +337,40 @@
     <div class="scroll" id="gossipList" style="display:none"></div>
     <div class="scroll" id="questList" style="display:none"></div>
     <div class="scroll" id="aftermathList" style="display:none"></div>
+    <div class="scroll" id="replayPanel" style="display:none">
+      <div class="journal-entry" style="border-color:rgba(56,189,248,0.4);background:rgba(56,189,248,0.05)">
+        <div class="journal-kind">
+          <span>📼 Per-Session SQLite Retrospective Replay</span>
+          <button id="btnRefreshReplay" class="btn-sm">Refresh</button>
+        </div>
+        <div style="margin-top:6px">
+          <select id="replaySessionSelect" style="width:100%"></select>
+        </div>
+        <div style="display:flex;gap:4px;margin-top:6px;flex-wrap:wrap">
+          <select id="replayKindFilter" style="flex:1;min-width:110px">
+            <option value="">All Streams</option>
+            <option value="game_event">GameEvent</option>
+            <option value="game_command">GameCommand</option>
+            <option value="command_ack">CommandAck</option>
+            <option value="llm_request">LlmRequest</option>
+            <option value="llm_response">LlmResponse</option>
+            <option value="kg_commit">KgCommit</option>
+            <option value="director_decision">DirectorDecision</option>
+            <option value="quest_lifecycle">QuestLifecycle</option>
+          </select>
+          <input id="replaySearchInput" placeholder="Search raw JSON..." style="flex:1;min-width:110px" />
+          <button id="btnReplayFilter" class="btn-sm btn-accent">Filter</button>
+        </div>
+        <div style="display:flex;gap:4px;align-items:center;margin-top:6px">
+          <button id="btnReplayPrev" class="btn-sm">◀ Prev</button>
+          <input id="replaySeqInput" type="number" min="1" value="1" style="width:68px;text-align:center" />
+          <span id="replayTotalLabel" style="font-size:11px;color:var(--muted)">/ 0</span>
+          <button id="btnReplayNext" class="btn-sm">Next ▶</button>
+        </div>
+      </div>
+      <div id="replayStepInspector"></div>
+      <div id="replayEventList"></div>
+    </div>
   </aside>
 </main>
 
@@ -1438,7 +1473,8 @@ const TAB_MAP = {
   awareness: 'awarenessList',
   gossip: 'gossipList',
   quests: 'questList',
-  aftermath: 'aftermathList'
+  aftermath: 'aftermathList',
+  replay: 'replayPanel'
 };
 
 document.querySelectorAll('.tab-btn').forEach(btn => {
@@ -1455,8 +1491,91 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
     if (tab === 'worldview') await loadWorldview();
     if (tab === 'awareness') await loadAwareness();
     if (tab === 'studio') await loadStudio();
+    if (tab === 'replay') await loadReplaySessions();
   };
 });
+
+async function loadReplaySessions() {
+  const data = await fetchJson('/api/audit/sessions');
+  const sessions = data.sessions || [];
+  document.getElementById('replayCount').textContent = sessions.length;
+  const sel = document.getElementById('replaySessionSelect');
+  const prev = sel.value;
+  sel.innerHTML = sessions.map(s => {
+    const badge = s.is_active ? '[ACTIVE]' : '[READ-ONLY]';
+    return `<option value="${esc(s.session_id)}">${badge} ${esc(s.save_name)} (${s.record_count} rows) — ${esc(s.file_name)}</option>`;
+  }).join('');
+  if (prev && sessions.some(s => s.session_id === prev)) sel.value = prev;
+  if (sel.value) await loadReplayEvents();
+}
+
+async function loadReplayEvents() {
+  const sid = document.getElementById('replaySessionSelect').value;
+  if (!sid) return;
+  const kind = document.getElementById('replayKindFilter').value;
+  const q = document.getElementById('replaySearchInput').value.trim();
+  const params = new URLSearchParams({ offset: '0', limit: '100' });
+  if (kind) params.set('kind', kind);
+  if (q) params.set('q', q);
+  const page = await fetchJson(`/api/audit/sessions/${encodeURIComponent(sid)}/events?` + params.toString());
+  const total = page.session ? page.session.record_count : page.total;
+  document.getElementById('replayTotalLabel').textContent = `/ ${total}`;
+  const listEl = document.getElementById('replayEventList');
+  listEl.innerHTML = (page.records || []).map(r => `
+    <div class="journal-entry" style="cursor:pointer" onclick="inspectReplayStep(${r.seq})">
+      <div class="journal-kind"><span>#${r.seq} • ${esc(r.stream_kind)} • ${esc(r.source)}</span><span>t=${Number(r.game_time_hours || 0).toFixed(2)}h</span></div>
+      <div style="margin-top:2px;font-size:11.5px">${esc(r.summary)}</div>
+    </div>
+  `).join('') || '<div style="padding:8px;color:var(--muted);font-size:12px">No matching audit records.</div>';
+  if ((page.records || []).length) {
+    await inspectReplayStep(page.records[0].seq);
+  } else {
+    document.getElementById('replayStepInspector').innerHTML = '';
+  }
+}
+
+window.inspectReplayStep = async (seq) => {
+  const sid = document.getElementById('replaySessionSelect').value;
+  if (!sid || !seq || seq < 1) return;
+  document.getElementById('replaySeqInput').value = seq;
+  try {
+    const st = await fetchJson(`/api/audit/sessions/${encodeURIComponent(sid)}/step/${seq}`);
+    const r = st.record;
+    const pretty = (raw) => { try { return JSON.stringify(JSON.parse(raw), null, 2); } catch { return raw; } };
+    const corrHtml = (st.correlated || []).map(c => `
+      <div style="margin-top:6px;padding-top:6px;border-top:1px dashed var(--border)">
+        <div class="journal-kind"><span>🔗 Paired #${c.seq} • ${esc(c.stream_kind)} (${esc(c.source)})</span></div>
+        <pre style="white-space:pre-wrap;word-break:break-word;font-size:10.5px;max-height:180px;overflow:auto;background:#0b1120;padding:6px;border-radius:4px;margin:4px 0 0">${esc(pretty(c.raw_json))}</pre>
+      </div>
+    `).join('');
+    document.getElementById('replayStepInspector').innerHTML = `
+      <div class="journal-entry" style="border-color:var(--accent)">
+        <div class="journal-kind"><span>Step #${r.seq} • ${esc(r.stream_kind)} • ${esc(r.source)}</span><span>${r.commit_id ? esc(r.commit_id.slice(0,8)) : ''}</span></div>
+        <div style="font-weight:600;margin-top:2px">${esc(r.summary)}</div>
+        <pre style="white-space:pre-wrap;word-break:break-word;font-size:10.5px;max-height:220px;overflow:auto;background:#0b1120;padding:6px;border-radius:4px;margin:4px 0 0">${esc(pretty(r.raw_json))}</pre>
+        ${corrHtml}
+      </div>
+    `;
+  } catch (e) {
+    document.getElementById('replayStepInspector').innerHTML = `<div class="journal-entry" style="color:#f87171">${esc(String(e))}</div>`;
+  }
+};
+
+document.getElementById('btnRefreshReplay').onclick = () => loadReplaySessions();
+document.getElementById('replaySessionSelect').onchange = () => loadReplayEvents();
+document.getElementById('btnReplayFilter').onclick = () => loadReplayEvents();
+document.getElementById('btnReplayPrev').onclick = () => {
+  const cur = Math.max(1, (parseInt(document.getElementById('replaySeqInput').value, 10) || 1) - 1);
+  inspectReplayStep(cur);
+};
+document.getElementById('btnReplayNext').onclick = () => {
+  const cur = (parseInt(document.getElementById('replaySeqInput').value, 10) || 0) + 1;
+  inspectReplayStep(cur);
+};
+document.getElementById('replaySeqInput').onchange = e => {
+  const v = parseInt(e.target.value, 10);
+  if (v >= 1) inspectReplayStep(v);
+};
 
 async function loadStudio() {
   const targetNpc = getSelectedNpcId();

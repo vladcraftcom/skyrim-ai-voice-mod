@@ -16,9 +16,9 @@ use consequence_engine::{
     KnowledgeWriteIntent, LlmConsequenceDraft,
 };
 use domain::{
-    AclGrant, AclScope, DebugCallbackPort, Envelope, GameCommand, GraphDelta, GraphNode,
-    KnowledgeGraphPort, LLMPort, LlmRequest, NodeKind, NpcProfile, SceneContext, SubgraphView,
-    WorldPack,
+    AclGrant, AclScope, AuditStreamKind, DebugCallbackPort, Envelope, GameCommand, GraphDelta,
+    GraphNode, KnowledgeGraphPort, LLMPort, LlmRequest, NewAuditRecord, NodeKind, NpcProfile,
+    SceneContext, SessionAuditPort, SubgraphView, WorldPack,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -248,11 +248,33 @@ pub struct SkyrimGameStreamAdapter {
     pub archetypes: Arc<SkyrimArchetypeRegistry>,
     pub pending_scenarios: Arc<PendingScenarioQueue>,
     pub quest_lifecycle: Arc<Mutex<domain::QuestLifecycleEngine>>,
+    pub session_audit: Arc<dyn SessionAuditPort>,
 }
 
 impl SkyrimGameStreamAdapter {
     async fn push_cmd(&self, cmd: GameCommand, game_time_hours: f64) -> usize {
         let cmd_json = serde_json::to_value(&cmd).unwrap_or_default();
+        let corr_id = cmd_json
+            .pointer("/payload/request_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let cmd_type = cmd_json
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("command");
+        let _ = self
+            .session_audit
+            .append(NewAuditRecord {
+                game_time_hours,
+                commit_id: None,
+                correlation_id: corr_id,
+                stream_kind: AuditStreamKind::GameCommand,
+                source: "consequence_director".into(),
+                summary: format!("GameCommand::{cmd_type}"),
+                raw_json: cmd_json.to_string(),
+            })
+            .await;
         let env = Envelope::new(game_time_hours, cmd);
         let receivers = self.outbound_cmd_tx.send(env).unwrap_or(0);
         self.debug_cb
@@ -469,19 +491,32 @@ impl SkyrimGameStreamAdapter {
                             dormant,
                             opening_directives,
                         } => {
+                            let authored_payload = serde_json::json!({
+                                "quest_id": quest_id,
+                                "title": title,
+                                "dormant": dormant,
+                                "activation": activation_json,
+                                "stages_count": stages_count,
+                                "source_quest_id": source_quest_id,
+                                "game_time_hours": game_time_hours,
+                            });
+                            let _ = self
+                                .session_audit
+                                .append(NewAuditRecord {
+                                    game_time_hours,
+                                    commit_id: None,
+                                    correlation_id: Some(quest_id.clone()),
+                                    stream_kind: AuditStreamKind::QuestLifecycle,
+                                    source: "quest_lifecycle".into(),
+                                    summary: format!(
+                                        "Quest authored: {title} ({})",
+                                        if dormant { "dormant" } else { "immediate" }
+                                    ),
+                                    raw_json: authored_payload.to_string(),
+                                })
+                                .await;
                             self.debug_cb
-                                .emit(
-                                    "quest:authored",
-                                    serde_json::json!({
-                                        "quest_id": quest_id,
-                                        "title": title,
-                                        "dormant": dormant,
-                                        "activation": activation_json,
-                                        "stages_count": stages_count,
-                                        "source_quest_id": source_quest_id,
-                                        "game_time_hours": game_time_hours,
-                                    }),
-                                )
+                                .emit("quest:authored", authored_payload)
                                 .await;
                             let entry = SessionJournalEntry {
                                 id: Uuid::new_v4().to_string(),
@@ -754,14 +789,43 @@ impl DirectorLlmPort for SkyrimLlmDirectorAdapter {
     }
 }
 
-/// Adapter 4: Bridges `consequence_engine::DirectorTelemetryPort` to `domain::DebugCallbackPort`.
+/// Adapter 4: Bridges `consequence_engine::DirectorTelemetryPort` to `domain::DebugCallbackPort`
+/// and appends every `director:*` decision into `SessionAuditPort` (M20-2).
 pub struct SkyrimTelemetryAdapter {
     pub debug_cb: Arc<dyn DebugCallbackPort>,
+    pub session_audit: Arc<dyn SessionAuditPort>,
 }
 
 #[async_trait]
 impl DirectorTelemetryPort for SkyrimTelemetryAdapter {
     async fn emit(&self, event_name: &str, payload: serde_json::Value) {
+        if event_name.starts_with("director:") {
+            let game_time = payload
+                .get("game_time_hours")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let commit_id = payload
+                .get("commit_ref")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let corr_id = payload
+                .get("consequence_id")
+                .or_else(|| payload.get("signal_id"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let _ = self
+                .session_audit
+                .append(NewAuditRecord {
+                    game_time_hours: game_time,
+                    commit_id,
+                    correlation_id: corr_id,
+                    stream_kind: AuditStreamKind::DirectorDecision,
+                    source: "consequence_director".into(),
+                    summary: format!("{event_name}"),
+                    raw_json: payload.to_string(),
+                })
+                .await;
+        }
         self.debug_cb.emit(event_name, payload).await;
     }
 }

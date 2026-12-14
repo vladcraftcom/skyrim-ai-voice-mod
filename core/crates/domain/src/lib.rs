@@ -1,3 +1,4 @@
+pub mod audit;
 pub mod consolidation;
 pub mod dialogue_fsm;
 pub mod error;
@@ -21,6 +22,11 @@ pub mod triggers;
 pub mod world_pack;
 pub mod worldview;
 
+pub use audit::{
+    AuditStreamKind, AuditingKgWrapper, AuditingLlmWrapper, NewAuditRecord, NoopSessionAuditPort,
+    SessionAuditInfo, SessionAuditPage, SessionAuditPort, SessionAuditQuery, SessionAuditRecord,
+    SessionAuditStep,
+};
 pub use consolidation::{
     ConsolidationConfig, ConsolidationPromotion, DEFAULT_CONSOLIDATION_COOLDOWN_HOURS,
     DEFAULT_CONSOLIDATION_THRESHOLD, DEFAULT_CONSOLIDATION_WINDOW_HOURS,

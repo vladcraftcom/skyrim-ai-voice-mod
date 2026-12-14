@@ -214,7 +214,124 @@ pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
         .route("/api/director/scenario", post(director_scenario_handler))
         .route("/api/director/scenarios/pending", get(director_pending_scenarios_handler))
         .route("/api/director/archetypes", get(director_archetypes_handler))
+        .route("/api/audit/sessions", get(audit_sessions_list_handler))
+        .route("/api/audit/sessions/{session_id}/events", get(audit_session_events_handler))
+        .route("/api/audit/sessions/{session_id}/step/{seq}", get(audit_session_step_handler))
         .with_state(runtime)
+}
+
+#[derive(Deserialize, Default)]
+pub struct AuditEventsQuery {
+    pub offset: Option<u64>,
+    pub limit: Option<u64>,
+    pub kind: Option<String>,
+    pub commit_id: Option<String>,
+    pub q: Option<String>,
+}
+
+/// M20-3: Lists all per-session immutable SQLite audit log files (newest first).
+async fn audit_sessions_list_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
+    match rt.session_audit.list_sessions().await {
+        Ok(sessions) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "count": sessions.len(),
+                "sessions": sessions,
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// M20-3: Paginated read-only query of raw records in a session SQLite file.
+async fn audit_session_events_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Path(session_id): Path<String>,
+    Query(q): Query<AuditEventsQuery>,
+) -> impl IntoResponse {
+    let stream_kind = q.kind.as_deref().and_then(domain::AuditStreamKind::from_str_opt);
+    let query = domain::SessionAuditQuery {
+        offset: q.offset.unwrap_or(0),
+        limit: q.limit.unwrap_or(100),
+        stream_kind,
+        commit_id: q.commit_id,
+        search: q.q,
+    };
+    match rt.session_audit.read_session_records(&session_id, query).await {
+        Ok(page) => (StatusCode::OK, Json(page)).into_response(),
+        Err(domain::DomainError::EntityNotFound(msg)) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(domain::DomainError::ActionRejected(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// M20-3: Step-by-step retrospective snapshot for a single `seq`, its correlated records
+/// (e.g. `LlmRequest` <-> `LlmResponse` or `GameCommand` <-> `CommandAck`), and KG commit metadata.
+async fn audit_session_step_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Path((session_id, seq)): Path<(String, u64)>,
+) -> impl IntoResponse {
+    match rt.session_audit.read_session_step(&session_id, seq).await {
+        Ok(Some(step)) => {
+            let commit_meta = if let Some(ref cid) = step.record.commit_id {
+                rt.kg
+                    .list_commits()
+                    .await
+                    .ok()
+                    .and_then(|list| list.into_iter().find(|c| c.commit_id == *cid))
+            } else {
+                None
+            };
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "session": step.session,
+                    "record": step.record,
+                    "correlated": step.correlated,
+                    "total_records": step.total_records,
+                    "commit": commit_meta,
+                })),
+            )
+                .into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("step {seq} not found in session '{session_id}'") })),
+        )
+            .into_response(),
+        Err(domain::DomainError::EntityNotFound(msg)) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(domain::DomainError::ActionRejected(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -2205,5 +2322,145 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stopped["running"], false);
+    }
+
+    #[tokio::test]
+    async fn m20_3_dashboard_audit_replay_api_and_readonly_step_inspector() {
+        use adapter_kg_sqlite::SqliteSessionAuditLog;
+        use domain::{AuditingKgWrapper, AuditingLlmWrapper, SessionAuditPort};
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("skyrim_m20_3_{}", Uuid::new_v4().simple()));
+        let wp = Arc::new(load_world_pack());
+        let cb: Arc<dyn DebugCallbackPort> = Arc::new(domain::NoopDebugCallback);
+        let audit: Arc<dyn SessionAuditPort> = Arc::new(SqliteSessionAuditLog::new(&tmp_dir).unwrap());
+        let raw_kg: Arc<dyn KnowledgeGraphPort> =
+            Arc::new(SqliteKnowledgeGraph::in_memory().unwrap().with_world_pack(wp.clone()));
+        let kg: Arc<dyn KnowledgeGraphPort> = Arc::new(AuditingKgWrapper::new(raw_kg, audit.clone()));
+        let root_commit = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let llm: Arc<dyn domain::LLMPort> = Arc::new(AuditingLlmWrapper::new(
+            Arc::new(MockLlmAdapter),
+            audit.clone(),
+        ));
+        let mcp = Arc::new(PortableWorldMcpAdapter::new(wp.supported_tools.clone()));
+        let orch = Arc::new(AgentOrchestrator::new(
+            wp.clone(),
+            kg.clone(),
+            Arc::new(GraphDistancePropagator),
+            llm,
+            Arc::new(ProfileStubTtsAdapter),
+            mcp,
+        ));
+        let runtime = Arc::new(SidecarRuntime::new_with_audit(
+            wp,
+            kg,
+            orch,
+            cb,
+            audit.clone(),
+        ));
+
+        // Load #1 -> Dialogue -> Load #2 (seals Load #1 strictly read-only)
+        runtime
+            .process_game_event(GameEvent::SessionLoad {
+                save_name: "Save12_ReplayTest".into(),
+                commit_id: root_commit.clone(),
+                player_name: Some("James".into()),
+            })
+            .await
+            .unwrap();
+        let s1_id = audit.active_session().await.unwrap().unwrap().session_id;
+        let scene = SceneContext {
+            location_id: "whiterun".into(),
+            game_time_hours: 12.0,
+            weather: Some("Clear".into()),
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec!["0x0001A66A".into()],
+            nearby_items: vec![],
+        };
+        runtime
+            .process_game_event(GameEvent::DialogueStarted {
+                npc_id: "0x0001A66A".into(),
+                npc_name: "Amren".into(),
+                scene: scene.clone(),
+            })
+            .await
+            .unwrap();
+        runtime
+            .process_game_event(GameEvent::PlayerUtterance {
+                npc_id: "0x0001A66A".into(),
+                text: "Tell me about Whiterun!".into(),
+                mode: InputMode::Speech,
+                scene,
+            })
+            .await
+            .unwrap();
+        runtime
+            .process_game_event(GameEvent::SessionLoad {
+                save_name: "Save12_ReplayTest".into(),
+                commit_id: root_commit,
+                player_name: Some("James".into()),
+            })
+            .await
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = dashboard_router(runtime);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+
+        // 1. GET /api/audit/sessions
+        let sessions_resp: serde_json::Value = client
+            .get(format!("http://{addr}/api/audit/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sessions = sessions_resp["sessions"].as_array().unwrap();
+        assert!(sessions.len() >= 2);
+        let s1 = sessions.iter().find(|s| s["session_id"] == s1_id).unwrap();
+        assert_eq!(s1["sealed"], true);
+        assert_eq!(s1["is_active"], false);
+
+        // 2. GET /api/audit/sessions/{id}/events?kind=llm_request&q=Whiterun
+        let events_resp: serde_json::Value = client
+            .get(format!(
+                "http://{addr}/api/audit/sessions/{s1_id}/events?kind=llm_request&q=Whiterun"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let recs = events_resp["records"].as_array().unwrap();
+        assert!(!recs.is_empty(), "expected filtered llm_request records");
+        let llm_req_seq = recs[0]["seq"].as_u64().unwrap();
+
+        // 3. GET /api/audit/sessions/{id}/step/{seq} -> returns correlated LlmResponse pair
+        let step_resp: serde_json::Value = client
+            .get(format!(
+                "http://{addr}/api/audit/sessions/{s1_id}/step/{llm_req_seq}"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(step_resp["record"]["stream_kind"], "llm_request");
+        let corr = step_resp["correlated"].as_array().unwrap();
+        assert!(
+            corr.iter().any(|c| c["stream_kind"] == "llm_response"),
+            "expected correlated llm_response for llm_request step"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

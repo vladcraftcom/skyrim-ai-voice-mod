@@ -10,12 +10,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use domain::{
-    AclGrant, AclScope, ActiveTemplateQuest, AgentOrchestrator, CommitId, DebugCallbackPort,
-    DomainError, DomainResult, Envelope, GameCommand, GameEvent, GraphDelta, GraphNode,
-    KnowledgeGraphPort, MemoryConsolidationEngine, MemoryExtractionInput, NodeKind, NpcProfile,
-    PerceptionChannel,
+    AclGrant, AclScope, ActiveTemplateQuest, AgentOrchestrator, AuditStreamKind, CommitId,
+    DebugCallbackPort, DomainError, DomainResult, Envelope, GameCommand, GameEvent, GraphDelta,
+    GraphNode, KnowledgeGraphPort, MemoryConsolidationEngine, MemoryExtractionInput,
+    NewAuditRecord, NodeKind, NoopSessionAuditPort, NpcProfile, PerceptionChannel,
     PropagationRadius, QuestTemplateEngine, QuestTemplateRequest, QuestTransition,
-    ReputationEscalationEngine, SensoryTriggerEngine, WorldEvent, WorldPack,
+    ReputationEscalationEngine, SensoryTriggerEngine, SessionAuditPort, WorldEvent, WorldPack,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -294,6 +294,7 @@ pub struct SidecarRuntime {
     pub pending_scenarios: Arc<scenario_router::PendingScenarioQueue>,
     pub quest_lifecycle: Arc<Mutex<domain::QuestLifecycleEngine>>,
     pub player_quest_history: Arc<Mutex<Vec<String>>>,
+    pub session_audit: Arc<dyn SessionAuditPort>,
     active_player_name: Arc<Mutex<Option<String>>>,
     game_stream_adapter: Arc<director_adapters::SkyrimGameStreamAdapter>,
     pub debug_gate: Arc<DebugGateState>,
@@ -305,6 +306,22 @@ impl SidecarRuntime {
         kg: Arc<dyn KnowledgeGraphPort>,
         orchestrator: Arc<AgentOrchestrator>,
         debug_cb: Arc<dyn DebugCallbackPort>,
+    ) -> Self {
+        Self::new_with_audit(
+            world_pack,
+            kg,
+            orchestrator,
+            debug_cb,
+            Arc::new(NoopSessionAuditPort),
+        )
+    }
+
+    pub fn new_with_audit(
+        world_pack: Arc<WorldPack>,
+        kg: Arc<dyn KnowledgeGraphPort>,
+        orchestrator: Arc<AgentOrchestrator>,
+        debug_cb: Arc<dyn DebugCallbackPort>,
+        session_audit: Arc<dyn SessionAuditPort>,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(256);
         let (outbound_cmd_tx, _) = broadcast::channel(128);
@@ -335,6 +352,7 @@ impl SidecarRuntime {
             archetypes: Arc::clone(&archetypes),
             pending_scenarios: Arc::clone(&pending_scenarios),
             quest_lifecycle: Arc::clone(&quest_lifecycle),
+            session_audit: Arc::clone(&session_audit),
         });
         let llm_adapter = Arc::new(director_adapters::SkyrimLlmDirectorAdapter {
             llm: orchestrator.llm(),
@@ -342,6 +360,7 @@ impl SidecarRuntime {
         });
         let telemetry_adapter = Arc::new(director_adapters::SkyrimTelemetryAdapter {
             debug_cb: Arc::clone(&debug_cb),
+            session_audit: Arc::clone(&session_audit),
         });
         let consequence_director = Arc::new(consequence_engine::ConsequenceDirector::new(
             director_catalog,
@@ -381,6 +400,7 @@ impl SidecarRuntime {
             pending_scenarios,
             quest_lifecycle,
             player_quest_history,
+            session_audit,
             active_player_name,
             game_stream_adapter,
             debug_gate: Arc::new(DebugGateState::new(debug_token, step_debug)),
@@ -449,7 +469,9 @@ impl SidecarRuntime {
         game_time_hours: f64,
     ) {
         use consequence_engine::GameStreamAdapterPort;
+        let head_commit = self.kg.head().await.ok().flatten();
         for tr in transitions {
+            let tr_raw = serde_json::to_string(&tr).unwrap_or_else(|_| "{}".into());
             match tr {
                 domain::QuestTransitionEvent::Activated {
                     quest_id,
@@ -458,6 +480,18 @@ impl SidecarRuntime {
                     stage_summary,
                     on_enter_spawns,
                 } => {
+                    let _ = self
+                        .session_audit
+                        .append(NewAuditRecord {
+                            game_time_hours,
+                            commit_id: head_commit.clone(),
+                            correlation_id: Some(quest_id.clone()),
+                            stream_kind: AuditStreamKind::QuestLifecycle,
+                            source: "quest_lifecycle".into(),
+                            summary: format!("Quest activated: {title} ({stage_id})"),
+                            raw_json: tr_raw,
+                        })
+                        .await;
                     self.debug_cb
                         .emit(
                             "quest:activated",
@@ -510,6 +544,18 @@ impl SidecarRuntime {
                     to_stage_summary,
                     on_enter_spawns,
                 } => {
+                    let _ = self
+                        .session_audit
+                        .append(NewAuditRecord {
+                            game_time_hours,
+                            commit_id: head_commit.clone(),
+                            correlation_id: Some(quest_id.clone()),
+                            stream_kind: AuditStreamKind::QuestLifecycle,
+                            source: "quest_lifecycle".into(),
+                            summary: format!("Quest stage advanced: {title} ({from_stage_id} -> {to_stage_id})"),
+                            raw_json: tr_raw,
+                        })
+                        .await;
                     self.debug_cb
                         .emit(
                             "quest:stage_advanced",
@@ -558,6 +604,18 @@ impl SidecarRuntime {
                     title,
                     outcome,
                 } => {
+                    let _ = self
+                        .session_audit
+                        .append(NewAuditRecord {
+                            game_time_hours,
+                            commit_id: head_commit.clone(),
+                            correlation_id: Some(quest_id.clone()),
+                            stream_kind: AuditStreamKind::QuestLifecycle,
+                            source: "quest_lifecycle".into(),
+                            summary: format!("Quest completed: {title}"),
+                            raw_json: tr_raw,
+                        })
+                        .await;
                     let loc = self
                         .quest_lifecycle
                         .lock()
@@ -625,6 +683,18 @@ impl SidecarRuntime {
                     reason,
                     outcome,
                 } => {
+                    let _ = self
+                        .session_audit
+                        .append(NewAuditRecord {
+                            game_time_hours,
+                            commit_id: head_commit.clone(),
+                            correlation_id: Some(quest_id.clone()),
+                            stream_kind: AuditStreamKind::QuestLifecycle,
+                            source: "quest_lifecycle".into(),
+                            summary: format!("Quest failed: {title} ({reason})"),
+                            raw_json: tr_raw,
+                        })
+                        .await;
                     let loc = self
                         .quest_lifecycle
                         .lock()
@@ -1787,7 +1857,31 @@ impl SidecarRuntime {
 
     /// Asynchronously pushes a `GameCommand` to all connected game WebSocket clients (DEV-1).
     pub async fn push_game_command(&self, cmd: GameCommand) -> usize {
-        let env = Envelope::new(self.current_game_time(), cmd.clone());
+        let gt = self.current_game_time();
+        let cmd_json = serde_json::to_value(&cmd).unwrap_or_default();
+        let corr_id = cmd_json
+            .pointer("/payload/request_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let cmd_type = cmd_json
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("command");
+        let head_commit = self.kg.head().await.ok().flatten();
+        let _ = self
+            .session_audit
+            .append(NewAuditRecord {
+                game_time_hours: gt,
+                commit_id: head_commit,
+                correlation_id: corr_id,
+                stream_kind: AuditStreamKind::GameCommand,
+                source: "sidecar".into(),
+                summary: format!("GameCommand::{cmd_type}"),
+                raw_json: cmd_json.to_string(),
+            })
+            .await;
+        let env = Envelope::new(gt, cmd.clone());
         let receivers = self.outbound_cmd_tx.send(env).unwrap_or(0);
         self.debug_cb
             .emit(
@@ -2055,6 +2149,116 @@ impl SidecarRuntime {
 
     /// Processes a single normalized `GameEvent` through the real Domain Core and returns outbound `GameCommand`s.
     pub async fn process_game_event(&self, event: GameEvent) -> DomainResult<Vec<GameCommand>> {
+        // M20-2: Rotate per-session immutable SQLite audit file FIRST on SessionNewGame / SessionLoad.
+        match &event {
+            GameEvent::SessionNewGame { world_pack, .. } => {
+                let _ = self
+                    .session_audit
+                    .open_new_session(&format!("new_game_{world_pack}"), None, None)
+                    .await;
+            }
+            GameEvent::SessionLoad {
+                save_name,
+                player_name,
+                commit_id,
+            } => {
+                let cid = if commit_id.trim().is_empty() {
+                    None
+                } else {
+                    Some(commit_id.as_str())
+                };
+                let _ = self
+                    .session_audit
+                    .open_new_session(save_name, player_name.as_deref(), cid)
+                    .await;
+            }
+            _ => {}
+        }
+
+        // M20-2: Append full raw inbound GameEvent / CommandAck into the active session SQLite file.
+        let ev_json = serde_json::to_value(&event).unwrap_or_default();
+        let head_commit = self.kg.head().await.ok().flatten();
+        match &event {
+            GameEvent::CommandAck {
+                request_id,
+                command,
+                success,
+                detail,
+                ..
+            } => {
+                let _ = self
+                    .session_audit
+                    .append(NewAuditRecord {
+                        game_time_hours: self.current_game_time(),
+                        commit_id: head_commit,
+                        correlation_id: if request_id.is_empty() {
+                            None
+                        } else {
+                            Some(request_id.clone())
+                        },
+                        stream_kind: AuditStreamKind::CommandAck,
+                        source: "skse".into(),
+                        summary: format!("CommandAck({command}, ok={success}): {detail}"),
+                        raw_json: ev_json.to_string(),
+                    })
+                    .await;
+            }
+            _ => {
+                let ev_type = ev_json
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("game_event");
+                let _ = self
+                    .session_audit
+                    .append(NewAuditRecord {
+                        game_time_hours: self.current_game_time(),
+                        commit_id: head_commit,
+                        correlation_id: None,
+                        stream_kind: AuditStreamKind::GameEvent,
+                        source: "skse".into(),
+                        summary: format!("GameEvent::{ev_type}"),
+                        raw_json: ev_json.to_string(),
+                    })
+                    .await;
+            }
+        }
+
+        let cmds = self.process_game_event_inner(event).await?;
+
+        // M20-2: Append any synchronous outbound GameCommands returned to the game client.
+        if !cmds.is_empty() {
+            let post_commit = self.kg.head().await.ok().flatten();
+            let gt = self.current_game_time();
+            for cmd in &cmds {
+                let cmd_json = serde_json::to_value(cmd).unwrap_or_default();
+                let corr_id = cmd_json
+                    .pointer("/payload/request_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let cmd_type = cmd_json
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("command");
+                let _ = self
+                    .session_audit
+                    .append(NewAuditRecord {
+                        game_time_hours: gt,
+                        commit_id: post_commit.clone(),
+                        correlation_id: corr_id,
+                        stream_kind: AuditStreamKind::GameCommand,
+                        source: "sidecar".into(),
+                        summary: format!("GameCommand::{cmd_type}"),
+                        raw_json: cmd_json.to_string(),
+                    })
+                    .await;
+            }
+        }
+
+        Ok(cmds)
+    }
+
+    async fn process_game_event_inner(&self, event: GameEvent) -> DomainResult<Vec<GameCommand>> {
         self.debug_cb
             .emit(
                 "ws:game_event_received",
@@ -6570,5 +6774,220 @@ mod tests {
                 "Missing expected callback '{expected}' in {labels:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn m20_2_universal_raw_stream_capture_and_session_rotation() {
+        use adapter_kg_sqlite::SqliteSessionAuditLog;
+        use domain::{
+            AuditStreamKind, AuditingKgWrapper, AuditingLlmWrapper, InputMode, SceneContext,
+            SessionAuditPort, SessionAuditQuery,
+        };
+
+        struct M20CapCb {
+            events: Mutex<Vec<(String, serde_json::Value)>>,
+            http: EnvHttpDebugCallback,
+        }
+        #[async_trait::async_trait]
+        impl DebugCallbackPort for M20CapCb {
+            async fn emit(&self, label: &str, payload: serde_json::Value) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push((label.to_string(), payload.clone()));
+                self.http.emit(label, payload).await;
+            }
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!("skyrim_m20_2_{}", Uuid::new_v4().simple()));
+        let wp = Arc::new(load_world_pack());
+        let cap_cb = Arc::new(M20CapCb {
+            events: Mutex::new(Vec::new()),
+            http: EnvHttpDebugCallback::from_env(),
+        });
+        let audit: Arc<dyn SessionAuditPort> = Arc::new(
+            SqliteSessionAuditLog::new(&tmp_dir)
+                .unwrap()
+                .with_debug_callback(cap_cb.clone()),
+        );
+        let raw_kg: Arc<dyn KnowledgeGraphPort> = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone())
+                .with_debug_callback(cap_cb.clone()),
+        );
+        let kg: Arc<dyn KnowledgeGraphPort> = Arc::new(AuditingKgWrapper::new(raw_kg, audit.clone()));
+        let root_commit = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let llm: Arc<dyn domain::LLMPort> = Arc::new(AuditingLlmWrapper::new(
+            Arc::new(MockLlmAdapter),
+            audit.clone(),
+        ));
+        let mcp = Arc::new(PortableWorldMcpAdapter::new(wp.supported_tools.clone()));
+        let orch = Arc::new(
+            AgentOrchestrator::new(
+                wp.clone(),
+                kg.clone(),
+                Arc::new(GraphDistancePropagator),
+                llm,
+                Arc::new(ProfileStubTtsAdapter),
+                mcp,
+            )
+            .with_debug_callback(cap_cb.clone()),
+        );
+        let runtime = SidecarRuntime::new_with_audit(wp, kg, orch, cap_cb.clone(), audit.clone());
+
+        // 1. First SessionLoad -> opens session #1 (.sqlite)
+        runtime
+            .process_game_event(GameEvent::SessionLoad {
+                save_name: "Save12_M20_Test".into(),
+                commit_id: root_commit.clone(),
+                player_name: Some("James".into()),
+            })
+            .await
+            .unwrap();
+        let s1 = audit.active_session().await.unwrap().expect("session 1 active");
+
+        // 2. Dialogue + PlayerUtterance -> triggers AuditingLlmWrapper (LlmRequest + LlmResponse) + KgCommit
+        let scene = SceneContext {
+            location_id: "whiterun".into(),
+            game_time_hours: 12.0,
+            weather: Some("Clear".into()),
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec!["0x0001A66A".into()],
+            nearby_items: vec![],
+        };
+        runtime
+            .process_game_event(GameEvent::DialogueStarted {
+                npc_id: "0x0001A66A".into(),
+                npc_name: "Amren".into(),
+                scene: scene.clone(),
+            })
+            .await
+            .unwrap();
+        runtime
+            .process_game_event(GameEvent::PlayerUtterance {
+                npc_id: "0x0001A66A".into(),
+                text: "How are things in Whiterun, Amren?".into(),
+                mode: InputMode::Speech,
+                scene,
+            })
+            .await
+            .unwrap();
+
+        // 3. Push outbound GameCommand + receive matching CommandAck (paired by request_id)
+        runtime
+            .push_game_command(GameCommand::QueryGameState {
+                request_id: "req_m20_ping".into(),
+                open_latest_courier_note: Some(false),
+                screenshot_path: None,
+            })
+            .await;
+        runtime
+            .process_game_event(GameEvent::CommandAck {
+                request_id: "req_m20_ping".into(),
+                command: "query_game_state".into(),
+                success: true,
+                detail: "Queried live state".into(),
+                data: serde_json::json!({ "location_id": "whiterun" }),
+            })
+            .await
+            .unwrap();
+
+        // 4. Second SessionLoad of the EXACT SAME save -> seals session #1 and opens session #2
+        runtime
+            .process_game_event(GameEvent::SessionLoad {
+                save_name: "Save12_M20_Test".into(),
+                commit_id: root_commit,
+                player_name: Some("James".into()),
+            })
+            .await
+            .unwrap();
+        let s2 = audit.active_session().await.unwrap().expect("session 2 active");
+        assert_ne!(s1.session_id, s2.session_id);
+
+        // Verify session #1 is permanently sealed and captured ALL stream kinds with raw JSON
+        let sessions = audit.list_sessions().await.unwrap();
+        let s1_info = sessions.iter().find(|s| s.session_id == s1.session_id).unwrap();
+        assert!(s1_info.sealed);
+        assert!(s1_info.closed_at_ms.is_some());
+
+        let page = audit
+            .read_session_records(
+                &s1.session_id,
+                SessionAuditQuery {
+                    limit: 200,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        for kind in [
+            AuditStreamKind::GameEvent,
+            AuditStreamKind::GameCommand,
+            AuditStreamKind::CommandAck,
+            AuditStreamKind::LlmRequest,
+            AuditStreamKind::LlmResponse,
+            AuditStreamKind::KgCommit,
+        ] {
+            assert!(
+                page.records.iter().any(|r| r.stream_kind == kind),
+                "Missing expected AuditStreamKind::{kind:?} in session #1 records"
+            );
+        }
+
+        // Verify LlmRequest <-> LlmResponse correlation_id pairing
+        let llm_req = page
+            .records
+            .iter()
+            .find(|r| r.stream_kind == AuditStreamKind::LlmRequest)
+            .unwrap();
+        let step = audit
+            .read_session_step(&s1.session_id, llm_req.seq)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            step.correlated
+                .iter()
+                .any(|c| c.stream_kind == AuditStreamKind::LlmResponse),
+            "Expected correlated LlmResponse for LlmRequest step"
+        );
+
+        // Verify GameCommand <-> CommandAck correlation_id pairing
+        let cmd_rec = page
+            .records
+            .iter()
+            .find(|r| r.correlation_id.as_deref() == Some("req_m20_ping") && r.stream_kind == AuditStreamKind::GameCommand)
+            .unwrap();
+        let cmd_step = audit
+            .read_session_step(&s1.session_id, cmd_rec.seq)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            cmd_step
+                .correlated
+                .iter()
+                .any(|c| c.stream_kind == AuditStreamKind::CommandAck),
+            "Expected correlated CommandAck for GameCommand step"
+        );
+
+        // Verify planned callbacks in exact sequence
+        let labels: Vec<String> = cap_cb
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(l, _)| l.clone())
+            .collect();
+        let idx_open1 = labels.iter().position(|l| l == "audit:session_opened").unwrap();
+        let idx_ev = labels[idx_open1..].iter().position(|l| l == "ws:game_event_received").unwrap() + idx_open1;
+        let idx_cmd = labels[idx_ev..].iter().position(|l| l == "game:command_pushed").unwrap() + idx_ev;
+        let idx_seal = labels[idx_cmd..].iter().position(|l| l == "audit:session_sealed").unwrap() + idx_cmd;
+        let idx_open2 = labels[idx_seal..].iter().position(|l| l == "audit:session_opened").unwrap() + idx_seal;
+        assert!(idx_open1 < idx_ev && idx_ev < idx_cmd && idx_cmd < idx_seal && idx_seal < idx_open2);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

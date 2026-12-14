@@ -1,3 +1,6 @@
+pub mod session_audit;
+pub use session_audit::SqliteSessionAuditLog;
+
 use async_trait::async_trait;
 use chrono::Utc;
 use domain::{

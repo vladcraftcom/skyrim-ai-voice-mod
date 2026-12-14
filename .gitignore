@@ -43,10 +43,15 @@
 # Rust build artifacts
 core/target/
 
-# Local runtime SQLite Knowledge Graph DB
+# Local runtime SQLite Knowledge Graph DB & per-session audit logs
 *.db
 *.db-shm
 *.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+data/sessions/
+core/data/sessions/
 
 # Local extracted third-party mod tools
 tools/AddressLibrary_v13/

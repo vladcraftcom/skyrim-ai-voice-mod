@@ -1,5 +1,5 @@
 use adapter_dashboard_web::dashboard_router;
-use adapter_kg_sqlite::SqliteKnowledgeGraph;
+use adapter_kg_sqlite::{SqliteKnowledgeGraph, SqliteSessionAuditLog};
 use adapter_llm::{MockLlmAdapter, OpenAiCompatibleLlm};
 use adapter_mcp_world::PortableWorldMcpAdapter;
 use adapter_transport_ws::{
@@ -7,8 +7,9 @@ use adapter_transport_ws::{
 };
 use adapter_tts::ProfileStubTtsAdapter;
 use domain::{
-    AgentOrchestrator, DebugCallbackPort, GraphDistancePropagator, KnowledgeGraphPort, LLMPort,
-    LlmMemoryExtractor, WorldPack,
+    AgentOrchestrator, AuditingKgWrapper, AuditingLlmWrapper, DebugCallbackPort,
+    GraphDistancePropagator, KnowledgeGraphPort, LLMPort, LlmMemoryExtractor, SessionAuditPort,
+    WorldPack,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -79,7 +80,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let debug_enabled = std::env::var("MULTITOOL_DEBUG_MODE").ok().as_deref() == Some("1");
     let debug_cb: Arc<dyn DebugCallbackPort> = Arc::new(EnvHttpDebugCallback::from_env());
 
-    let kg: Arc<dyn KnowledgeGraphPort> = match std::env::var("KG_DB_PATH") {
+    // M20: Per-session immutable append-only SQLite raw audit log (one file per save load).
+    let session_audit: Arc<dyn SessionAuditPort> = Arc::new(
+        SqliteSessionAuditLog::from_env()?.with_debug_callback(debug_cb.clone()),
+    );
+
+    let raw_kg: Arc<dyn KnowledgeGraphPort> = match std::env::var("KG_DB_PATH") {
         Ok(path) if path != ":memory:" => Arc::new(
             SqliteKnowledgeGraph::open(&path)?
                 .with_world_pack(world_pack.clone())
@@ -91,13 +97,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .with_debug_callback(debug_cb.clone()),
         ),
     };
+    let kg: Arc<dyn KnowledgeGraphPort> = Arc::new(AuditingKgWrapper::new(
+        raw_kg,
+        session_audit.clone(),
+    ));
 
     if kg.head().await?.is_none() {
         let root = kg.init_from_world_pack(&world_pack, 0.0).await?;
         tracing::info!(commit_id = %root, "Initialized Knowledge Graph from WorldPack");
     }
 
-    let llm: Arc<dyn LLMPort> = match std::env::var("LLM_BASE_URL") {
+    let raw_llm: Arc<dyn LLMPort> = match std::env::var("LLM_BASE_URL") {
         Ok(base_url) if !base_url.trim().is_empty() => {
             let model = std::env::var("LLM_MODEL").unwrap_or_else(|_| "local-model".into());
             let api_key = std::env::var("LLM_API_KEY").ok();
@@ -109,6 +119,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Arc::new(MockLlmAdapter)
         }
     };
+    let llm: Arc<dyn LLMPort> = Arc::new(AuditingLlmWrapper::new(
+        raw_llm,
+        session_audit.clone(),
+    ));
 
     let mcp = Arc::new(PortableWorldMcpAdapter::new(
         world_pack.supported_tools.clone(),
@@ -126,7 +140,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_debug_callback(debug_cb.clone()),
     );
 
-    let runtime = Arc::new(SidecarRuntime::new(world_pack, kg, orchestrator, debug_cb));
+    let runtime = Arc::new(SidecarRuntime::new_with_audit(
+        world_pack,
+        kg,
+        orchestrator,
+        debug_cb,
+        session_audit.clone(),
+    ));
     // M11-2: Start Save-Load-Gated AI Life Loop (strictly dormant until SessionLoad / SessionNewGame).
     runtime.spawn_ai_life_loop();
     // M13-2 / M13B: Start 0-LLM Living World Ticker (every 5s while armed -> native [WORLD] HUD).
@@ -144,9 +164,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(%ws_addr, debug_enabled, "Skyrim AI Sidecar WS listening on ws://{ws_addr}/ws/game");
     tracing::info!(%dash_addr, "Multitool-style Dashboard listening on http://{dash_addr}/");
 
-    tokio::try_join!(
-        axum::serve(ws_listener, ws_app),
-        axum::serve(dash_listener, dash_app),
-    )?;
+    tokio::select! {
+        res = async {
+            tokio::try_join!(
+                axum::serve(ws_listener, ws_app),
+                axum::serve(dash_listener, dash_app),
+            )
+        } => {
+            res?;
+        }
+        _ = tokio::signal::ctrl_c() => {
+            tracing::info!("Shutdown signal received; sealing active SQLite session audit log...");
+            let _ = session_audit.seal_active_session().await;
+        }
+    }
     Ok(())
 }
