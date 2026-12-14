@@ -154,6 +154,7 @@ impl KnowledgeAdapterPort for SkyrimKgConsequenceAdapter {
                         known_since_game_time: game_time_hours,
                         certainty: 1.0,
                         distortion_note: None,
+                        provenance: Some(domain::EpistemicProvenance::SawFirsthand),
                     }));
                 }
                 KnowledgeWriteIntent::ActorMemoryFact {
@@ -182,6 +183,7 @@ impl KnowledgeAdapterPort for SkyrimKgConsequenceAdapter {
                         known_since_game_time: game_time_hours,
                         certainty: 1.0,
                         distortion_note: None,
+                        provenance: Some(domain::EpistemicProvenance::SawFirsthand),
                     }));
                 }
                 KnowledgeWriteIntent::ActorRelationshipDelta {

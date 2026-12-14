@@ -489,6 +489,7 @@ impl MemoryGatekeeper {
                             known_since_game_time: game_time,
                             certainty: 1.0,
                             distortion_note: None,
+                            provenance: Some(crate::EpistemicProvenance::SawFirsthand),
                         }));
                     }
                     out.accepted_proposals += 1;
@@ -567,6 +568,7 @@ impl MemoryGatekeeper {
                             known_since_game_time: game_time,
                             certainty: 1.0,
                             distortion_note: None,
+                            provenance: Some(crate::EpistemicProvenance::SawFirsthand),
                         }));
                     }
                     out.accepted_proposals += 1;

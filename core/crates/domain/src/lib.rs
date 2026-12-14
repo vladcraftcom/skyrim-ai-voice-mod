@@ -1,3 +1,4 @@
+pub mod consolidation;
 pub mod dialogue_fsm;
 pub mod error;
 pub mod escalation;
@@ -19,6 +20,11 @@ pub mod triggers;
 pub mod world_pack;
 pub mod worldview;
 
+pub use consolidation::{
+    ConsolidationConfig, ConsolidationPromotion, DEFAULT_CONSOLIDATION_COOLDOWN_HOURS,
+    DEFAULT_CONSOLIDATION_THRESHOLD, DEFAULT_CONSOLIDATION_WINDOW_HOURS,
+    MemoryConsolidationEngine,
+};
 pub use dialogue_fsm::{DialoguePhase, DialogueSessionState, DialogueStateMachine};
 pub use error::{DomainError, DomainResult};
 pub use escalation::{ReputationEscalationConfig, ReputationEscalationEngine};
@@ -290,6 +296,7 @@ mod tests {
                     known_since_game_time: game_time,
                     certainty: 1.0,
                     distortion_note: None,
+                    provenance: Some(EpistemicProvenance::CanonicalKnowledge),
                 }));
             }
             let cid = new_commit_id();
@@ -2312,6 +2319,7 @@ mod tests {
                             known_since_game_time: 10.0,
                             certainty: 1.0,
                             distortion_note: None,
+                            provenance: Some(EpistemicProvenance::SawFirsthand),
                         }),
                     ],
                 )
@@ -2561,6 +2569,7 @@ mod tests {
                 known_since_game_time: 11.0,
                 certainty: 1.0,
                 distortion_note: None,
+                provenance: Some(EpistemicProvenance::SawFirsthand),
             }),
         ];
         deltas.extend(worldview_opinion_to_deltas(&opinion));
@@ -2629,6 +2638,7 @@ mod tests {
                         known_since_game_time: 11.0,
                         certainty: 1.0,
                         distortion_note: None,
+                        provenance: Some(EpistemicProvenance::SawFirsthand),
                     }),
                 ],
             )
@@ -2733,6 +2743,7 @@ mod tests {
                         known_since_game_time: 12.0,
                         certainty: 1.0,
                         distortion_note: None,
+                        provenance: Some(EpistemicProvenance::SawFirsthand),
                     }),
                 ],
             )
@@ -2820,6 +2831,7 @@ mod tests {
                         known_since_game_time: 10.0,
                         certainty: 1.0,
                         distortion_note: None,
+                        provenance: Some(EpistemicProvenance::SawFirsthand),
                     }),
                 ],
             )

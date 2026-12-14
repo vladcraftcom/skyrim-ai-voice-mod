@@ -739,6 +739,10 @@ pub fn run_gossip_tick(
                     distortion_note: Some(format!(
                         "Heard via social gossip from {holder_name} ({relation})"
                     )),
+                    provenance: Some(crate::EpistemicProvenance::OverheardBanter {
+                        speaker_name: holder_name.to_string(),
+                        location_id: relation.to_string(),
+                    }),
                 });
             }
         }

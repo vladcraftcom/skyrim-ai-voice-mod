@@ -389,6 +389,7 @@ impl WorldSimEngine {
             known_since_game_time: output.event.game_time,
             certainty: 1.0,
             distortion_note: None,
+            provenance: Some(domain::EpistemicProvenance::SawFirsthand),
         }));
 
         for faction_id in &output.event.involved_factions {
@@ -398,6 +399,9 @@ impl WorldSimEngine {
                 known_since_game_time: output.event.game_time,
                 certainty: 0.9,
                 distortion_note: None,
+                provenance: Some(domain::EpistemicProvenance::RumorViaFaction {
+                    faction_id: faction_id.clone(),
+                }),
             }));
         }
 

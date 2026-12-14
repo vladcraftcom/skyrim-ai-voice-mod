@@ -34,6 +34,60 @@ pub enum AclScope {
     Global,
 }
 
+/// Epistemic provenance describing *how* an NPC acquired a knowledge node (journal#217).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "channel", rename_all = "snake_case")]
+pub enum EpistemicProvenance {
+    /// Direct visual witness with own eyes.
+    SawFirsthand,
+    /// Direct auditory perception (optionally muffled by a wall -> culprit unseen).
+    HeardNearby { muffled_by_wall: bool },
+    /// Rumor carried along settlement roads from `origin_location` across `hops`.
+    RumorViaRoad { origin_location: String, hops: u32 },
+    /// Word spread through a shared faction network.
+    RumorViaFaction { faction_id: String },
+    /// Overheard or told during NPC-to-NPC radiant banter.
+    OverheardBanter {
+        speaker_name: String,
+        location_id: String,
+    },
+    /// Canonical world lore / baseline settlement knowledge.
+    CanonicalKnowledge,
+}
+
+impl EpistemicProvenance {
+    /// Human-readable provenance annotation injected into LLM prompt blocks (`{{known_facts}}`).
+    pub fn describe_for_prompt(&self, certainty: f32) -> String {
+        let pct = (certainty.clamp(0.0, 1.0) * 100.0).round() as u32;
+        match self {
+            EpistemicProvenance::SawFirsthand => "saw firsthand".to_string(),
+            EpistemicProvenance::HeardNearby {
+                muffled_by_wall: true,
+            } => "heard through wall — culprit unseen".to_string(),
+            EpistemicProvenance::HeardNearby {
+                muffled_by_wall: false,
+            } => "heard nearby".to_string(),
+            EpistemicProvenance::RumorViaRoad {
+                origin_location,
+                hops,
+            } => {
+                let hop_word = if *hops == 1 { "hop" } else { "hops" };
+                format!(
+                    "rumor from {origin_location}, {hops} {hop_word}, {pct}% certainty"
+                )
+            }
+            EpistemicProvenance::RumorViaFaction { faction_id } => {
+                format!("faction channel: {faction_id}, {pct}% certainty")
+            }
+            EpistemicProvenance::OverheardBanter {
+                speaker_name,
+                location_id,
+            } => format!("overheard from {speaker_name} in {location_id}, {pct}% certainty"),
+            EpistemicProvenance::CanonicalKnowledge => "common knowledge".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AclGrant {
     pub node_id: EntityId,
@@ -42,6 +96,9 @@ pub struct AclGrant {
     /// 1.0 = direct witness / canonical fact; < 1.0 = rumor with attenuation.
     pub certainty: f32,
     pub distortion_note: Option<String>,
+    /// Epistemic provenance describing how the recipient learned this fact (journal#217).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<EpistemicProvenance>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

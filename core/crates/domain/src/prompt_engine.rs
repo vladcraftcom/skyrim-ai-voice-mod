@@ -217,11 +217,46 @@ impl PromptTemplateEngine {
             .nodes
             .iter()
             .map(|n| {
+                // Pick the strongest matching ACL grant for this node so epistemic provenance
+                // (saw firsthand, heard through wall, rumor via road/faction, overheard banter)
+                // is surfaced directly in the NPC's prompt (journal#217).
+                let best_grant = knowledge
+                    .grants
+                    .iter()
+                    .filter(|g| g.node_id == n.id)
+                    .max_by(|a, b| {
+                        let a_spec = a.provenance.as_ref().is_some_and(|p| {
+                            !matches!(p, crate::EpistemicProvenance::CanonicalKnowledge)
+                        });
+                        let b_spec = b.provenance.as_ref().is_some_and(|p| {
+                            !matches!(p, crate::EpistemicProvenance::CanonicalKnowledge)
+                        });
+                        a_spec.cmp(&b_spec).then_with(|| {
+                            a.certainty
+                                .partial_cmp(&b.certainty)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                    });
+
+                let provenance_suffix = match best_grant {
+                    Some(g) => match &g.provenance {
+                        Some(p) if !matches!(p, crate::EpistemicProvenance::CanonicalKnowledge) => {
+                            format!(" [{}]", p.describe_for_prompt(g.certainty))
+                        }
+                        _ => match &g.distortion_note {
+                            Some(note) if !note.trim().is_empty() => format!(" [{}]", note.trim()),
+                            _ => String::new(),
+                        },
+                    },
+                    None => String::new(),
+                };
+
                 format!(
-                    "- [{}] {}: {}",
+                    "- [{}] {}: {}{}",
                     format!("{:?}", n.kind).to_lowercase(),
                     n.label,
-                    n.summary
+                    n.summary,
+                    provenance_suffix
                 )
             })
             .collect::<Vec<_>>()
@@ -395,5 +430,183 @@ mod tests {
         });
         let r3 = engine.compose(&npc, &knowledge, &scene, "Stay in character.", None);
         assert!(!r3.full_text.contains("Mood:"));
+    }
+
+    #[test]
+    fn m18_1_epistemic_provenance_annotations_in_prompt_and_variants() {
+        use crate::{AclGrant, AclScope, EpistemicProvenance, GraphNode, NodeKind};
+
+        assert_eq!(
+            EpistemicProvenance::SawFirsthand.describe_for_prompt(1.0),
+            "saw firsthand"
+        );
+        assert_eq!(
+            EpistemicProvenance::HeardNearby {
+                muffled_by_wall: true
+            }
+            .describe_for_prompt(0.9),
+            "heard through wall — culprit unseen"
+        );
+        assert_eq!(
+            EpistemicProvenance::HeardNearby {
+                muffled_by_wall: false
+            }
+            .describe_for_prompt(0.95),
+            "heard nearby"
+        );
+        assert_eq!(
+            EpistemicProvenance::RumorViaRoad {
+                origin_location: "whiterun".into(),
+                hops: 2
+            }
+            .describe_for_prompt(0.76),
+            "rumor from whiterun, 2 hops, 76% certainty"
+        );
+        assert_eq!(
+            EpistemicProvenance::RumorViaFaction {
+                faction_id: "stormcloaks".into()
+            }
+            .describe_for_prompt(0.9),
+            "faction channel: stormcloaks, 90% certainty"
+        );
+        assert_eq!(
+            EpistemicProvenance::OverheardBanter {
+                speaker_name: "Amren".into(),
+                location_id: "whiterun".into()
+            }
+            .describe_for_prompt(0.85),
+            "overheard from Amren in whiterun, 85% certainty"
+        );
+        assert_eq!(
+            EpistemicProvenance::CanonicalKnowledge.describe_for_prompt(1.0),
+            "common knowledge"
+        );
+
+        let engine = PromptTemplateEngine::default();
+        let npc = NpcProfile {
+            id: "ralof".into(),
+            name: "Ralof".into(),
+            race: "Nord".into(),
+            gender: "Male".into(),
+            current_location: "riverwood".into(),
+            factions: vec!["stormcloaks".into()],
+            traits: vec!["loyal".into()],
+            base_lore: "Stormcloak soldier.".into(),
+            player_relationship: 10.0,
+            capabilities: vec![],
+            voice_profile: None,
+            backstory: String::new(),
+            motivations: vec![],
+            values_and_taboos: vec![],
+            speech_style: String::new(),
+            social_links: vec![],
+            knowledge_boundaries: vec![],
+            quest_archetypes: vec![],
+            is_dead: false,
+            birthsign: None,
+        };
+        let knowledge = SubgraphView {
+            commit_id: "c_prov".into(),
+            viewed_as_npc: Some("ralof".into()),
+            npc_profile: Some(npc.clone()),
+            nodes: vec![
+                GraphNode {
+                    id: "ev_saw".into(),
+                    kind: NodeKind::Event,
+                    label: "Dragon Slain".into(),
+                    summary: "Player slew Mirmulnir.".into(),
+                    game_time: 10.0,
+                    metadata: Default::default(),
+                },
+                GraphNode {
+                    id: "ev_heard".into(),
+                    kind: NodeKind::Event,
+                    label: "Blade Drawn".into(),
+                    summary: "Steel unsheathed in next room.".into(),
+                    game_time: 11.0,
+                    metadata: Default::default(),
+                },
+                GraphNode {
+                    id: "ev_rumor".into(),
+                    kind: NodeKind::Event,
+                    label: "Heist".into(),
+                    summary: "Strongbox raided in Whiterun.".into(),
+                    game_time: 12.0,
+                    metadata: Default::default(),
+                },
+                GraphNode {
+                    id: "lore_skyrim".into(),
+                    kind: NodeKind::Lore,
+                    label: "Skyrim".into(),
+                    summary: "Northern province of Tamriel.".into(),
+                    game_time: 0.0,
+                    metadata: Default::default(),
+                },
+            ],
+            edges: vec![],
+            grants: vec![
+                AclGrant {
+                    node_id: "ev_saw".into(),
+                    scope: AclScope::Npc("ralof".into()),
+                    known_since_game_time: 10.0,
+                    certainty: 1.0,
+                    distortion_note: None,
+                    provenance: Some(EpistemicProvenance::SawFirsthand),
+                },
+                AclGrant {
+                    node_id: "ev_heard".into(),
+                    scope: AclScope::Npc("ralof".into()),
+                    known_since_game_time: 11.0,
+                    certainty: 0.9,
+                    distortion_note: None,
+                    provenance: Some(EpistemicProvenance::HeardNearby {
+                        muffled_by_wall: true,
+                    }),
+                },
+                AclGrant {
+                    node_id: "ev_rumor".into(),
+                    scope: AclScope::Location("riverwood".into()),
+                    known_since_game_time: 24.0,
+                    certainty: 0.76,
+                    distortion_note: None,
+                    provenance: Some(EpistemicProvenance::RumorViaRoad {
+                        origin_location: "whiterun".into(),
+                        hops: 2,
+                    }),
+                },
+                AclGrant {
+                    node_id: "lore_skyrim".into(),
+                    scope: AclScope::Global,
+                    known_since_game_time: 0.0,
+                    certainty: 1.0,
+                    distortion_note: None,
+                    provenance: Some(EpistemicProvenance::CanonicalKnowledge),
+                },
+            ],
+            reputation: None,
+        };
+        let scene = SceneContext {
+            location_id: "riverwood".into(),
+            weather: None,
+            game_time_hours: 25.0,
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec![],
+            nearby_items: vec![],
+        };
+
+        let rendered = engine.compose(&npc, &knowledge, &scene, "Stay in character.", None);
+        assert!(rendered.full_text.contains("[saw firsthand]"));
+        assert!(
+            rendered
+                .full_text
+                .contains("[heard through wall — culprit unseen]")
+        );
+        assert!(
+            rendered
+                .full_text
+                .contains("[rumor from whiterun, 2 hops, 76% certainty]")
+        );
+        assert!(!rendered.full_text.contains("[common knowledge]"));
     }
 }

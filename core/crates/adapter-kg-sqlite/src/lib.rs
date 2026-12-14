@@ -697,6 +697,7 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
                 known_since_game_time: game_time,
                 certainty: 1.0,
                 distortion_note: None,
+                provenance: Some(domain::EpistemicProvenance::CanonicalKnowledge),
             }));
         }
 
@@ -724,6 +725,7 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
                 known_since_game_time: game_time,
                 certainty: 1.0,
                 distortion_note: None,
+                provenance: Some(domain::EpistemicProvenance::CanonicalKnowledge),
             }));
         }
 
@@ -749,6 +751,7 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
                 known_since_game_time: game_time,
                 certainty: 1.0,
                 distortion_note: None,
+                provenance: Some(domain::EpistemicProvenance::CanonicalKnowledge),
             }));
         }
 
@@ -760,6 +763,7 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
                 known_since_game_time: game_time,
                 certainty: 1.0,
                 distortion_note: None,
+                provenance: Some(domain::EpistemicProvenance::CanonicalKnowledge),
             }));
         }
 
@@ -1386,6 +1390,7 @@ mod tests {
                         known_since_game_time: 5.0,
                         certainty: 1.0,
                         distortion_note: None,
+                        provenance: Some(domain::EpistemicProvenance::SawFirsthand),
                     }),
                     GraphDelta::UpdateRelationship(RelationshipDelta {
                         npc_id: "whiterun_guard".into(),
@@ -1406,6 +1411,7 @@ mod tests {
                         known_since_game_time: 5.0,
                         certainty: 1.0,
                         distortion_note: None,
+                        provenance: Some(domain::EpistemicProvenance::SawFirsthand),
                     }),
                 ],
             )
@@ -1435,6 +1441,7 @@ mod tests {
                         known_since_game_time: 6.0,
                         certainty: 1.0,
                         distortion_note: None,
+                        provenance: Some(domain::EpistemicProvenance::SawFirsthand),
                     }),
                     GraphDelta::UpdateRelationship(RelationshipDelta {
                         npc_id: "whiterun_guard".into(),
@@ -2185,5 +2192,93 @@ mod tests {
         assert!(emitted.iter().any(|(l, p)| {
             l == "kg:commit_created" && p["deltas"].as_u64().unwrap_or(0) > 1000
         }));
+    }
+
+    #[tokio::test]
+    async fn m18_1_sqlite_provenance_roundtrip_and_legacy_json_compat() {
+        let kg = SqliteKnowledgeGraph::in_memory().unwrap();
+        let wp = skyrim_world();
+        let root = kg.init_from_world_pack(&wp, 0.0).await.unwrap();
+
+        let legacy_json = r#"{"node_id":"ev_old","scope":{"scope":"npc","target_id":"whiterun_guard"},"known_since_game_time":1.0,"certainty":1.0,"distortion_note":null}"#;
+        let legacy: AclGrant = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.provenance, None);
+
+        let c1 = kg
+            .append_commit(
+                &root,
+                15.0,
+                "Provenance roundtrip".into(),
+                None,
+                vec![
+                    GraphDelta::UpsertNode(GraphNode {
+                        id: "ev_muffled_blade".into(),
+                        kind: NodeKind::Event,
+                        label: "Muffled Steel".into(),
+                        summary: "Unsheathing sound behind tavern wall.".into(),
+                        game_time: 15.0,
+                        metadata: Default::default(),
+                    }),
+                    GraphDelta::GrantAcl(AclGrant {
+                        node_id: "ev_muffled_blade".into(),
+                        scope: AclScope::Npc("whiterun_guard".into()),
+                        known_since_game_time: 15.0,
+                        certainty: 0.9,
+                        distortion_note: None,
+                        provenance: Some(domain::EpistemicProvenance::HeardNearby {
+                            muffled_by_wall: true,
+                        }),
+                    }),
+                    GraphDelta::UpsertNode(GraphNode {
+                        id: "ev_road_rumor".into(),
+                        kind: NodeKind::Event,
+                        label: "Caravan Raid".into(),
+                        summary: "Bandits struck outside Riverwood.".into(),
+                        game_time: 10.0,
+                        metadata: Default::default(),
+                    }),
+                    GraphDelta::GrantAcl(AclGrant {
+                        node_id: "ev_road_rumor".into(),
+                        scope: AclScope::Location("whiterun".into()),
+                        known_since_game_time: 14.0,
+                        certainty: 0.88,
+                        distortion_note: None,
+                        provenance: Some(domain::EpistemicProvenance::RumorViaRoad {
+                            origin_location: "riverwood".into(),
+                            hops: 1,
+                        }),
+                    }),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let view = kg
+            .query_for_npc(&c1, &"whiterun_guard".into(), 16.0)
+            .await
+            .unwrap();
+        let g_heard = view
+            .grants
+            .iter()
+            .find(|g| g.node_id == "ev_muffled_blade")
+            .expect("heard grant");
+        assert_eq!(
+            g_heard.provenance,
+            Some(domain::EpistemicProvenance::HeardNearby {
+                muffled_by_wall: true
+            })
+        );
+        let g_road = view
+            .grants
+            .iter()
+            .find(|g| g.node_id == "ev_road_rumor")
+            .expect("road rumor grant");
+        assert_eq!(
+            g_road.provenance,
+            Some(domain::EpistemicProvenance::RumorViaRoad {
+                origin_location: "riverwood".into(),
+                hops: 1
+            })
+        );
     }
 }

@@ -787,6 +787,12 @@ impl AgentOrchestrator {
                 known_since_game_time: event.game_time,
                 certainty: 1.0,
                 distortion_note: None,
+                provenance: Some(match event.perception_channel {
+                    crate::PerceptionChannel::Hearing => crate::EpistemicProvenance::HeardNearby {
+                        muffled_by_wall: false,
+                    },
+                    _ => crate::EpistemicProvenance::SawFirsthand,
+                }),
             }));
         }
 
@@ -921,6 +927,7 @@ impl AgentOrchestrator {
                 known_since_game_time: ev.game_time,
                 certainty: 1.0,
                 distortion_note: None,
+                provenance: Some(crate::EpistemicProvenance::SawFirsthand),
             }));
         }
 
@@ -934,6 +941,7 @@ impl AgentOrchestrator {
                     known_since_game_time: quest.created_at_game_time,
                     certainty: 0.85,
                     distortion_note: None,
+                    provenance: Some(crate::EpistemicProvenance::CanonicalKnowledge),
                 }));
             } else {
                 commands.push(GameCommand::SpawnCourierNote {
@@ -1398,6 +1406,10 @@ impl AgentOrchestrator {
                         "Overheard in radiant banter from {} in {}",
                         npc_a.name, location_id
                     )),
+                    provenance: Some(crate::EpistemicProvenance::OverheardBanter {
+                        speaker_name: npc_a.name.clone(),
+                        location_id: location_id.to_string(),
+                    }),
                 }));
             }
         }
@@ -2067,6 +2079,7 @@ impl AgentOrchestrator {
                 known_since_game_time: current_game_time,
                 certainty: 1.0,
                 distortion_note: None,
+                provenance: Some(crate::EpistemicProvenance::SawFirsthand),
             }),
         ];
         let next_commit = self
@@ -2739,6 +2752,7 @@ impl AgentOrchestrator {
             known_since_game_time: scene.game_time_hours,
             certainty: 1.0,
             distortion_note: None,
+            provenance: Some(crate::EpistemicProvenance::SawFirsthand),
         }));
 
         if let Some(delta) = relationship_delta
@@ -2783,6 +2797,7 @@ impl AgentOrchestrator {
                 known_since_game_time: scene.game_time_hours,
                 certainty: 1.0,
                 distortion_note: None,
+                provenance: Some(crate::EpistemicProvenance::SawFirsthand),
             }));
         }
 

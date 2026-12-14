@@ -12,7 +12,8 @@ use chrono::Utc;
 use domain::{
     AclGrant, AclScope, ActiveTemplateQuest, AgentOrchestrator, CommitId, DebugCallbackPort,
     DomainError, DomainResult, Envelope, GameCommand, GameEvent, GraphDelta, GraphNode,
-    KnowledgeGraphPort, MemoryExtractionInput, NodeKind, NpcProfile, PerceptionChannel,
+    KnowledgeGraphPort, MemoryConsolidationEngine, MemoryExtractionInput, NodeKind, NpcProfile,
+    PerceptionChannel,
     PropagationRadius, QuestTemplateEngine, QuestTemplateRequest, QuestTransition,
     ReputationEscalationEngine, SensoryTriggerEngine, WorldEvent, WorldPack,
 };
@@ -277,6 +278,7 @@ pub struct SidecarRuntime {
     recent_acks: Mutex<Vec<CommandAckRecord>>,
     quest_templates: Mutex<QuestTemplateEngine>,
     sensory_triggers: Mutex<SensoryTriggerEngine>,
+    memory_consolidation: Mutex<MemoryConsolidationEngine>,
     connected_clients: AtomicUsize,
     current_game_time: Mutex<f64>,
     world_loop_running: AtomicBool,
@@ -355,6 +357,7 @@ impl SidecarRuntime {
             recent_acks: Mutex::new(Vec::new()),
             quest_templates: Mutex::new(QuestTemplateEngine::new()),
             sensory_triggers: Mutex::new(SensoryTriggerEngine::default()),
+            memory_consolidation: Mutex::new(MemoryConsolidationEngine::default()),
             connected_clients: AtomicUsize::new(0),
             current_game_time: Mutex::new(0.0),
             world_loop_running: AtomicBool::new(false),
@@ -705,6 +708,7 @@ impl SidecarRuntime {
                 known_since_game_time: game_time,
                 certainty: 1.0,
                 distortion_note: None,
+                provenance: Some(domain::EpistemicProvenance::CanonicalKnowledge),
             }));
         }
         if !deltas.is_empty()
@@ -1997,6 +2001,7 @@ impl SidecarRuntime {
                                     known_since_game_time: scene.game_time_hours,
                                     certainty: 1.0,
                                     distortion_note: None,
+                                    provenance: Some(domain::EpistemicProvenance::CanonicalKnowledge),
                                 }),
                             ],
                         )
@@ -2873,18 +2878,18 @@ impl SidecarRuntime {
                 }
 
                 let mut reaction_cmds = Vec::new();
-                for trig in triggers {
+                for trig in &triggers {
                     self.debug_cb
                         .emit(
                             "sensory:trigger_fired",
-                            serde_json::to_value(&trig).unwrap_or_default(),
+                            serde_json::to_value(trig).unwrap_or_default(),
                         )
                         .await;
                     self.record_journal(
                         None,
                         "sensory_trigger",
                         trig.summary.clone(),
-                        serde_json::to_value(&trig).unwrap_or_default(),
+                        serde_json::to_value(trig).unwrap_or_default(),
                     );
                     self.push_overlay_event(
                         "trigger",
@@ -2897,6 +2902,101 @@ impl SidecarRuntime {
                     reaction_cmds.push(GameCommand::ShowNotification {
                         text: trig.summary.clone(),
                     });
+                }
+
+                // M18-2 (journal#271): Ephemeral-to-Long-Term Memory Consolidation.
+                // Repeated low-severity triggers crossing threshold within the sliding window
+                // promote into persistent Save-DAG KG memory + settlement reputation + HUD notice.
+                if !triggers.is_empty() {
+                    let promotions = self
+                        .memory_consolidation
+                        .lock()
+                        .map(|mut eng| eng.record_triggers(&triggers, game_time_hours))
+                        .unwrap_or_default();
+                    for promo in promotions {
+                        let Ok(Some(parent_commit)) = self.kg.head().await else {
+                            continue;
+                        };
+                        let mut deltas = vec![
+                            GraphDelta::UpsertNode(GraphNode {
+                                id: promo.event.id.clone(),
+                                kind: NodeKind::Event,
+                                label: "Behavioral Pattern".into(),
+                                summary: promo.event.summary.clone(),
+                                game_time: promo.event.game_time,
+                                metadata: std::collections::HashMap::new(),
+                            }),
+                            GraphDelta::RecordWorldEvent(promo.event.clone()),
+                            GraphDelta::GrantAcl(AclGrant {
+                                node_id: promo.event.id.clone(),
+                                scope: AclScope::Location(promo.event.location_id.clone()),
+                                known_since_game_time: promo.event.game_time,
+                                certainty: 1.0,
+                                distortion_note: None,
+                                provenance: Some(domain::EpistemicProvenance::SawFirsthand),
+                            }),
+                        ];
+                        for w_id in &promo.event.witnesses {
+                            deltas.push(GraphDelta::GrantAcl(AclGrant {
+                                node_id: promo.event.id.clone(),
+                                scope: AclScope::Npc(w_id.clone()),
+                                known_since_game_time: promo.event.game_time,
+                                certainty: 1.0,
+                                distortion_note: None,
+                                provenance: Some(domain::EpistemicProvenance::SawFirsthand),
+                            }));
+                            deltas.push(GraphDelta::UpdateRelationship(domain::RelationshipDelta {
+                                npc_id: w_id.clone(),
+                                delta: (promo.settlement_reputation_delta * 0.5).clamp(-15.0, 15.0),
+                                add_trait: None,
+                                reason: promo.event.summary.clone(),
+                            }));
+                        }
+                        if let Ok(new_commit) = self
+                            .kg
+                            .append_commit(
+                                &parent_commit,
+                                game_time_hours,
+                                format!(
+                                    "Consolidated behavioral pattern ({:?}) @ {}",
+                                    promo.pattern_kind, promo.event.location_id
+                                ),
+                                None,
+                                deltas,
+                            )
+                            .await
+                        {
+                            let payload = serde_json::json!({
+                                "commit_id": new_commit,
+                                "event_id": promo.event.id,
+                                "location_id": promo.event.location_id,
+                                "pattern_kind": format!("{:?}", promo.pattern_kind),
+                                "count": promo.occurrence_count,
+                                "witnesses": promo.event.witnesses,
+                                "witness_names": promo.witness_names,
+                                "reputation_delta": promo.settlement_reputation_delta,
+                                "hud_notice": promo.hud_notice,
+                            });
+                            self.debug_cb.emit("memory:consolidated", payload.clone()).await;
+                            self.record_journal(
+                                Some(new_commit),
+                                "memory_consolidated",
+                                promo.hud_notice.clone(),
+                                payload,
+                            );
+                            self.push_overlay_event(
+                                "memory",
+                                &promo.event.location_id,
+                                promo.hud_notice.clone(),
+                                format!(
+                                    "reputation {:+.0} ({} incidents)",
+                                    promo.settlement_reputation_delta, promo.occurrence_count
+                                ),
+                                game_time_hours,
+                            )
+                            .await;
+                        }
+                    }
                 }
                 Ok(reaction_cmds)
             }
@@ -5587,6 +5687,120 @@ mod tests {
         assert!(
             saw_personalized_courier,
             "Expected SpawnCourierNote addressed to 'James'"
+        );
+    }
+
+    #[tokio::test]
+    async fn m18_2_ephemeral_to_long_term_consolidation_promotes_on_third_incident() {
+        #[derive(Default)]
+        struct CaptureCb(Mutex<Vec<(String, serde_json::Value)>>);
+        #[async_trait::async_trait]
+        impl DebugCallbackPort for CaptureCb {
+            async fn emit(&self, label: &str, payload: serde_json::Value) {
+                self.0.lock().unwrap().push((label.to_string(), payload));
+            }
+        }
+
+        let wp = Arc::new(load_world_pack());
+        let cap_cb = Arc::new(CaptureCb::default());
+        let cb: Arc<dyn DebugCallbackPort> = cap_cb.clone();
+        let kg = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone())
+                .with_debug_callback(cb.clone()),
+        );
+        let root_commit = kg.init_from_world_pack(&wp, 0.0).await.unwrap();
+        let mcp = Arc::new(PortableWorldMcpAdapter::new(wp.supported_tools.clone()));
+        let orch = Arc::new(
+            AgentOrchestrator::new(
+                wp.clone(),
+                kg.clone(),
+                Arc::new(GraphDistancePropagator),
+                Arc::new(MockLlmAdapter),
+                Arc::new(ProfileStubTtsAdapter),
+                mcp,
+            )
+            .with_debug_callback(cb.clone()),
+        );
+        let runtime = Arc::new(SidecarRuntime::new(wp, kg.clone(), orch, cb));
+
+        let mk_obs = |drawn: bool, t: f64| domain::NpcLiveAwareness {
+            npc_id: "whiterun_guard".into(),
+            npc_name: "Whiterun Guard".into(),
+            location_id: "whiterun".into(),
+            is_interior: false,
+            distance_to_player_meters: 4.0,
+            can_see_player: true,
+            can_hear_player: true,
+            detection_level: 85,
+            player_weapon_drawn: drawn,
+            player_is_sneaking: false,
+            player_in_combat: false,
+            npc_in_combat: false,
+            npc_weapon_drawn: false,
+            npc_health_pct: 1.0,
+            npc_activity: None,
+            seen_entities: vec![],
+            heard_signals: vec![],
+            nearby_dead_npcs: vec![],
+            nearby_living_npcs: vec![],
+            updated_game_time: t,
+            updated_wall_ms: 0,
+        };
+
+        // Incident 1 (t=10.0): single weapon draw stays strictly ephemeral (0 KG commits).
+        runtime
+            .process_game_event(GameEvent::PerceptionSnapshot {
+                game_time_hours: 10.0,
+                location_id: "whiterun".into(),
+                is_interior: false,
+                observations: vec![mk_obs(true, 10.0)],
+            })
+            .await
+            .unwrap();
+        assert_eq!(kg.head().await.unwrap(), Some(root_commit.clone()));
+        assert!(
+            !cap_cb
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(l, _)| l == "memory:consolidated")
+        );
+
+        // Holster at t=10.5, Incident 2 at t=11.0, Holster at t=11.5, Incident 3 at t=12.0.
+        for (drawn, t) in [(false, 10.5), (true, 11.0), (false, 11.5), (true, 12.0)] {
+            runtime
+                .process_game_event(GameEvent::PerceptionSnapshot {
+                    game_time_hours: t,
+                    location_id: "whiterun".into(),
+                    is_interior: false,
+                    observations: vec![mk_obs(drawn, t)],
+                })
+                .await
+                .unwrap();
+        }
+
+        // After 3rd incident within 12h window, pattern promotes into persistent Save-DAG KG!
+        let new_commit = kg.head().await.unwrap().expect("consolidated commit");
+        assert_ne!(new_commit, root_commit);
+        let emitted = cap_cb.0.lock().unwrap().clone();
+        assert!(
+            emitted.iter().any(|(l, p)| {
+                l == "memory:consolidated"
+                    && p["location_id"] == "whiterun"
+                    && p["count"] == 3
+                    && p["pattern_kind"] == "WeaponDrawnInSafeZone"
+            }),
+            "Expected memory:consolidated callback after 3rd incident"
+        );
+        let full = kg.query_full(&new_commit).await.unwrap();
+        assert!(
+            full.nodes
+                .iter()
+                .any(|n| n.id.starts_with("ev_consol_weapon_brandishing_whiterun")),
+            "Expected persistent behavioral_pattern node in SQLite KG"
         );
     }
 }

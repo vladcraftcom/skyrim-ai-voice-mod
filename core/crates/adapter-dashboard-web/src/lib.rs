@@ -1973,6 +1973,12 @@ mod tests {
         assert!(html.contains("id=\"btnToggleAutoSim\""));
         assert!(html.contains("id=\"eventCatalogSelect\""));
         assert!(html.contains("id=\"btnEmitCatalogEvent\""));
+        // M18-3: Mobile-responsive portrait layout, pane switcher, and touch pan/pinch-zoom
+        assert!(html.contains("@media (max-width: 860px)"));
+        assert!(html.contains("id=\"mobileNav\""));
+        assert!(html.contains("touch-action: none"));
+        assert!(html.contains("touchstart"));
+        assert!(html.contains("touchmove"));
     }
 
     #[tokio::test]

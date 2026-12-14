@@ -316,6 +316,7 @@ pub fn worldview_opinion_to_deltas(opinion: &WorldviewOpinion) -> Vec<GraphDelta
             known_since_game_time: opinion.game_time,
             certainty: 1.0,
             distortion_note: None,
+            provenance: Some(crate::EpistemicProvenance::SawFirsthand),
         }),
     ]
 }

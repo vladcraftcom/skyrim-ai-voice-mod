@@ -353,12 +353,19 @@ impl PropagationPolicyPort for GraphDistancePropagator {
             for witness in &event.witnesses {
                 let scope = AclScope::Npc(witness.clone());
                 if !existing_keys.contains(&(event.id.as_str(), &scope)) {
+                    let prov = match event.perception_channel {
+                        crate::PerceptionChannel::Hearing => crate::EpistemicProvenance::HeardNearby {
+                            muffled_by_wall: false,
+                        },
+                        _ => crate::EpistemicProvenance::SawFirsthand,
+                    };
                     new_grants.push(AclGrant {
                         node_id: event.id.clone(),
                         scope,
                         known_since_game_time: event.game_time,
                         certainty: 1.0,
                         distortion_note: None,
+                        provenance: Some(prov),
                     });
                 }
             }
@@ -396,6 +403,10 @@ impl PropagationPolicyPort for GraphDistancePropagator {
                             known_since_game_time: event.game_time + travel_hours,
                             certainty,
                             distortion_note,
+                            provenance: Some(crate::EpistemicProvenance::RumorViaRoad {
+                                origin_location: event.location_id.clone(),
+                                hops,
+                            }),
                         });
                     }
                 }
@@ -416,6 +427,9 @@ impl PropagationPolicyPort for GraphDistancePropagator {
                             known_since_game_time: event.game_time + spread_hours,
                             certainty: 0.9,
                             distortion_note: None,
+                            provenance: Some(crate::EpistemicProvenance::RumorViaFaction {
+                                faction_id: faction_id.clone(),
+                            }),
                         });
                     }
                 }
@@ -459,12 +473,19 @@ impl PropagationPolicyPort for GraphDistancePropagator {
 
             let is_witness = event.witnesses.iter().any(|w| w == &npc.id);
             if is_witness {
+                let prov = match event.perception_channel {
+                    crate::PerceptionChannel::Hearing => crate::EpistemicProvenance::HeardNearby {
+                        muffled_by_wall: false,
+                    },
+                    _ => crate::EpistemicProvenance::SawFirsthand,
+                };
                 grants.push(AclGrant {
                     node_id: event.id.clone(),
                     scope: AclScope::Npc(npc.id.clone()),
                     known_since_game_time: event.game_time,
                     certainty: 1.0,
                     distortion_note: None,
+                    provenance: Some(prov),
                 });
             }
 
@@ -498,6 +519,10 @@ impl PropagationPolicyPort for GraphDistancePropagator {
                             known_since_game_time: event.game_time + travel_hours,
                             certainty,
                             distortion_note,
+                            provenance: Some(crate::EpistemicProvenance::RumorViaRoad {
+                                origin_location: event.location_id.clone(),
+                                hops,
+                            }),
                         });
                         location_reached = Some((certainty, hops));
                     }
@@ -515,6 +540,9 @@ impl PropagationPolicyPort for GraphDistancePropagator {
                             known_since_game_time: event.game_time + spread_hours,
                             certainty: 0.9,
                             distortion_note: None,
+                            provenance: Some(crate::EpistemicProvenance::RumorViaFaction {
+                                faction_id: fid.clone(),
+                            }),
                         });
                         reached_factions.push(fid.clone());
                     }

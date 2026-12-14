@@ -282,6 +282,7 @@ impl WorldConsequenceOrchestrator {
             known_since_game_time: plan.game_time_hours,
             certainty: 1.0,
             distortion_note: None,
+            provenance: Some(domain::EpistemicProvenance::SawFirsthand),
         }));
 
         if let Some(ref npc_id) = plan.primary_npc_id {
@@ -304,6 +305,7 @@ impl WorldConsequenceOrchestrator {
                     known_since_game_time: plan.game_time_hours,
                     certainty: 1.0,
                     distortion_note: None,
+                    provenance: Some(domain::EpistemicProvenance::SawFirsthand),
                 }));
             }
         }
