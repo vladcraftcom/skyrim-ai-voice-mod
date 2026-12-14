@@ -667,7 +667,10 @@ void GameCommandExecutor::ExecuteSpawnCourierNote(const std::string& json) {
         if (!resolvedBody.empty()) {
             fullLetter += "\n\n" + resolvedBody;
         }
-        fullLetter += "\n\n<p align='right'><img src='img://Textures/Interface/Books/SkyrimAIVoiceMod_Seal.dds' width='128' height='128'></p>";
+        // Skyrim BookMenu single-sheet note UV mapping stretches Scaleform height by ~1.14x
+        // relative to width (128x128 rendered as 258x294px, w/h=0.878). Using width='146'
+        // height='128' compensates the parchment UV ratio so the crimson wax seal renders 1:1 round.
+        fullLetter += "\n\n<p align='right'><img src='img://Textures/Interface/Books/SkyrimAIVoiceMod_Seal.dds' width='146' height='128'></p>";
         {
             std::lock_guard<std::mutex> lock(g_customBooksMutex);
             g_customBooks[noteForm->GetFormID()] = CustomNoteEntry{
