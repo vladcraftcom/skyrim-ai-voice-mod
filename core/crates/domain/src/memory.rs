@@ -216,11 +216,23 @@ impl MemoryExtractorPort for RuleBasedMemoryExtractor {
 /// Falls back seamlessly to `RuleBasedMemoryExtractor` when running against mock/non-JSON LLMs.
 pub struct LlmMemoryExtractor {
     llm: Arc<dyn LLMPort>,
+    language_tracker: Arc<crate::language::LanguageTracker>,
 }
 
 impl LlmMemoryExtractor {
     pub fn new(llm: Arc<dyn LLMPort>) -> Self {
-        Self { llm }
+        Self {
+            llm,
+            language_tracker: Arc::new(crate::language::LanguageTracker::default()),
+        }
+    }
+
+    pub fn with_language_tracker(
+        mut self,
+        language_tracker: Arc<crate::language::LanguageTracker>,
+    ) -> Self {
+        self.language_tracker = language_tracker;
+        self
     }
 }
 
@@ -270,16 +282,18 @@ impl MemoryExtractorPort for LlmMemoryExtractor {
         if input.speaker_text.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let system_directives = concat!(
-            "You are a concise RPG Memory Scribe extracting what an NPC remembers from a dialogue exchange. ",
-            "Respond ONLY with compact JSON matching: ",
-            "{\"personal_facts\":[{\"summary\":\"<1-sentence memory stored in NPC KG>\",\"subject_id\":\"player\",\"importance\":0.8,\"hud_memory_notice\":\"<optional short vivid Telltale-style notice like 'Ralof will remember that you insulted his honor.' or null if trivial small talk>\"}],",
-            "\"relationship_shifts\":[{\"delta\":-6.0,\"reason\":\"<short reason>\",\"add_trait\":null}],",
-            "\"gossip_candidates\":[{\"summary\":\"<short rumor NPC might share>\",\"subject_id\":\"player\",\"importance\":0.6,\"willing_to_share\":true}]}. ",
-            "No markdown fences. Set hud_memory_notice ONLY for meaningful choices, threats, insults, promises, kindness, crimes, or revelations — never for mundane greetings. ",
-            "Keep relationship delta within [-10, +10] and omit relationship_shifts if attitude did not change."
-        )
-        .to_string();
+        let system_directives = format!(
+            concat!(
+                "You are a concise RPG Memory Scribe extracting what an NPC remembers from a dialogue exchange. ",
+                "Respond ONLY with compact JSON matching: ",
+                "{{\"personal_facts\":[{{\"summary\":\"<1-sentence memory stored in NPC KG>\",\"subject_id\":\"player\",\"importance\":0.8,\"hud_memory_notice\":\"<optional short vivid Telltale-style notice or null if trivial small talk>\"}}],",
+                "\"relationship_shifts\":[{{\"delta\":-6.0,\"reason\":\"<short reason>\",\"add_trait\":null}}],",
+                "\"gossip_candidates\":[{{\"summary\":\"<short rumor NPC might share>\",\"subject_id\":\"player\",\"importance\":0.6,\"willing_to_share\":true}}]}}. ",
+                "No markdown fences. Set hud_memory_notice ONLY for meaningful choices, threats, insults, promises, kindness, crimes, or revelations — never for mundane greetings. ",
+                "Keep relationship delta within [-10, +10] and omit relationship_shifts if attitude did not change. {}"
+            ),
+            self.language_tracker.prompt_directive()
+        );
 
         let npc_stub = NpcProfile {
             id: input.npc_id.clone(),

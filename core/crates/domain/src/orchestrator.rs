@@ -121,6 +121,7 @@ pub struct AgentOrchestrator {
     token_budget: Arc<TokenBudgetStore>,
     prompt_engine: Arc<PromptTemplateEngine>,
     dialogue_traces: Arc<DialogueTraceStore>,
+    language_tracker: Arc<crate::language::LanguageTracker>,
     prewarm_cache: RwLock<HashMap<EntityId, PrewarmedContext>>,
     summarize_every_turns: u32,
     turn_counters: RwLock<HashMap<EntityId, u32>>,
@@ -154,6 +155,7 @@ impl AgentOrchestrator {
             token_budget: Arc::new(TokenBudgetStore::default()),
             prompt_engine: Arc::new(PromptTemplateEngine::default()),
             dialogue_traces: Arc::new(DialogueTraceStore::default()),
+            language_tracker: Arc::new(crate::language::LanguageTracker::default()),
             prewarm_cache: RwLock::new(HashMap::new()),
             summarize_every_turns: 4,
             turn_counters: RwLock::new(HashMap::new()),
@@ -168,6 +170,18 @@ impl AgentOrchestrator {
     pub fn with_memory_extractor(mut self, extractor: Arc<dyn MemoryExtractorPort>) -> Self {
         self.memory_extractor = extractor;
         self
+    }
+
+    pub fn with_language_tracker(
+        mut self,
+        language_tracker: Arc<crate::language::LanguageTracker>,
+    ) -> Self {
+        self.language_tracker = language_tracker;
+        self
+    }
+
+    pub fn language_tracker(&self) -> Arc<crate::language::LanguageTracker> {
+        Arc::clone(&self.language_tracker)
     }
 
     pub fn with_vision(mut self, vision: Arc<dyn VisionPort>) -> Self {
@@ -536,7 +550,22 @@ impl AgentOrchestrator {
 
     /// Invokes `LLMPort::generate`, records any reported token usage in `AiCostTracker`,
     /// and emits `telemetry:usage_recorded` (journal#153).
-    async fn invoke_llm(&self, req: LlmRequest, npc_id: &str) -> DomainResult<LlmResponse> {
+    async fn invoke_llm(&self, mut req: LlmRequest, npc_id: &str) -> DomainResult<LlmResponse> {
+        // M21-1: Universal language directive injection across ALL AgentOrchestrator LLM calls
+        // (dialogue, PASM tool loop, radiant banter, worldview synthesis, ambient, proactive callbacks).
+        let lang_dir = self.language_tracker.prompt_directive();
+        if !req.system_directives.contains("LANGUAGE REQUIREMENT:") {
+            if !req.system_directives.is_empty() {
+                req.system_directives.push(' ');
+            }
+            req.system_directives.push_str(&lang_dir);
+        }
+        if let Some(ref mut rendered) = req.rendered_system_prompt
+            && !rendered.contains("LANGUAGE REQUIREMENT:")
+        {
+            rendered.push_str("\n\n");
+            rendered.push_str(&lang_dir);
+        }
         let model = self.llm.active_model();
         let resp = self.llm.generate(req).await?;
         if let Some(usage) = resp.usage {

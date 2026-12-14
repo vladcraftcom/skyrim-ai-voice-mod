@@ -675,26 +675,46 @@ void GameCommandExecutor::ExecuteSpawnCourierNote(const std::string& json) {
 
         // Format the full dynamic letter text and bind it to this note's FormID so BookMenu
         // renders our exact text + antique crimson AI-mod wax seal whenever the player opens the note.
+        auto containsCyrillic = [](const std::string& s) -> bool {
+            for (size_t i = 0; i + 1 < s.size(); ++i) {
+                const unsigned char b0 = static_cast<unsigned char>(s[i]);
+                const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+                if ((b0 == 0xD0 && b1 >= 0x80 && b1 <= 0xBF) ||
+                    (b0 == 0xD1 && b1 >= 0x80 && b1 <= 0x9F)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        auto utf8CharCount = [](const std::string& s) -> size_t {
+            size_t count = 0;
+            for (unsigned char c : s) {
+                if ((c & 0xC0) != 0x80) {
+                    ++count;
+                }
+            }
+            return count;
+        };
+
+        const bool isCyrillic =
+            containsCyrillic(title) || containsCyrillic(resolvedBody) || containsCyrillic(sender);
         std::string fullLetter = title;
         if (!sender.empty()) {
-            fullLetter += "\nFrom: " + sender;
+            fullLetter += (isCyrillic ? "\nОт: " : "\nFrom: ") + sender;
         }
         if (!resolvedBody.empty()) {
             fullLetter += "\n\n" + resolvedBody;
         }
         // Skyrim BookMenu single-sheet note UV mapping stretches Scaleform height by ~1.14x
         // relative to width (128x128 rendered as 258x294px, w/h=0.878). Keep width/height ~= 1.14
-        // so the crimson wax seal always renders 1:1 round, and adapt seal height for longer
-        // letters so it stays on Page 1 instead of overflowing onto a blank Page 2.
-        const size_t textLen = title.size() + sender.size() + resolvedBody.size();
-        int sealH = 128;
-        int sealW = 146;
-        if (textLen > 240) {
-            sealH = 88;
-            sealW = 100;
-        } else if (textLen > 160) {
-            sealH = 104;
-            sealW = 119;
+        // so the crimson wax seal always renders 1:1 round, ~2x larger for prominent visual
+        // presence while staying cleanly on Page 1.
+        const size_t charCount = utf8CharCount(title) + utf8CharCount(sender) + utf8CharCount(resolvedBody);
+        int sealW = 228;
+        int sealH = 200;
+        if (charCount > 180) {
+            sealW = 200;
+            sealH = 176;
         }
         fullLetter += "\n<p align='right'><img src='img://Textures/Interface/Books/SkyrimAIVoiceMod_Seal.dds' width='" +
             std::to_string(sealW) + "' height='" + std::to_string(sealH) + "'></p>";
@@ -762,8 +782,83 @@ void GameCommandExecutor::ExecuteSpawnCourierNote(const std::string& json) {
         } else if (courierQuest) {
             questStartedOk = true;
         }
+        // Authentic vanilla WICourier settlement marker selection:
+        // Query player's current BGSLocation (and parentLoc) for LocationCenterMarker (0x0001BDF1),
+        // LocationEdgeMarker (0x0001BDF2), worldLocMarker, or horseLocMarker in the same worldspace
+        // at 35m..150m from the player, preferring markers out of line-of-sight.
+        struct MarkerCandidate {
+            RE::TESObjectREFR* ref{nullptr};
+            std::string strategy;
+            float distM{0.0f};
+            bool outOfLos{false};
+        };
+        const auto pPos = player->GetPosition();
+        auto* pWorld = player->GetWorldspace();
+        auto* pCell = player->GetParentCell();
+        std::vector<MarkerCandidate> candidates;
+
+        auto considerMarker = [&](RE::TESObjectREFR* ref, const char* strategy) {
+            if (!ref || ref->IsDisabled() || ref->IsDeleted()) return;
+            if (pWorld) {
+                if (ref->GetWorldspace() != pWorld) return;
+            } else if (pCell) {
+                if (ref->GetParentCell() != pCell) return;
+            }
+            const float distM = ref->GetPosition().GetDistance(pPos) / WitnessResolver::kUnitsPerMeter;
+            if (distM < 35.0f || distM > 150.0f) return;
+            bool losArg = false;
+            const bool inLos = player->HasLineOfSight(ref, losArg);
+            candidates.push_back(MarkerCandidate{ref, strategy, distM, !inLos});
+        };
+
+        auto scanLocation = [&](RE::BGSLocation* loc) {
+            if (!loc) return;
+            for (const auto& sr : loc->specialRefs) {
+                if (!sr.type) continue;
+                const RE::FormID typeId = sr.type->GetFormID();
+                const char* strat = nullptr;
+                if (typeId == 0x0001BDF1) {
+                    strat = "location_center_marker";
+                } else if (typeId == 0x0001BDF2) {
+                    strat = "location_edge_marker";
+                }
+                if (strat && sr.refData.refID != 0) {
+                    if (auto* ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(sr.refData.refID)) {
+                        considerMarker(ref, strat);
+                    }
+                }
+            }
+            if (auto wl = loc->worldLocMarker.get(); wl) {
+                considerMarker(wl.get(), "world_loc_marker");
+            }
+            if (auto hl = loc->horseLocMarker.get(); hl) {
+                considerMarker(hl.get(), "horse_loc_marker");
+            }
+        };
+
+        if (auto* curLoc = player->GetCurrentLocation()) {
+            scanLocation(curLoc);
+            if (candidates.empty() && curLoc->parentLoc) {
+                scanLocation(curLoc->parentLoc);
+            }
+        }
+
+        RE::TESObjectREFR* spawnMarker = nullptr;
+        std::string chosenMarkerStrategy;
+        if (!candidates.empty()) {
+            // Prefer out-of-line-of-sight markers first, then distance closest to ~55m.
+            auto bestIt = std::min_element(candidates.begin(), candidates.end(),
+                [](const MarkerCandidate& a, const MarkerCandidate& b) {
+                    if (a.outOfLos != b.outOfLos) return a.outOfLos > b.outOfLos;
+                    return std::abs(a.distM - 55.0f) < std::abs(b.distM - 55.0f);
+                });
+            spawnMarker = bestIt->ref;
+            chosenMarkerStrategy = bestIt->strategy;
+        }
+
         if (courierQuest) {
-            courierQuest->ForceRefIntoAlias(2, player);               // ALST id=2: LocationCenterMarker -> Player (ForceGreet trigger area)
+            // ALST id=2: LocationCenterMarker — bind to the authentic settlement marker when available.
+            courierQuest->ForceRefIntoAlias(2, spawnMarker ? spawnMarker : static_cast<RE::TESObjectREFR*>(player));
             if (courierActor) {
                 courierQuest->ForceRefIntoAlias(3, courierActor);     // ALST id=3: Courier (0x00039FB7)
             }
@@ -811,8 +906,8 @@ void GameCommandExecutor::ExecuteSpawnCourierNote(const std::string& json) {
         }
 
         std::string courierHex;
+        std::string spawnStrategy = "none";
         if (courierActor) {
-            const auto pPos = player->GetPosition();
             const bool alreadyNearby =
                 !courierActor->IsDisabled() &&
                 courierActor->GetParentCell() == player->GetParentCell() &&
@@ -822,23 +917,31 @@ void GameCommandExecutor::ExecuteSpawnCourierNote(const std::string& json) {
             courierActor->EnableAI(true);
             courierActor->AllowPCDialogue(true);
 
-            if (!alreadyNearby) {
-                // Spawn the Courier out of the player's field of view (~18m behind the player's back)
-                // on the nearest valid navmesh, just like vanilla Skyrim WICourier, so he sprints up
-                // organically instead of popping in front of the player's face.
-                courierActor->MoveTo(player);
-                const float behindAngle = player->GetAngleZ() + 3.14159265f;
-                const float distUnits = 18.0f * WitnessResolver::kUnitsPerMeter;
-                RE::NiPoint3 behindPos{
-                    pPos.x + std::sin(behindAngle) * distUnits,
-                    pPos.y + std::cos(behindAngle) * distUnits,
-                    pPos.z + 10.0f
-                };
-                courierActor->SetPosition(behindPos, true);
+            if (alreadyNearby) {
+                spawnStrategy = "already_nearby";
+            } else if (spawnMarker) {
+                courierActor->MoveTo(spawnMarker);
                 courierActor->MoveToNearestNavmesh();
                 const auto cPos = courierActor->GetPosition();
                 const float faceAngle = std::atan2(pPos.x - cPos.x, pPos.y - cPos.y);
                 courierActor->data.angle.z = faceAngle;
+                spawnStrategy = chosenMarkerStrategy;
+            } else {
+                // Unmarked wilderness fallback: spawn 60m outside the player's FOV on nearest navmesh.
+                courierActor->MoveTo(player);
+                const float behindAngle = player->GetAngleZ() + 3.14159265f;
+                const float distUnits = 60.0f * WitnessResolver::kUnitsPerMeter;
+                RE::NiPoint3 distantPos{
+                    pPos.x + std::sin(behindAngle) * distUnits,
+                    pPos.y + std::cos(behindAngle) * distUnits,
+                    pPos.z + 10.0f
+                };
+                courierActor->SetPosition(distantPos, true);
+                courierActor->MoveToNearestNavmesh();
+                const auto cPos = courierActor->GetPosition();
+                const float faceAngle = std::atan2(pPos.x - cPos.x, pPos.y - cPos.y);
+                courierActor->data.angle.z = faceAngle;
+                spawnStrategy = "wilderness_distant_navmesh";
             }
             courierActor->EvaluatePackage(true, true);
             courierHex = WitnessResolver::FormatFormId(courierActor->GetFormID());
@@ -864,6 +967,8 @@ void GameCommandExecutor::ExecuteSpawnCourierNote(const std::string& json) {
             : -1.0f;
         data << "{\"courier_id\":\"" << courierHex << "\","
              << "\"courier_spawn_dist_m\":" << std::fixed << std::setprecision(1) << spawnDistM << ","
+             << "\"spawn_strategy\":\"" << spawnStrategy << "\","
+             << "\"spawn_marker_id\":\"" << (spawnMarker ? WitnessResolver::FormatFormId(spawnMarker->GetFormID()) : "") << "\","
              << "\"note_form_id\":\"" << WitnessResolver::FormatFormId(nfid) << "\","
              << "\"duplicated_form\":" << (duplicatedForm ? "true" : "false") << ","
              << "\"book_menu_hook_installed\":" << (g_bookMenuHookInstalled ? "true" : "false") << ","
@@ -880,6 +985,8 @@ void GameCommandExecutor::ExecuteSpawnCourierNote(const std::string& json) {
              << "\"container_found\":" << (courierContainer ? "true" : "false") << "}";
 
         WriteExecLog("SpawnCourierNote ok: courier=" + courierHex +
+                     " strategy=" + spawnStrategy +
+                     " dist_m=" + std::to_string(spawnDistM) +
                      " note=" + WitnessResolver::FormatFormId(nfid) +
                      " dup=" + (duplicatedForm ? "true" : "false") +
                      " in_courier=" + std::to_string(inCourierContainer) +

@@ -295,6 +295,7 @@ pub struct SidecarRuntime {
     pub quest_lifecycle: Arc<Mutex<domain::QuestLifecycleEngine>>,
     pub player_quest_history: Arc<Mutex<Vec<String>>>,
     pub session_audit: Arc<dyn SessionAuditPort>,
+    pub language_tracker: Arc<domain::LanguageTracker>,
     active_player_name: Arc<Mutex<Option<String>>>,
     game_stream_adapter: Arc<director_adapters::SkyrimGameStreamAdapter>,
     pub debug_gate: Arc<DebugGateState>,
@@ -354,9 +355,11 @@ impl SidecarRuntime {
             quest_lifecycle: Arc::clone(&quest_lifecycle),
             session_audit: Arc::clone(&session_audit),
         });
+        let language_tracker = orchestrator.language_tracker();
         let llm_adapter = Arc::new(director_adapters::SkyrimLlmDirectorAdapter {
             llm: orchestrator.llm(),
             archetypes: Arc::clone(&archetypes),
+            language_tracker: Arc::clone(&language_tracker),
         });
         let telemetry_adapter = Arc::new(director_adapters::SkyrimTelemetryAdapter {
             debug_cb: Arc::clone(&debug_cb),
@@ -401,6 +404,7 @@ impl SidecarRuntime {
             quest_lifecycle,
             player_quest_history,
             session_audit,
+            language_tracker,
             active_player_name,
             game_stream_adapter,
             debug_gate: Arc::new(DebugGateState::new(debug_token, step_debug)),
@@ -2626,6 +2630,20 @@ impl SidecarRuntime {
                 scene,
             } => {
                 self.bump_game_time(scene.game_time_hours);
+                // M21-2: Auto-detect player language from utterance and propagate globally to all agents & Orchestrator.
+                if let Some(new_lang) = self.language_tracker.observe_player_input(&text, None) {
+                    let payload = serde_json::to_value(&new_lang).unwrap_or_default();
+                    self.debug_cb.emit("language:updated", payload.clone()).await;
+                    self.record_journal(
+                        None,
+                        "language_updated",
+                        format!(
+                            "Active language auto-switched to {} ({})",
+                            new_lang.display_name, new_lang.effective_code
+                        ),
+                        payload,
+                    );
+                }
                 let head = self.ensure_head(scene.game_time_hours).await?;
                 let out = self
                     .orchestrator
@@ -6989,5 +7007,179 @@ mod tests {
         assert!(idx_open1 < idx_ev && idx_ev < idx_cmd && idx_cmd < idx_seal && idx_seal < idx_open2);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn m21_2_russian_utterance_auto_detects_and_propagates_to_director_prompt() {
+        use consequence_engine::InboundWorldSignal;
+        use domain::{InputMode, LLMPort, LlmRequest, LlmResponse, SceneContext};
+
+        struct CapturingLlm {
+            captured_prompts: Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl LLMPort for CapturingLlm {
+            async fn generate(&self, request: LlmRequest) -> DomainResult<LlmResponse> {
+                self.captured_prompts
+                    .lock()
+                    .unwrap()
+                    .push(request.system_directives.clone());
+                if request.npc.id == "global_director" {
+                    Ok(LlmResponse {
+                        reply_text: serde_json::json!({
+                            "aftermath_summary": "В Вайтране ходят слухи о тёмном ритуале.",
+                            "local_actor_memory": "Амрен встревожен.",
+                            "contract_sender": "Провентус Авениччи",
+                            "contract_title": "Срочное поручение",
+                            "contract_body": "Джеймс, нам нужна твоя помощь у стен Вайтрана.",
+                            "reward_currency": 500,
+                            "custom_item_name": "Клинок Рассвета",
+                            "custom_item_lore": "Древний нордский клинок.",
+                            "base_archetype_id": "0x00013991",
+                            "power_multiplier": 1.65,
+                            "agent_reaction_prompt": "Обсудите тревожные вести с путником."
+                        })
+                        .to_string(),
+                        tool_calls: vec![],
+                        relationship_delta: None,
+                        new_trait: None,
+                        usage: None,
+                    })
+                } else {
+                    Ok(LlmResponse {
+                        reply_text: "Приветствую тебя в Вайтране, путник!".into(),
+                        tool_calls: vec![],
+                        relationship_delta: None,
+                        new_trait: None,
+                        usage: None,
+                    })
+                }
+            }
+        }
+
+        struct M21CapCb {
+            events: Mutex<Vec<(String, serde_json::Value)>>,
+            http: EnvHttpDebugCallback,
+        }
+        #[async_trait::async_trait]
+        impl DebugCallbackPort for M21CapCb {
+            async fn emit(&self, label: &str, payload: serde_json::Value) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push((label.to_string(), payload.clone()));
+                self.http.emit(label, payload).await;
+            }
+        }
+
+        let wp = Arc::new(load_world_pack());
+        let cap_cb = Arc::new(M21CapCb {
+            events: Mutex::new(Vec::new()),
+            http: EnvHttpDebugCallback::from_env(),
+        });
+        let kg: Arc<dyn KnowledgeGraphPort> = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone()),
+        );
+        let root_commit = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let cap_llm = Arc::new(CapturingLlm {
+            captured_prompts: Mutex::new(Vec::new()),
+        });
+        let lang_tracker = Arc::new(domain::LanguageTracker::new(None, "en".into()));
+        let mcp = Arc::new(PortableWorldMcpAdapter::new(wp.supported_tools.clone()));
+        let orch = Arc::new(
+            AgentOrchestrator::new(
+                wp.clone(),
+                kg.clone(),
+                Arc::new(GraphDistancePropagator),
+                cap_llm.clone(),
+                Arc::new(ProfileStubTtsAdapter),
+                mcp,
+            )
+            .with_language_tracker(lang_tracker)
+            .with_debug_callback(cap_cb.clone()),
+        );
+        let runtime = SidecarRuntime::new(wp, kg, orch, cap_cb.clone());
+        assert_eq!(runtime.language_tracker.effective().effective_code, "en");
+
+        let scene = SceneContext {
+            location_id: "whiterun".into(),
+            game_time_hours: 12.0,
+            weather: Some("Clear".into()),
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec!["0x0001A66A".into()],
+            nearby_items: vec![],
+        };
+        runtime
+            .process_game_event(GameEvent::SessionLoad {
+                save_name: "Save12_LangTest".into(),
+                commit_id: root_commit,
+                player_name: Some("James".into()),
+            })
+            .await
+            .unwrap();
+        runtime
+            .process_game_event(GameEvent::DialogueStarted {
+                npc_id: "0x0001A66A".into(),
+                npc_name: "Amren".into(),
+                scene: scene.clone(),
+            })
+            .await
+            .unwrap();
+
+        // Player speaks Russian -> auto-switches effective language to "ru" and emits language:updated!
+        runtime
+            .process_game_event(GameEvent::PlayerUtterance {
+                npc_id: "0x0001A66A".into(),
+                text: "Привет, Амрен! Как дела в Вайтране?".into(),
+                mode: InputMode::Speech,
+                scene,
+            })
+            .await
+            .unwrap();
+        assert_eq!(runtime.language_tracker.effective().effective_code, "ru");
+
+        // Trigger ConsequenceDirector -> must include "Russian (ru)" in its LLM system_directives!
+        let mut pol = runtime.consequence_director.policy();
+        pol.enabled = true;
+        pol.use_llm = true;
+        pol.cooldown_secs = 0;
+        runtime.update_director_policy(pol);
+
+        let sig = InboundWorldSignal {
+            signal_id: "sig_m21_ru".into(),
+            game_id: "skyrim".into(),
+            event_kind: "dark_resurrection".into(),
+            category: "arcane".into(),
+            location_id: "whiterun".into(),
+            location_name: "Whiterun".into(),
+            summary: "Dark ritual spotted near Whiterun".into(),
+            primary_actor_id: Some("0x0001A66A".into()),
+            primary_actor_name: Some("Amren".into()),
+            secondary_actor_id: None,
+            secondary_actor_name: None,
+            significance: 0.9,
+            game_time_hours: 12.5,
+            metadata: std::collections::HashMap::new(),
+        };
+        runtime
+            .consequence_director
+            .evaluate_signal(&sig, None, None, true)
+            .await
+            .unwrap();
+
+        let prompts = cap_llm.captured_prompts.lock().unwrap().clone();
+        assert!(
+            prompts.iter().any(|p| p.contains("Skyrim Global AI Consequence Director") && p.contains("Russian (ru)")),
+            "Expected ConsequenceDirector prompt to contain Russian (ru) directive, got: {prompts:?}"
+        );
+
+        let events = cap_cb.events.lock().unwrap().clone();
+        assert!(
+            events.iter().any(|(l, p)| l == "language:updated" && p["effective_code"] == "ru"),
+            "Expected language:updated callback with effective_code=ru"
+        );
     }
 }

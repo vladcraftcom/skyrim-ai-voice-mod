@@ -3,6 +3,7 @@ pub mod consolidation;
 pub mod dialogue_fsm;
 pub mod error;
 pub mod escalation;
+pub mod language;
 pub mod memory;
 pub mod model;
 pub mod orchestrator;
@@ -35,6 +36,11 @@ pub use consolidation::{
 pub use dialogue_fsm::{DialoguePhase, DialogueSessionState, DialogueStateMachine};
 pub use error::{DomainError, DomainResult};
 pub use escalation::{ReputationEscalationConfig, ReputationEscalationEngine};
+pub use language::{
+    LanguageSource, LanguageState, LanguageTracker, detect_language_from_text,
+    detect_startup_fallback, language_display_name, normalize_language_code,
+    parse_skyrim_ini_language,
+};
 pub use memory::{
     GatekeeperOutcome, LlmMemoryExtractor, MAX_TURN_RELATIONSHIP_DELTA, MemoryExtractionInput,
     MemoryExtractorPort, MemoryGatekeeper, MemoryProposal, RuleBasedMemoryExtractor,

@@ -217,7 +217,34 @@ pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
         .route("/api/audit/sessions", get(audit_sessions_list_handler))
         .route("/api/audit/sessions/{session_id}/events", get(audit_session_events_handler))
         .route("/api/audit/sessions/{session_id}/step/{seq}", get(audit_session_step_handler))
+        .route(
+            "/api/language",
+            get(language_get_handler).post(language_set_handler),
+        )
         .with_state(runtime)
+}
+
+#[derive(Deserialize)]
+pub struct SetLanguageRequest {
+    pub override_code: Option<String>,
+}
+
+/// M21-2: Returns the current 3-tier `LanguageState` (override / auto-detected / startup fallback).
+async fn language_get_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
+    (StatusCode::OK, Json(rt.language_tracker.effective()))
+}
+
+/// M21-2: Sets an explicit language override (e.g. `"ru"`, `"en"`) or resets to `"auto"`.
+async fn language_set_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(req): Json<SetLanguageRequest>,
+) -> impl IntoResponse {
+    let state = rt
+        .language_tracker
+        .set_override(req.override_code.as_deref());
+    let payload = serde_json::to_value(&state).unwrap_or_default();
+    rt.debug_cb.emit("language:updated", payload).await;
+    (StatusCode::OK, Json(state))
 }
 
 #[derive(Deserialize, Default)]
@@ -2462,5 +2489,74 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn m21_2_dashboard_language_api_override_and_auto_reset() {
+        let wp = Arc::new(load_world_pack());
+        let cb: Arc<dyn DebugCallbackPort> = Arc::new(domain::NoopDebugCallback);
+        let kg: Arc<dyn KnowledgeGraphPort> = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone()),
+        );
+        kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let lang = Arc::new(domain::LanguageTracker::new(None, "en".into()));
+        let mcp = Arc::new(PortableWorldMcpAdapter::new(wp.supported_tools.clone()));
+        let orch = Arc::new(
+            AgentOrchestrator::new(
+                wp.clone(),
+                kg.clone(),
+                Arc::new(GraphDistancePropagator),
+                Arc::new(MockLlmAdapter),
+                Arc::new(ProfileStubTtsAdapter),
+                mcp,
+            )
+            .with_language_tracker(lang),
+        );
+        let runtime = Arc::new(SidecarRuntime::new(wp, kg, orch, cb));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = dashboard_router(runtime);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let init: serde_json::Value = client
+            .get(format!("http://{addr}/api/language"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(init["effective_code"], "en");
+
+        let ru: serde_json::Value = client
+            .post(format!("http://{addr}/api/language"))
+            .json(&serde_json::json!({ "override_code": "ru" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ru["effective_code"], "ru");
+        assert_eq!(ru["display_name"], "Russian");
+        assert_eq!(ru["source"], "override");
+
+        let reset: serde_json::Value = client
+            .post(format!("http://{addr}/api/language"))
+            .json(&serde_json::json!({ "override_code": "auto" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reset["effective_code"], "en");
+        assert_eq!(reset["source"], "startup_fallback");
     }
 }

@@ -651,6 +651,7 @@ impl GameStreamAdapterPort for SkyrimGameStreamAdapter {
 pub struct SkyrimLlmDirectorAdapter {
     pub llm: Arc<dyn LLMPort>,
     pub archetypes: Arc<SkyrimArchetypeRegistry>,
+    pub language_tracker: Arc<domain::LanguageTracker>,
 }
 
 #[async_trait]
@@ -668,24 +669,28 @@ impl DirectorLlmPort for SkyrimLlmDirectorAdapter {
             .filter(|s| !s.is_empty())
             .unwrap_or("Traveler");
 
-        let system_directives = concat!(
-            "You are the Skyrim Global AI Consequence Director. Given a world event, player deed, or completed player quest, ",
-            "invent a vivid, lore-friendly cascading RPG consequence (aftermath, courier letter, custom item, or multi-stage quest). ",
-            "You NEVER use raw engine plumbing — use high-level semantic handles only. ",
-            "Respond ONLY with compact JSON matching: ",
-            "{\"aftermath_summary\":\"<1-2 sentences>\",\"local_actor_memory\":\"<1 sentence>\",",
-            "\"contract_sender\":\"<NPC or patron name>\",\"contract_title\":\"<short courier letter title>\",",
-            "\"contract_body\":\"<2 sentences addressed directly to the recipient by their character name; NEVER call them 'Dragonborn' unless their name is Dragonborn>\",\"reward_currency\":650,",
-            "\"custom_item_name\":\"<unique legendary Skyrim weapon/item name>\",\"custom_item_lore\":\"<1 sentence>\",",
-            "\"base_archetype_id\":\"<keep provided hex FormID>\",\"power_multiplier\":1.65,",
-            "\"agent_reaction_prompt\":\"<1 sentence directing local NPCs how to react>\",",
-            "\"authored_quest\":null,\"skip_sequel_reason\":null}. ",
-            "[EXPERIMENTAL QUEST SEQUELS]: When event_kind is 'player_quest_completed', examine the player's quest history and decide whether a narrative sequel makes sense. ",
-            "If the quest is already neatly concluded and needs no sequel, set \"skip_sequel_reason\" to a short explanation and leave \"authored_quest\":null. ",
-            "If a compelling sequel fits, you may populate \"authored_quest\" with a declarative QuestBlueprint (quest_id, title, summary, issuer_name, location_id, activation: {\"trigger\":\"on_read_letter\",\"letter_id\":\"...\"} or {\"trigger\":\"on_talk_to_npc\",\"npc_id\":\"...\"}, opening_directives, stages, failure_rules, on_success, on_failure). ",
-            "No markdown fences."
-        )
-        .to_string();
+        let lang_directive = self.language_tracker.prompt_directive();
+        let system_directives = format!(
+            concat!(
+                "You are the Skyrim Global AI Consequence Director. Given a world event, player deed, or completed player quest, ",
+                "invent a vivid, lore-friendly cascading RPG consequence (aftermath, courier letter, custom item, or multi-stage quest). ",
+                "You NEVER use raw engine plumbing — use high-level semantic handles only. ",
+                "Respond ONLY with compact JSON matching: ",
+                "{{\"aftermath_summary\":\"<1-2 sentences>\",\"local_actor_memory\":\"<1 sentence>\",",
+                "\"contract_sender\":\"<NPC or patron name>\",\"contract_title\":\"<short courier letter title>\",",
+                "\"contract_body\":\"<1-2 concise sentences, max 175 characters, addressed directly to the recipient by their character name; NEVER call them 'Dragonborn' unless their name is Dragonborn>\",\"reward_currency\":650,",
+                "\"custom_item_name\":\"<unique legendary Skyrim weapon/item name>\",\"custom_item_lore\":\"<1 sentence>\",",
+                "\"base_archetype_id\":\"<keep provided hex FormID>\",\"power_multiplier\":1.65,",
+                "\"agent_reaction_prompt\":\"<1 sentence directing local NPCs how to react>\",",
+                "\"authored_quest\":null,\"skip_sequel_reason\":null}}. ",
+                "[EXPERIMENTAL QUEST SEQUELS]: When event_kind is 'player_quest_completed', examine the player's quest history and decide whether a narrative sequel makes sense. ",
+                "If the quest is already neatly concluded and needs no sequel, set \"skip_sequel_reason\" to a short explanation and leave \"authored_quest\":null. ",
+                "If a compelling sequel fits, you may populate \"authored_quest\" with a declarative QuestBlueprint (quest_id, title, summary, issuer_name, location_id, activation: {{\"trigger\":\"on_read_letter\",\"letter_id\":\"...\"}} or {{\"trigger\":\"on_talk_to_npc\",\"npc_id\":\"...\"}}, opening_directives, stages, failure_rules, on_success, on_failure). ",
+                "{} ",
+                "No markdown fences."
+            ),
+            lang_directive
+        );
 
         let local_names: Vec<String> = snapshot
             .local_actors

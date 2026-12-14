@@ -8,8 +8,8 @@ use adapter_transport_ws::{
 use adapter_tts::ProfileStubTtsAdapter;
 use domain::{
     AgentOrchestrator, AuditingKgWrapper, AuditingLlmWrapper, DebugCallbackPort,
-    GraphDistancePropagator, KnowledgeGraphPort, LLMPort, LlmMemoryExtractor, SessionAuditPort,
-    WorldPack,
+    GraphDistancePropagator, KnowledgeGraphPort, LLMPort, LanguageTracker, LlmMemoryExtractor,
+    SessionAuditPort, WorldPack,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -124,6 +124,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         session_audit.clone(),
     ));
 
+    // M21: Shared 3-tier automatic player language tracker (override > auto-detect > Skyrim.ini/OS).
+    let language_tracker = Arc::new(LanguageTracker::from_env());
+    let lang_state = language_tracker.effective();
+    tracing::info!(
+        effective = %lang_state.effective_code,
+        source = ?lang_state.source,
+        "Initialized global player LanguageTracker"
+    );
+
     let mcp = Arc::new(PortableWorldMcpAdapter::new(
         world_pack.supported_tools.clone(),
     ));
@@ -136,7 +145,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Arc::new(ProfileStubTtsAdapter),
             mcp,
         )
-        .with_memory_extractor(Arc::new(LlmMemoryExtractor::new(llm)))
+        .with_language_tracker(language_tracker.clone())
+        .with_memory_extractor(Arc::new(
+            LlmMemoryExtractor::new(llm).with_language_tracker(language_tracker),
+        ))
         .with_debug_callback(debug_cb.clone()),
     );
 
