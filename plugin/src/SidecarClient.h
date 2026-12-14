@@ -30,6 +30,7 @@ public:
     void SendPlayerConsentResult(const std::string& requestId, const std::string& npcId, bool accepted, const std::string& itemFormId, int amount);
     void SendSetLlmModel(const std::string& model);
     void SendRequestAiCostMenu();
+    void SendSetBanterInterval(uint64_t seconds);
 
     // Sends `session_save` and waits briefly for `save_commit_ack` (never hangs Skyrim if sidecar is offline).
     std::string RequestSaveCommit(const std::string& saveName, double gameTimeHours, uint32_t timeoutMs = 800);

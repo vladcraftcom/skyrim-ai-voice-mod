@@ -162,7 +162,7 @@ fn default_true() -> bool {
     true
 }
 fn default_economy_max_npcs() -> usize {
-    10
+    5
 }
 fn default_economy_radius_m() -> f32 {
     25.0
@@ -171,7 +171,7 @@ fn default_life_tick_secs() -> u64 {
     25
 }
 fn default_banter_cooldown_secs() -> u64 {
-    45
+    60
 }
 fn default_worldview_cooldown_secs() -> u64 {
     30
@@ -284,6 +284,8 @@ pub struct SidecarRuntime {
     world_loop_meta: Mutex<OfflineWorldLoopMeta>,
     ai_life: Mutex<AiLifeLoopState>,
     world_sim: Mutex<world_sim::WorldSimEngine>,
+    consequence_orchestrator: world_sim::WorldConsequenceOrchestrator,
+    recent_consequences: Mutex<Vec<world_sim::WorldConsequencePlan>>,
     pub debug_gate: Arc<DebugGateState>,
 }
 
@@ -301,6 +303,7 @@ impl SidecarRuntime {
             .unwrap_or_else(|_| "dev-debug-token".to_string());
         let step_debug = std::env::var("MULTITOOL_STEP_DEBUG").ok().as_deref() == Some("1");
         let world_sim_catalog = world_sim::catalogs::catalog_for_game(&world_pack.game_id);
+        let consequence_catalog = world_sim::consequence_catalog_for_game(&world_pack.game_id);
         Self {
             world_pack,
             kg,
@@ -325,8 +328,129 @@ impl SidecarRuntime {
             world_sim: Mutex::new(world_sim::WorldSimEngine::with_wall_clock_seed(
                 world_sim_catalog,
             )),
+            consequence_orchestrator: world_sim::WorldConsequenceOrchestrator::new(
+                consequence_catalog,
+            ),
+            recent_consequences: Mutex::new(Vec::new()),
             debug_gate: Arc::new(DebugGateState::new(debug_token, step_debug)),
         }
+    }
+
+    /// M15-2 (journal#311): Returns recent `WorldConsequencePlan`s (newest first) for Dashboard & Android app.
+    pub fn recent_consequences(&self) -> Vec<world_sim::WorldConsequencePlan> {
+        self.recent_consequences
+            .lock()
+            .map(|list| list.iter().rev().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// M15-2 (journal#311): Triggers a cascading `WorldConsequencePlan` via the portable
+    /// `WorldConsequenceOrchestrator`: commits local aftermath to KG, dispatches vanilla Courier
+    /// contract (`SpawnCourierNote`) + runtime custom legendary item (`SpawnCustomItem`), and
+    /// emits `world_sim:consequence_created` + high-signal `[CONSEQUENCE]` HUD event.
+    pub async fn trigger_world_consequence(
+        &self,
+        template_id: Option<&str>,
+        target_actor_override: Option<&str>,
+    ) -> DomainResult<world_sim::WorldConsequencePlan> {
+        let gt = self.current_game_time();
+        let head = self.ensure_head(gt).await?;
+
+        let plan = self
+            .consequence_orchestrator
+            .evaluate_by_template_id(template_id, &self.world_pack, gt)
+            .ok_or_else(|| domain::DomainError::InvalidWorldPack("no consequence templates configured".into()))?;
+
+        // 1. Commit local settlement aftermath & NPC memory facts to Save-DAG KG.
+        let deltas = self.consequence_orchestrator.to_kg_deltas(&plan);
+        let commit_id = if !deltas.is_empty() {
+            let next = self
+                .kg
+                .append_commit(
+                    &head,
+                    gt,
+                    format!("WorldConsequence: {} @ {}", plan.template_id, plan.location_name),
+                    None,
+                    deltas,
+                )
+                .await?;
+            next
+        } else {
+            head
+        };
+
+        // 2. Emit `world_sim:consequence_created` debug callback.
+        self.debug_cb
+            .emit(
+                "world_sim:consequence_created",
+                serde_json::json!({
+                    "consequence_id": plan.consequence_id,
+                    "template_id": plan.template_id,
+                    "game_id": plan.game_id,
+                    "location_id": plan.location_id,
+                    "location_name": plan.location_name,
+                    "primary_npc_name": plan.primary_npc_name,
+                    "aftermath_summary": plan.aftermath_summary,
+                    "commit_id": commit_id,
+                    "has_courier": plan.courier_contract.is_some(),
+                    "has_custom_item": plan.custom_item.is_some(),
+                }),
+            )
+            .await;
+
+        // 3. Dispatch vanilla Skyrim Courier contract (`SpawnCourierNote`).
+        if let Some(ref courier) = plan.courier_contract {
+            let cmd = GameCommand::SpawnCourierNote {
+                request_id: Some(format!("req_courier_{}", &Uuid::new_v4().simple().to_string()[..8])),
+                quest_id: courier.quest_id.clone(),
+                sender: courier.sender.clone(),
+                title: courier.title.clone(),
+                body: courier.body.clone(),
+                target_location_id: courier.target_location_id.clone(),
+            };
+            self.push_game_command(cmd).await;
+        }
+
+        // 4. Dispatch runtime custom legendary item instantiation (`SpawnCustomItem`).
+        if let Some(ref item) = plan.custom_item {
+            let target_actor = target_actor_override
+                .map(|s| s.to_string())
+                .or_else(|| item.target_npc_id.clone());
+            let cmd = GameCommand::SpawnCustomItem {
+                request_id: format!("req_item_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                item_id: item.item_id.clone(),
+                base_form_id: item.base_form_id.clone(),
+                custom_name: item.custom_name.clone(),
+                lore_description: item.lore_description.clone(),
+                temper_health_mult: item.temper_health_mult,
+                value_bonus: item.value_bonus,
+                target_actor_id: target_actor,
+                near_actor_id: "player".into(),
+            };
+            self.push_game_command(cmd).await;
+        }
+
+        // 5. Store in ring buffer & emit high-signal `[CONSEQUENCE]` HUD + SSE event.
+        if let Ok(mut list) = self.recent_consequences.lock() {
+            list.push(plan.clone());
+            if list.len() > 50 {
+                let excess = list.len() - 50;
+                list.drain(0..excess);
+            }
+        }
+        self.push_overlay_event(
+            "consequence",
+            plan.location_name.clone(),
+            plan.aftermath_summary.clone(),
+            plan.custom_item
+                .as_ref()
+                .map(|i| format!("Custom Item: {} ({})", i.custom_name, i.base_form_id))
+                .unwrap_or_default(),
+            gt,
+        )
+        .await;
+
+        Ok(plan)
     }
 
     /// Selects the nearest living NPCs within the configured proximity economy circle (M11-2).
@@ -610,10 +734,14 @@ impl SidecarRuntime {
                 || st.last_worldview_ms == 0
                 || now_ms.saturating_sub(st.last_worldview_ms)
                     >= st.config.worldview_cooldown_secs.saturating_mul(1000);
-            let can_bn = force_ignore_cooldowns
-                || st.last_banter_ms == 0
-                || now_ms.saturating_sub(st.last_banter_ms)
-                    >= st.config.banter_cooldown_secs.saturating_mul(1000);
+            let can_bn = if st.config.banter_cooldown_secs == 0 {
+                force_ignore_cooldowns
+            } else {
+                force_ignore_cooldowns
+                    || st.last_banter_ms == 0
+                    || now_ms.saturating_sub(st.last_banter_ms)
+                        >= st.config.banter_cooldown_secs.saturating_mul(1000)
+            };
             let budget = st.llm_calls_in_window < st.config.max_llm_calls_per_minute;
             (st.armed, st.config.clone(), can_wv, can_bn, budget)
         };
@@ -656,42 +784,39 @@ impl SidecarRuntime {
         }
 
         let circle = self.select_economy_circle();
-        let player_loc = circle
+        let _player_loc = circle
             .first()
             .map(|c| c.location_id.clone())
             .unwrap_or_else(|| "whiterun".into());
 
-        // 1. Zero-LLM offline world & rumor step across all settlements / NPCs.
-        let world_step = self.run_world_loop_step(2.0, 1, &player_loc).await?;
-        let mut head = world_step.commit_id;
-        let sim_gt = world_step.game_time_hours;
-        if !world_step.events_generated.is_empty() {
-            self.push_overlay_event(
-                "life",
-                "WorldSim",
-                format!("Offline event: {}", world_step.events_generated.join(", ")),
-                format!(
-                    "Circle: {} nearby NPCs @ {}",
-                    circle.len(),
-                    player_loc
-                ),
-                sim_gt,
-            )
-            .await;
-        }
-        if world_step.new_rumor_grants > 0 {
+        // 1. M15-1 (fixes journal#312): Evaluate rumor propagation strictly at real Skyrim
+        // calendar time (`gt = self.current_game_time()`), NEVER artificially fast-forwarding
+        // `current_game_time` by +2.0h. Artificial time-skipping stays exclusively in
+        // `POST /api/sim/world-loop/step`.
+        let sim_gt = gt;
+        let mut head = head;
+        let mut new_rumor_grants = 0usize;
+        if let Ok((next_head, grants)) = self
+            .orchestrator
+            .advance_time_and_propagate(&head, sim_gt)
+            .await
+            && !grants.is_empty()
+        {
+            head = next_head;
+            new_rumor_grants = grants.len();
             self.push_overlay_event(
                 "rumor",
                 "Rumor Network",
                 format!(
                     "{} new rumor grant(s) propagated across settlements",
-                    world_step.new_rumor_grants
+                    new_rumor_grants
                 ),
                 format!("game_time {:.1}h", sim_gt),
                 sim_gt,
             )
             .await;
         }
+        let offline_events_generated: Vec<String> = Vec::new();
 
         let mut worldview_npc: Option<String> = None;
         let mut worldview_opinions_count = 0usize;
@@ -726,6 +851,16 @@ impl SidecarRuntime {
                             sim_gt,
                         )
                         .await;
+                        if let Some(ref notice) = op.hud_memory_notice {
+                            self.push_overlay_event(
+                                "memory",
+                                &member.npc_name,
+                                notice.clone(),
+                                format!("worldview: {}", op.event_id),
+                                sim_gt,
+                            )
+                            .await;
+                        }
                     }
                     for cmd in wv.commands {
                         if let GameCommand::NpcSpeakAmbient {
@@ -845,8 +980,8 @@ impl SidecarRuntime {
             banter_pair,
             banter_lines_count,
             commands_pushed,
-            offline_events_generated: world_step.events_generated,
-            new_rumor_grants: world_step.new_rumor_grants,
+            offline_events_generated,
+            new_rumor_grants,
         };
         self.debug_cb
             .emit(
@@ -1310,7 +1445,30 @@ impl SidecarRuntime {
         receivers
     }
 
-    /// Streams a live AI-layer observability entry to the in-game debug overlay (M12-1, journal#247).
+    /// M15-1 (journal#308, journal#318, journal#319): Returns `true` for high-signal categories
+    /// that deserve a slot in Skyrim's slow native top-left `ShowHUDMessage` banner queue.
+    /// Routine categories (`saw`, `heard`, `life`, `rumor`) are filtered out of Skyrim's HUD
+    /// while still streaming 100% unfiltered to SSE (`GET /api/events/stream`) & Android Companion App.
+    pub fn is_high_signal_hud_category(category: &str) -> bool {
+        matches!(
+            category.to_ascii_lowercase().as_str(),
+            "death"
+                | "assault"
+                | "crime"
+                | "world"
+                | "consequence"
+                | "courier"
+                | "worldview"
+                | "ambient"
+                | "relationship"
+                | "memory"
+                | "trigger"
+                | "banter"
+        )
+    }
+
+    /// Streams a live AI-layer observability entry to the unfiltered SSE/journal feed AND
+    /// routes high-signal events to Skyrim's native top-left HUD (M12-1, M15-1, journal#308).
     pub async fn push_overlay_event(
         &self,
         category: &str,
@@ -1322,15 +1480,38 @@ impl SidecarRuntime {
         let npc_name = npc_name.into();
         let summary = summary.into();
         let detail = detail.into();
-        let cmd = GameCommand::DebugOverlayEvent {
-            category: category.to_string(),
-            npc_name: npc_name.clone(),
-            summary: summary.clone(),
-            detail: detail.clone(),
-            game_time_hours,
+        let hud_routed = Self::is_high_signal_hud_category(category);
+
+        // Always record 100% unfiltered events into the live journal & SSE stream
+        // for the Web Dashboard and Samsung S26 Ultra Android Companion App (journal#308).
+        let journal_kind = format!("overlay_{}", category.to_ascii_lowercase());
+        self.record_journal(
+            None,
+            &journal_kind,
+            format!("[{}] {}: {}", category.to_ascii_uppercase(), npc_name, summary),
+            serde_json::json!({
+                "category": category,
+                "npc_name": npc_name,
+                "summary": summary,
+                "detail": detail,
+                "game_time_hours": game_time_hours,
+                "hud_routed": hud_routed,
+            }),
+        );
+
+        let receivers = if hud_routed {
+            let cmd = GameCommand::DebugOverlayEvent {
+                category: category.to_string(),
+                npc_name: npc_name.clone(),
+                summary: summary.clone(),
+                detail: detail.clone(),
+                game_time_hours,
+            };
+            let env = Envelope::new(game_time_hours, cmd);
+            self.outbound_cmd_tx.send(env).unwrap_or(0)
+        } else {
+            0
         };
-        let env = Envelope::new(game_time_hours, cmd);
-        let receivers = self.outbound_cmd_tx.send(env).unwrap_or(0);
         self.debug_cb
             .emit(
                 "overlay:event_emitted",
@@ -1340,6 +1521,7 @@ impl SidecarRuntime {
                     "summary": summary,
                     "detail": detail,
                     "game_time_hours": game_time_hours,
+                    "hud_routed": hud_routed,
                     "receivers": receivers,
                 }),
             )
@@ -1892,7 +2074,7 @@ impl SidecarRuntime {
                     && gk.accepted_proposals > 0
                 {
                     self.record_journal(
-                        Some(scribe_commit),
+                        Some(scribe_commit.clone()),
                         "memory_committed",
                         format!(
                             "Scribe committed {} proposals ({} deltas) for {}",
@@ -1905,8 +2087,39 @@ impl SidecarRuntime {
                             "accepted": gk.accepted_proposals,
                             "rejected_scopes": gk.rejected_scopes,
                             "clamped_shifts": gk.clamped_shifts,
+                            "hud_notices": gk.hud_notices,
                         }),
                     );
+                    // M15-1 (journal#318, journal#319): Emit high-signal Telltale-style
+                    // memory & relationship-shift HUD notices to Skyrim + Android SSE.
+                    for notice in &gk.hud_notices {
+                        self.push_overlay_event(
+                            "memory",
+                            &scribe_in.npc_name,
+                            notice.clone(),
+                            format!("committed to {} KG", scribe_in.npc_name),
+                            scene.game_time_hours,
+                        )
+                        .await;
+                    }
+                    for (delta, reason) in &gk.relationship_shifts {
+                        let dir = if *delta >= 0.0 {
+                            format!("improved (+{:.0})", delta)
+                        } else {
+                            format!("worsened ({:.0})", delta)
+                        };
+                        self.push_overlay_event(
+                            "relationship",
+                            &scribe_in.npc_name,
+                            format!(
+                                "{}'s opinion of you {} — {}",
+                                scribe_in.npc_name, dir, reason
+                            ),
+                            format!("delta={:+.1}", delta),
+                            scene.game_time_hours,
+                        )
+                        .await;
+                    }
                 }
                 // M4A-3 (journal#134): Route AI NPC MCP actions to live Skyrim execution handles
                 // (Template Quest Engine + outbound WS push + `ai:mcp_action_dispatched` callback).
@@ -1991,6 +2204,24 @@ impl SidecarRuntime {
                 game_time_hours,
             } => {
                 self.bump_game_time(game_time_hours);
+                // M14-1 (journal#300): Immediately evict stale spawn-zone agents from previous
+                // settlements so teleporting Whiterun -> Riften cleanly rebinds the 5-NPC pool.
+                let evicted = self
+                    .orchestrator
+                    .live_perception()
+                    .evict_outside_location(&location_id);
+                if evicted > 0 {
+                    self.push_overlay_event(
+                        "life",
+                        "Agent Pool",
+                        format!(
+                            "Entered {location_id}: released {evicted} agent slot(s) from previous settlement"
+                        ),
+                        "5-NPC dynamic spawn-zone pool",
+                        game_time_hours,
+                    )
+                    .await;
+                }
                 let head = self.ensure_head(game_time_hours).await?;
                 let (next, cmds) = self
                     .orchestrator
@@ -2478,6 +2709,12 @@ impl SidecarRuntime {
                     self.auto_register_observed_npcs(&observations, &location_id, game_time_hours)
                         .await;
                 }
+                // M14-1: Keep the active 5-NPC spawn-zone pool strictly scoped to current location_id
+                // even if LocationEntered was missed during a fast-travel / teleport.
+                let _ = self
+                    .orchestrator
+                    .live_perception()
+                    .evict_outside_location(&location_id);
                 let changed = self
                     .orchestrator
                     .live_perception()
@@ -2668,6 +2905,11 @@ impl SidecarRuntime {
             GameEvent::RequestAiCostMenu => {
                 let snap = self.orchestrator.cost_tracker().snapshot();
                 let req_id = format!("req_cost_{}", uuid::Uuid::new_v4().simple());
+                let banter_cooldown_secs = self
+                    .ai_life
+                    .lock()
+                    .map(|st| st.config.banter_cooldown_secs)
+                    .unwrap_or(60);
                 self.debug_cb
                     .emit(
                         "ui:cost_menu_opened",
@@ -2677,6 +2919,7 @@ impl SidecarRuntime {
                             "total_tokens": snap.total_tokens,
                             "estimated_usd": snap.estimated_usd,
                             "total_calls": snap.total_calls,
+                            "banter_cooldown_secs": banter_cooldown_secs,
                         }),
                     )
                     .await;
@@ -2689,6 +2932,31 @@ impl SidecarRuntime {
                     total_tokens: snap.total_tokens,
                     estimated_usd: snap.estimated_usd,
                     calls_count: snap.total_calls,
+                    banter_cooldown_secs,
+                }])
+            }
+            GameEvent::SetBanterInterval { seconds } => {
+                let clamped = if seconds == 0 {
+                    0
+                } else {
+                    seconds.clamp(15, 600)
+                };
+                if let Ok(mut st) = self.ai_life.lock() {
+                    st.config.banter_cooldown_secs = clamped;
+                }
+                let label = if clamped == 0 {
+                    "OFF".to_string()
+                } else {
+                    format!("every {clamped}s")
+                };
+                self.record_journal(
+                    None,
+                    "banter_interval_updated",
+                    format!("Radiant NPC banter cadence set to {label}"),
+                    serde_json::json!({ "banter_cooldown_secs": clamped }),
+                );
+                Ok(vec![GameCommand::ShowNotification {
+                    text: format!("Skyrim AI: NPC banter cadence set to {label}"),
                 }])
             }
         }
@@ -4019,10 +4287,12 @@ mod tests {
         let runtime = build_runtime();
         let mut rx = runtime.outbound_cmd_tx.subscribe();
 
-        // 1. Default Economy Circle supports 10 nearby NPCs within 25m.
-        let cfg = runtime.ai_life_status().config;
-        assert_eq!(cfg.economy_circle_max_npcs, 10);
+        // 1. Default Economy Circle is 5 active spawn-zone agents (M14-1), expandable to 10 via config.
+        let mut cfg = runtime.ai_life_status().config;
+        assert_eq!(cfg.economy_circle_max_npcs, 5);
         assert!((cfg.economy_circle_radius_m - 25.0).abs() < 0.01);
+        cfg.economy_circle_max_npcs = 10;
+        runtime.update_ai_life_config(cfg);
 
         // 2. Arm on SessionLoad -> pushes [life] overlay event.
         runtime
@@ -4149,10 +4419,19 @@ mod tests {
                 categories.insert(category);
             }
         }
-        for expected in ["life", "saw", "heard", "trigger", "worldview", "banter", "rumor"] {
+        // M15-1 (journal#308): High-signal categories route to Skyrim native HUD (WS DebugOverlayEvent),
+        // while routine categories (life, saw, heard) stream 100% unfiltered to journal/SSE for Android/Dashboard.
+        for expected in ["trigger", "worldview", "banter"] {
             assert!(
                 categories.contains(expected),
-                "Missing expected DebugOverlayEvent category '{expected}'; got: {categories:?}"
+                "Missing expected high-signal DebugOverlayEvent category '{expected}'; got: {categories:?}"
+            );
+        }
+        let journal = runtime.journal.lock().unwrap().clone();
+        for expected in ["overlay_life", "overlay_saw", "overlay_heard"] {
+            assert!(
+                journal.iter().any(|e| e.kind == expected),
+                "Missing expected unfiltered SSE/journal category '{expected}'"
             );
         }
     }
@@ -4236,7 +4515,6 @@ mod tests {
             .await
             .unwrap();
 
-        let mut weapon_saw_names = std::collections::HashSet::new();
         let mut weapon_trigger_names = std::collections::HashSet::new();
         while let Ok(env) = rx.try_recv() {
             if let GameCommand::DebugOverlayEvent {
@@ -4246,17 +4524,24 @@ mod tests {
                 ..
             } = env.body
             {
-                if category == "saw" {
-                    weapon_saw_names.insert(npc_name);
-                } else if category == "trigger" && detail == "WeaponDrawnInSafeZone" {
+                if category == "trigger" && detail == "WeaponDrawnInSafeZone" {
                     weapon_trigger_names.insert(npc_name);
                 }
             }
         }
+        // Routine [SAW] events stream unfiltered to journal/SSE (Android Companion App) per M15-1.
+        let weapon_saw_names: std::collections::HashSet<String> = runtime
+            .journal
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == "overlay_saw")
+            .filter_map(|e| e.payload.get("npc_name").and_then(|v| v.as_str()).map(String::from))
+            .collect();
         assert_eq!(
             weapon_saw_names.len(),
             10,
-            "All 10 NPCs (civilians + guards) must emit [SAW], got: {weapon_saw_names:?}"
+            "All 10 NPCs (civilians + guards) must emit [SAW] to unfiltered SSE/journal, got: {weapon_saw_names:?}"
         );
         assert_eq!(
             weapon_trigger_names.len(),
@@ -4302,24 +4587,27 @@ mod tests {
             .unwrap();
 
         let mut sneak_trigger_names = std::collections::HashSet::new();
-        let mut sneak_saw_count = 0usize;
         while let Ok(env) = rx.try_recv() {
             if let GameCommand::DebugOverlayEvent {
                 category,
                 npc_name,
-                summary,
                 detail,
                 ..
             } = env.body
             {
-                if category == "saw" && summary.contains("sneaking") {
-                    sneak_saw_count += 1;
-                } else if category == "trigger" && detail == "PlayerSneakingSpotted" {
+                if category == "trigger" && detail == "PlayerSneakingSpotted" {
                     sneak_trigger_names.insert(npc_name);
                 }
             }
         }
-        assert_eq!(sneak_saw_count, 10, "All 10 NPCs must emit [SAW] with [sneaking]");
+        let sneak_saw_count = runtime
+            .journal
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == "overlay_saw" && e.summary.contains("sneaking"))
+            .count();
+        assert_eq!(sneak_saw_count, 10, "All 10 NPCs must emit [SAW] with [sneaking] to unfiltered SSE/journal");
         assert_eq!(
             sneak_trigger_names.len(),
             10,
@@ -4586,5 +4874,334 @@ mod tests {
             .unwrap()
             .expect("Amren in KG");
         assert!(npc.is_dead, "Amren must be marked dead in KG (INV-4)");
+    }
+
+    #[tokio::test]
+    async fn m14_1_five_npc_pool_rebinds_on_teleport_and_banter_uses_kg_relationships() {
+        let runtime = build_runtime();
+
+        // 1. Verify M14-1 defaults: 5-NPC active spawn-zone pool, 60s banter cadence.
+        let cfg = runtime.ai_life_status().config;
+        assert_eq!(cfg.economy_circle_max_npcs, 5);
+        assert_eq!(cfg.banter_cooldown_secs, 60);
+
+        // 2. Arm on SessionLoad.
+        runtime
+            .process_game_event(GameEvent::SessionLoad {
+                commit_id: String::new(),
+                save_name: "Whiterun_M14_Test".into(),
+            })
+            .await
+            .unwrap();
+
+        let make_obs = |id: &str, name: &str, loc: &str, dist: f32, gt: f64| domain::NpcLiveAwareness {
+            npc_id: id.into(),
+            npc_name: name.into(),
+            location_id: loc.into(),
+            is_interior: false,
+            can_see_player: true,
+            can_hear_player: dist <= 12.0,
+            detection_level: 50,
+            distance_to_player_meters: dist,
+            player_is_sneaking: false,
+            player_weapon_drawn: false,
+            player_in_combat: false,
+            npc_in_combat: false,
+            npc_weapon_drawn: false,
+            npc_health_pct: 1.0,
+            npc_activity: None,
+            seen_entities: vec![],
+            heard_signals: vec![],
+            nearby_dead_npcs: vec![],
+            nearby_living_npcs: vec![],
+            updated_game_time: gt,
+            updated_wall_ms: 0,
+        };
+
+        // 3. Stand in Whiterun surrounded by 7 NPCs -> pool caps strictly at 5 nearest Whiterun NPCs.
+        let whiterun_npcs = vec![
+            make_obs("0x0001A66A", "Amren", "whiterun", 3.0, 20.0),
+            make_obs("0x0001A69A", "Ysolda", "whiterun", 4.5, 20.0),
+            make_obs("0x0002C90F", "Brenuin", "whiterun", 6.0, 20.0),
+            make_obs("0x0001A67C", "Adrianne Avenicci", "whiterun", 8.0, 20.0),
+            make_obs("0x0001A683", "Eorlund Gray-Mane", "whiterun", 10.0, 20.0),
+            make_obs("0x0001A682", "Idolaf Battle-Born", "whiterun", 12.0, 20.0),
+            make_obs("0x0001A67F", "Belethor", "whiterun", 15.0, 20.0),
+        ];
+        runtime
+            .process_game_event(GameEvent::PerceptionSnapshot {
+                game_time_hours: 20.0,
+                location_id: "whiterun".into(),
+                is_interior: false,
+                observations: whiterun_npcs,
+            })
+            .await
+            .unwrap();
+
+        let whiterun_pool = runtime.select_economy_circle();
+        assert_eq!(whiterun_pool.len(), 5, "Active spawn-zone pool must cap at 5 NPCs");
+        assert!(whiterun_pool.iter().all(|m| m.location_id == "whiterun"));
+
+        // 4. Run AI Life Loop tick -> verifies radiant banter between top 2 Whiterun NPCs + KG commit.
+        let tick_wr = runtime.run_ai_life_tick(true).await.unwrap();
+        assert!(tick_wr.ran);
+        assert_eq!(tick_wr.economy_circle_npcs.len(), 5);
+        assert!(tick_wr.banter_pair.is_some(), "Whiterun pool must run radiant banter");
+        assert!(tick_wr.banter_lines_count >= 2);
+
+        // 5. Teleport to Riften -> LocationEntered evicts ALL Whiterun NPCs immediately.
+        runtime
+            .process_game_event(GameEvent::LocationEntered {
+                location_id: "riften".into(),
+                game_time_hours: 20.5,
+            })
+            .await
+            .unwrap();
+        assert!(
+            runtime.select_economy_circle().is_empty(),
+            "Teleporting to Riften must evict all stale Whiterun pool slots"
+        );
+
+        // 6. Riften perception arrives -> pool dynamically rebinds exclusively to Riften NPCs.
+        let riften_npcs = vec![
+            make_obs("0x00019DF3", "Brynjolf", "riften", 4.0, 20.6),
+            make_obs("0x00019DFD", "Brand-Shei", "riften", 6.0, 20.6),
+            make_obs("0x00019E0A", "Madesi", "riften", 8.0, 20.6),
+        ];
+        runtime
+            .process_game_event(GameEvent::PerceptionSnapshot {
+                game_time_hours: 20.6,
+                location_id: "riften".into(),
+                is_interior: false,
+                observations: riften_npcs,
+            })
+            .await
+            .unwrap();
+
+        let riften_pool = runtime.select_economy_circle();
+        assert_eq!(riften_pool.len(), 3);
+        assert!(
+            riften_pool.iter().all(|m| m.location_id == "riften"),
+            "No Whiterun NPCs may remain in the active pool after teleporting to Riften"
+        );
+
+        // 7. In-game menu banter interval update works (SetBanterInterval -> ShowNotification + ShowAiCostMenu).
+        let set_cmds = runtime
+            .process_game_event(GameEvent::SetBanterInterval { seconds: 120 })
+            .await
+            .unwrap();
+        assert!(matches!(set_cmds[0], GameCommand::ShowNotification { ref text } if text.contains("120s")));
+        let menu_cmds = runtime
+            .process_game_event(GameEvent::RequestAiCostMenu)
+            .await
+            .unwrap();
+        assert!(matches!(
+            menu_cmds[0],
+            GameCommand::ShowAiCostMenu { banter_cooldown_secs: 120, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn m15_1_real_time_rumor_clock_and_high_signal_hud() {
+        let runtime = build_runtime();
+        let mut rx = runtime.outbound_cmd_tx.subscribe();
+
+        // 1. Arm AI Life Loop via SessionLoad at real calendar time 31.0h.
+        runtime
+            .process_game_event(GameEvent::SessionLoad {
+                save_name: "Whiterun_M15_Test".into(),
+                commit_id: String::new(),
+            })
+            .await
+            .unwrap();
+        runtime
+            .process_game_event(GameEvent::LocationEntered {
+                location_id: "whiterun".into(),
+                game_time_hours: 31.0,
+            })
+            .await
+            .unwrap();
+        let head0 = runtime.ensure_head(31.0).await.unwrap();
+
+        // 2. Inject a Rorikstead event at t=31.0h (whiterun <-> rorikstead is 14 in-game hours).
+        let rorik_ev = domain::WorldEvent {
+            id: "ev_rorikstead_raid_m15".into(),
+            event_kind: "monster_raid".into(),
+            location_id: "rorikstead".into(),
+            summary: "Trolls raided Rorikstead farms".into(),
+            game_time: 31.0,
+            propagation_radius: domain::PropagationRadius::MaxHops(2),
+            perception_radius_meters: 30.0,
+            perception_channel: domain::PerceptionChannel::Sight,
+            witnesses: vec!["0x00019DF3".into()],
+            actor_id: "world_sim".into(),
+            significance: 0.9,
+            reputation_delta: 0.0,
+            involved_factions: vec![],
+        };
+        runtime
+            .orchestrator
+            .record_world_event(&head0, rorik_ev)
+            .await
+            .unwrap();
+
+        // 3. Run 5 consecutive AI Life ticks -> current_game_time MUST remain 31.0h and
+        //    ZERO rumor grants may reach whiterun prematurely (origin rorikstead may know at t=0)!
+        for _ in 0..5 {
+            let tick = runtime.run_ai_life_tick(false).await.unwrap();
+            assert!(tick.ran);
+            assert!(
+                (runtime.current_game_time() - 31.0).abs() < 1e-6,
+                "run_ai_life_tick must NEVER artificially fast-forward current_game_time"
+            );
+            let cur_head = runtime.kg.head().await.unwrap().unwrap();
+            let full = runtime.kg.query_full(&cur_head).await.unwrap();
+            let whiterun_knows = full.grants.iter().any(|g| {
+                g.node_id == "ev_rorikstead_raid_m15"
+                    && g.scope == domain::AclScope::Location("whiterun".into())
+            });
+            assert!(
+                !whiterun_knows,
+                "14h Rorikstead rumor must NOT reach Whiterun at t=31.0h"
+            );
+        }
+
+        // 4. Advance real Skyrim calendar time by +15 in-game hours (31.0h -> 46.0h) via
+        //    an actual game event, then tick -> NOW the 14h rumor arrives in Whiterun!
+        runtime
+            .process_game_event(GameEvent::LocationEntered {
+                location_id: "whiterun".into(),
+                game_time_hours: 46.0,
+            })
+            .await
+            .unwrap();
+        let tick_after = runtime.run_ai_life_tick(false).await.unwrap();
+        assert!(tick_after.ran);
+        let after_head = runtime.kg.head().await.unwrap().unwrap();
+        let full_after = runtime.kg.query_full(&after_head).await.unwrap();
+        let whiterun_knows_after = full_after.grants.iter().any(|g| {
+            g.node_id == "ev_rorikstead_raid_m15"
+                && g.scope == domain::AclScope::Location("whiterun".into())
+        });
+        assert!(
+            whiterun_knows_after,
+            "After 15 real in-game hours (46.0h >= 31.0h + 14.0h), Rorikstead rumor must reach Whiterun"
+        );
+
+        // Drain earlier commands before testing HUD signal filtering.
+        while rx.try_recv().is_ok() {}
+
+        // 5. High-Signal HUD filtering + unfiltered SSE/Journal stream check:
+        //    routine saw/heard -> NOT pushed to Skyrim WS, STILL recorded in journal/SSE;
+        //    high-signal death/world/consequence/memory/relationship -> pushed to Skyrim WS + journal/SSE!
+        assert!(!SidecarRuntime::is_high_signal_hud_category("saw"));
+        assert!(!SidecarRuntime::is_high_signal_hud_category("heard"));
+        assert!(SidecarRuntime::is_high_signal_hud_category("death"));
+        assert!(SidecarRuntime::is_high_signal_hud_category("world"));
+        assert!(SidecarRuntime::is_high_signal_hud_category("consequence"));
+        assert!(SidecarRuntime::is_high_signal_hud_category("memory"));
+        assert!(SidecarRuntime::is_high_signal_hud_category("relationship"));
+
+        runtime
+            .push_overlay_event("saw", "Amren", "saw Player (3.0m)", "det=50", 46.0)
+            .await;
+        runtime
+            .push_overlay_event("heard", "Amren", "heard player nearby", "", 46.0)
+            .await;
+        runtime
+            .push_overlay_event("death", "Whiterun", "Bandit slain", "witnesses=1", 46.0)
+            .await;
+        runtime
+            .push_overlay_event("memory", "Ralof", "Ralof will remember that you insulted him.", "kg", 46.0)
+            .await;
+        runtime
+            .push_overlay_event("relationship", "Ralof", "Ralof's opinion of you worsened (-6)", "delta=-6.0", 46.0)
+            .await;
+
+        let mut ws_cats = Vec::new();
+        while let Ok(env) = rx.try_recv() {
+            if let GameCommand::DebugOverlayEvent { category, .. } = env.body {
+                ws_cats.push(category);
+            }
+        }
+        assert_eq!(
+            ws_cats,
+            vec!["death", "memory", "relationship"],
+            "Only high-signal categories may be routed to Skyrim native HUD"
+        );
+
+        let journal_entries = runtime.journal.lock().unwrap().clone();
+        assert!(
+            journal_entries.iter().any(|e| e.kind == "overlay_saw"),
+            "Routine saw event MUST still stream to unfiltered journal/SSE for Android app"
+        );
+        assert!(
+            journal_entries.iter().any(|e| e.kind == "overlay_heard"),
+            "Routine heard event MUST still stream to unfiltered journal/SSE for Android app"
+        );
+        assert!(
+            journal_entries.iter().any(|e| e.kind == "overlay_memory"),
+            "Telltale memory notice MUST appear in journal/SSE"
+        );
+        assert!(
+            journal_entries.iter().any(|e| e.kind == "overlay_relationship"),
+            "Relationship shift notice MUST appear in journal/SSE"
+        );
+    }
+
+    #[tokio::test]
+    async fn m15_2_world_consequence_courier_and_custom_item() {
+        let runtime = build_runtime();
+        let mut rx = runtime.outbound_cmd_tx.subscribe();
+
+        runtime
+            .process_game_event(GameEvent::SessionLoad {
+                save_name: "Whiterun_M15_2_Test".into(),
+                commit_id: String::new(),
+            })
+            .await
+            .unwrap();
+        while rx.try_recv().is_ok() {}
+
+        let plan = runtime
+            .trigger_world_consequence(Some("legendary_blade_forged"), Some("player"))
+            .await
+            .unwrap();
+        assert_eq!(plan.template_id, "legendary_blade_forged");
+        assert!(plan.courier_contract.is_some());
+        assert!(plan.custom_item.is_some());
+
+        let mut saw_courier = false;
+        let mut saw_custom_item = false;
+        let mut saw_consequence_hud = false;
+        while let Ok(env) = rx.try_recv() {
+            match env.body {
+                GameCommand::SpawnCourierNote { title, .. } => {
+                    assert!(title.contains("Frostbite Blade"));
+                    saw_courier = true;
+                }
+                GameCommand::SpawnCustomItem {
+                    base_form_id,
+                    custom_name,
+                    temper_health_mult,
+                    target_actor_id,
+                    ..
+                } => {
+                    assert_eq!(base_form_id, "0x0009F25D");
+                    assert!(custom_name.contains("Frostbite Blade"));
+                    assert!(temper_health_mult > 1.5);
+                    assert_eq!(target_actor_id.as_deref(), Some("player"));
+                    saw_custom_item = true;
+                }
+                GameCommand::DebugOverlayEvent { category, .. } if category == "consequence" => {
+                    saw_consequence_hud = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_courier, "must dispatch SpawnCourierNote");
+        assert!(saw_custom_item, "must dispatch SpawnCustomItem");
+        assert!(saw_consequence_hud, "must emit high-signal [CONSEQUENCE] HUD event");
+        assert_eq!(runtime.recent_consequences().len(), 1);
     }
 }

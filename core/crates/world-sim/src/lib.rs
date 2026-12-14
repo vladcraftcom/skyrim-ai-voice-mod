@@ -6,6 +6,22 @@
 //! all game flavor lives in pluggable `WorldSimCatalog` definitions (`catalogs.rs`).
 
 pub mod catalogs;
+pub mod consequence;
+
+pub use consequence::{
+    skyrim_consequence_catalog, stalker2_consequence_catalog, CourierContractSpec,
+    CustomItemSpawnSpec, WorldConsequenceCatalog, WorldConsequenceOrchestrator,
+    WorldConsequencePlan, WorldConsequenceTemplate,
+};
+
+/// Returns the default `WorldConsequenceCatalog` matching `game_id` (`"skyrim"` or `"stalker2"`).
+pub fn consequence_catalog_for_game(game_id: &str) -> WorldConsequenceCatalog {
+    if game_id.eq_ignore_ascii_case("stalker2") {
+        stalker2_consequence_catalog()
+    } else {
+        skyrim_consequence_catalog()
+    }
+}
 
 use domain::error::DomainResult;
 use domain::model::{
@@ -683,5 +699,44 @@ mod tests {
 
         let events = kg.list_world_events(&head).await.expect("list Zone events");
         assert_eq!(events.len(), 15);
+    }
+
+    #[test]
+    fn m15_2_skyrim_consequence_orchestrator_produces_courier_and_custom_blade() {
+        let pack = load_skyrim_world_pack();
+        let orch = WorldConsequenceOrchestrator::new(skyrim_consequence_catalog());
+        let plan = orch
+            .evaluate_by_template_id(Some("legendary_blade_forged"), &pack, 14.5)
+            .expect("legendary blade plan");
+        assert_eq!(plan.game_id, "skyrim");
+        assert_eq!(plan.template_id, "legendary_blade_forged");
+        let courier = plan.courier_contract.as_ref().expect("courier contract");
+        assert!(courier.title.contains("Frostbite Blade"));
+        assert!(courier.reward_gold >= 600);
+        let item = plan.custom_item.as_ref().expect("custom legendary item");
+        assert_eq!(item.base_form_id, "0x0009F25D");
+        assert!(item.custom_name.contains("Frostbite Blade"));
+        assert!(item.temper_health_mult > 1.5);
+        let deltas = orch.to_kg_deltas(&plan);
+        assert!(deltas.len() >= 2, "must emit aftermath node + location ACL grant");
+    }
+
+    #[test]
+    fn m15_2_stalker2_consequence_orchestrator_zero_skyrim_leaks() {
+        let zone_pack = sample_stalker2_world_pack();
+        let orch = WorldConsequenceOrchestrator::new(consequence_catalog_for_game(&zone_pack.game_id));
+        let plan = orch
+            .evaluate_by_template_id(Some("zone_artifact_surfaced"), &zone_pack, 9.0)
+            .expect("stalker2 zone artifact plan");
+        assert_eq!(plan.game_id, "stalker2");
+        let serialized = serde_json::to_string(&plan).unwrap().to_ascii_lowercase();
+        for forbidden in ["skyrim", "whiterun", "riverwood", "septim", "jarl", "dragon"] {
+            assert!(
+                !serialized.contains(forbidden),
+                "Skyrim word '{forbidden}' leaked into STALKER 2 consequence plan: {serialized}"
+            );
+        }
+        assert!(plan.courier_contract.as_ref().unwrap().sender.contains("PDA"));
+        assert!(plan.custom_item.as_ref().unwrap().custom_name.contains("Soul-Shard"));
     }
 }

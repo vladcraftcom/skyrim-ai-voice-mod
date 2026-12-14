@@ -193,6 +193,8 @@ pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
         .route("/api/life-loop/config", post(life_loop_config_handler))
         .route("/api/life-loop/tick", post(life_loop_tick_handler))
         .route("/api/world-sim/tick", post(world_sim_tick_handler))
+        .route("/api/world-sim/consequence", post(world_sim_consequence_handler))
+        .route("/api/world-sim/consequences", get(world_sim_consequences_list_handler))
         .with_state(runtime)
 }
 
@@ -231,6 +233,58 @@ async fn world_sim_tick_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl I
         )
             .into_response(),
     }
+}
+
+#[derive(Deserialize, Default)]
+pub struct WorldConsequenceRequest {
+    #[serde(default)]
+    pub template_id: Option<String>,
+    #[serde(default)]
+    pub target_actor_id: Option<String>,
+}
+
+/// M15-2 (journal#311): Trigger a cascading `WorldConsequencePlan` (KG aftermath + Courier + Custom Item).
+async fn world_sim_consequence_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    payload: Option<Json<WorldConsequenceRequest>>,
+) -> impl IntoResponse {
+    let req = payload.map(|j| j.0).unwrap_or_default();
+    match rt
+        .trigger_world_consequence(
+            req.template_id.as_deref(),
+            req.target_actor_id.as_deref(),
+        )
+        .await
+    {
+        Ok(plan) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ok",
+                "plan": plan,
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// M15-2: Lists recent `WorldConsequencePlan`s (newest first) for Web Dashboard & Android Companion App.
+async fn world_sim_consequences_list_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+) -> impl IntoResponse {
+    let plans = rt.recent_consequences();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "count": plans.len(),
+            "consequences": plans,
+        })),
+    )
+        .into_response()
 }
 
 async fn life_loop_config_handler(

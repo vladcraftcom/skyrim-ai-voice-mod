@@ -141,6 +141,11 @@ pub enum GameEvent {
     },
     /// Player requested to open the native in-game AI Cost Control & Model Selector menu (journal#153).
     RequestAiCostMenu,
+    /// Player updated autonomous radiant NPC-to-NPC banter cadence from the in-game menu (M14-1, journal#300).
+    /// `seconds == 0` disables autonomous banter; otherwise sets cooldown in seconds (e.g. 30, 60, 120).
+    SetBanterInterval {
+        seconds: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -264,6 +269,9 @@ pub enum GameCommand {
         total_tokens: u64,
         estimated_usd: f64,
         calls_count: u64,
+        /// Current radiant banter cadence in seconds (`0` = disabled; M14-1).
+        #[serde(default = "default_banter_cooldown")]
+        banter_cooldown_secs: u64,
     },
     /// Unaddressed ambient self-talk / spoken thought into the world (not directed at player or a specific listener, journal#187).
     NpcSpeakAmbient {
@@ -291,6 +299,73 @@ pub enum GameCommand {
         #[serde(default)]
         game_time_hours: f64,
     },
+    /// Autonomous Dev Router: teleports the player to a named Skyrim settlement / cell (M14-1, journal#300).
+    TeleportToLocation {
+        request_id: String,
+        location_id: String,
+    },
+    /// Autonomous Dev Router: moves an existing NPC directly in front of the player (M14-1, journal#300).
+    MoveNpcToPlayer {
+        request_id: String,
+        npc_id: EntityId,
+        #[serde(default = "default_move_distance")]
+        distance_meters: f32,
+    },
+    /// Autonomous Dev Router: toggles player God Mode (`tgm`) for safe live E2E combat testing (M14-1, journal#300).
+    SetGodMode {
+        request_id: String,
+        enabled: bool,
+    },
+    /// Autonomous Dev Router: programmatically sets player weapon-drawn and sneaking states (M14-1, journal#300).
+    SetPlayerState {
+        request_id: String,
+        #[serde(default)]
+        weapon_drawn: Option<bool>,
+        #[serde(default)]
+        sneaking: Option<bool>,
+    },
+    /// Autonomous Dev Router: deals controlled damage or kills a target NPC on the main thread so organic
+    /// `TESHitEvent` / `TESDeathEvent` + `WitnessResolver` fire in-engine (M14-1, journal#300).
+    SimulateAttackNpc {
+        request_id: String,
+        target_id: EntityId,
+        #[serde(default)]
+        kill: bool,
+    },
+    /// Autonomous Dev Router: queries live player cell/location, coordinates, states, and nearby NPCs via `CommandAck` (M14-1).
+    QueryGameState {
+        request_id: String,
+    },
+    /// M15-2 (journal#311): Runtime-instantiated custom legendary item with custom display name & boosted temper/stats.
+    SpawnCustomItem {
+        request_id: String,
+        item_id: String,
+        base_form_id: String,
+        custom_name: String,
+        #[serde(default)]
+        lore_description: String,
+        #[serde(default = "default_temper_mult")]
+        temper_health_mult: f32,
+        #[serde(default)]
+        value_bonus: i32,
+        /// Target NPC FormID hex or "player"; if None, spawns near `near_actor_id`.
+        #[serde(default)]
+        target_actor_id: Option<String>,
+        #[serde(default = "default_player_anchor")]
+        near_actor_id: String,
+    },
+}
+
+fn default_temper_mult() -> f32 {
+    1.5
+}
+
+fn default_banter_cooldown() -> u64 {
+    60
+}
+
+fn default_move_distance() -> f32 {
+    3.0
 }
 
 fn default_spatial_3d() -> bool {

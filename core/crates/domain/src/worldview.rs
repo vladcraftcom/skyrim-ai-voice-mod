@@ -37,6 +37,10 @@ pub struct WorldviewOpinion {
     pub sentiment: String,
     #[serde(default)]
     pub spoken_thought: Option<String>,
+    /// Optional LLM-generated Telltale-style HUD notice if this event shaped the NPC's memory
+    /// of the player or world (journal#319).
+    #[serde(default)]
+    pub hud_memory_notice: Option<String>,
     pub game_time: f64,
 }
 
@@ -99,7 +103,8 @@ pub fn build_worldview_synthesis_prompt(npc: &NpcProfile, event: &GraphNode) -> 
         "Respond ONLY with compact JSON: ",
         "{\"stance\":\"<1-2 sentence private opinion in third or first person>\",",
         "\"sentiment\":\"positive|negative|mixed|uneasy\",",
-        "\"spoken_thought\":\"<optional short 1-sentence unaddressed remark muttered aloud to yourself, or null if silent>\"}. ",
+        "\"spoken_thought\":\"<optional short 1-sentence unaddressed remark muttered aloud to yourself, or null if silent>\",",
+        "\"hud_memory_notice\":\"<optional short 1-sentence Telltale-style HUD notice if this changes how you view the player, e.g. 'Ralof will remember that you stood up for Riverwood.' or null>\"}. ",
         "No markdown fences, no asterisks, no stage directions. ",
         "If spoken_thought is provided, it must NOT address the player — it is a natural thought muttered aloud into the world."
     )
@@ -127,6 +132,7 @@ struct RawWorldviewJson {
     stance: Option<String>,
     sentiment: Option<String>,
     spoken_thought: Option<String>,
+    hud_memory_notice: Option<String>,
 }
 
 /// Parses an LLM reply into a `WorldviewOpinion`, falling back to `RuleBasedWorldviewSynthesizer`
@@ -156,12 +162,17 @@ pub fn parse_worldview_llm_output(
             .spoken_thought
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"));
+        let hud_memory_notice = parsed
+            .hud_memory_notice
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"));
         return WorldviewOpinion {
             event_id: event.id.clone(),
             npc_id: npc.id.clone(),
             stance_summary: stance,
             sentiment,
             spoken_thought,
+            hud_memory_notice,
             game_time,
         };
     }
@@ -258,6 +269,7 @@ impl RuleBasedWorldviewSynthesizer {
             stance_summary,
             sentiment,
             spoken_thought,
+            hud_memory_notice: None,
             game_time,
         }
     }
@@ -280,6 +292,12 @@ pub fn worldview_opinion_to_deltas(opinion: &WorldviewOpinion) -> Vec<GraphDelta
         metadata.insert(
             "spoken_thought".into(),
             serde_json::Value::String(thought.clone()),
+        );
+    }
+    if let Some(ref notice) = opinion.hud_memory_notice {
+        metadata.insert(
+            "hud_memory_notice".into(),
+            serde_json::Value::String(notice.clone()),
         );
     }
 

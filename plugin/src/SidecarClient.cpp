@@ -301,6 +301,13 @@ void SidecarClient::SendRequestAiCostMenu() {
     EnqueueJson(oss.str());
 }
 
+void SidecarClient::SendSetBanterInterval(uint64_t seconds) {
+    std::ostringstream oss;
+    oss << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":0.0,\"body\":{"
+        << "\"type\":\"set_banter_interval\",\"payload\":{\"seconds\":" << seconds << "}}}";
+    EnqueueJson(oss.str());
+}
+
 void SidecarClient::SendCrimeDetected(const std::string& actorId, const std::string& crimeKind, const std::string& locationId, double gameTimeHours, const std::vector<std::string>& witnesses, float reputationDelta) {
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(2)
@@ -392,9 +399,13 @@ void SidecarClient::HandleInboundMessage(const std::string& json) {
                 line = line.substr(0, 157) + "...";
             }
             WriteSidecarLog("[HUD] " + line);
-            // Triggers already arrive via show_notification and banter via npc_speak;
-            // skip duplicate HUD emission for those two while still logging to console.
-            const std::string hudMsg = (cat == "trigger" || cat == "banter") ? "" : line;
+            // M15-1 (journal#308, journal#318, journal#319): High-signal-only native Skyrim top-left HUD.
+            // Routine saw/heard/life/rumor events stay in console/log and stream 100% unfiltered to
+            // SSE / Companion Android App, never clogging Skyrim's slow native ShowHUDMessage queue.
+            const bool isHighSignalHud = (cat == "death" || cat == "assault" || cat == "crime" ||
+                cat == "world" || cat == "consequence" || cat == "courier" ||
+                cat == "worldview" || cat == "ambient" || cat == "relationship" || cat == "memory");
+            const std::string hudMsg = isHighSignalHud ? line : "";
             PostToMainThreadConsoleAndHud("SkyrimAIVoiceMod " + line, hudMsg);
         }
         return;

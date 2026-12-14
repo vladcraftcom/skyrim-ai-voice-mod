@@ -1783,6 +1783,7 @@ mod tests {
                 subject_id: Some("player".into()),
                 importance: 0.85,
                 requested_scopes: vec![AclScope::Global],
+                hud_memory_notice: None,
             },
             domain::MemoryProposal::GossipCandidate {
                 summary: "Ralof says the player is loyal to Riverwood.".into(),

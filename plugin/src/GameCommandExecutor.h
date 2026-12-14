@@ -26,4 +26,11 @@ private:
     void ExecuteLookAt(const std::string& json);
     void ExecuteShowAiCostMenu(const std::string& json);
     void ExecuteNpcSpeakAmbient(const std::string& json);
+    void ExecuteTeleportToLocation(const std::string& json);
+    void ExecuteMoveNpcToPlayer(const std::string& json);
+    void ExecuteSetGodMode(const std::string& json);
+    void ExecuteSetPlayerState(const std::string& json);
+    void ExecuteSimulateAttackNpc(const std::string& json);
+    void ExecuteQueryGameState(const std::string& json);
+    void ExecuteSpawnCustomItem(const std::string& json);
 };

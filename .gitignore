@@ -57,3 +57,8 @@ plugin/build/
 # Secrets & local environment config
 .env
 .env.*
+
+# Android build artifacts & local logs
+mobile/android/app/build/
+sidecar_live.log
+.harness/proofs/

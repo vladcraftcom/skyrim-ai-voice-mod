@@ -1,12 +1,18 @@
 #include "DialogueListener.h"
+#include "AudioDeviceManager.h"
 #include "SidecarClient.h"
 #include "WitnessResolver.h"
 #include "SKSE/API.h"
 #include "SKSE/Logger.h"
 #include "RE/C/Calendar.h"
 #include "RE/M/MenuTopicManager.h"
+#include "RE/S/SendHUDMessage.h"
 #include "RE/T/TESActivateEvent.h"
 #include "RE/S/ScriptEventSourceHolder.h"
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <chrono>
+#include <thread>
 #include <sstream>
 #include <iomanip>
 #include <fstream>
@@ -50,6 +56,14 @@ RE::BSEventNotifyControl DialogueListener::ProcessEvent(
     // Проверяем открытие DialogueMenu
     if (event->menuName == RE::DialogueMenu::MENU_NAME && event->opening) {
         WriteDebugFile("DialogueListener: DialogueMenu opened");
+        inDialogue_.store(true);
+        StartMicHotkeyWatcher();
+
+        auto dev = AudioDeviceManager::GetSingleton()->GetDefaultInputDevice();
+        std::string devName = dev.deviceName.empty() ? "No Mic Detected" : dev.deviceName;
+        std::string hint = std::string("[AI Mic: ") + (micArmed_.load() ? "ON" : "OFF") +
+                           " | Press V to toggle (" + devName + ")]";
+        RE::SendHUDMessage::ShowHUDMessage(hint.c_str());
         
         auto* player = RE::PlayerCharacter::GetSingleton();
         if (!player) {
@@ -91,11 +105,50 @@ RE::BSEventNotifyControl DialogueListener::ProcessEvent(
             SKSE::log::warn("Speaker is not an Actor");
         }
     } else if (event->menuName == RE::DialogueMenu::MENU_NAME && !event->opening) {
-        WriteDebugFile("DialogueListener: DialogueMenu closed");
+        inDialogue_.store(false);
+        micArmed_.store(false);
+        WriteDebugFile("DialogueListener: DialogueMenu closed (mic disarmed)");
         SKSE::log::info("DialogueMenu closed");
     }
     
     return RE::BSEventNotifyControl::kContinue;
+}
+
+void DialogueListener::ToggleDialogueMic() {
+    const bool nowOn = !micArmed_.load();
+    micArmed_.store(nowOn);
+    auto dev = AudioDeviceManager::GetSingleton()->GetDefaultInputDevice();
+    std::string devName = dev.deviceName.empty() ? "No Mic Detected" : dev.deviceName;
+    std::string msg = nowOn
+        ? ("[AI Mic: ON — " + devName + " (STT capture hook ready)]")
+        : "[AI Mic: OFF]";
+    WriteDebugFile("DialogueListener: " + msg);
+    if (auto* tasks = SKSE::GetTaskInterface()) {
+        tasks->AddTask([msg]() {
+            RE::SendHUDMessage::ShowHUDMessage(msg.c_str());
+        });
+    }
+}
+
+void DialogueListener::StartMicHotkeyWatcher() {
+    if (watcherStarted_.exchange(true)) {
+        return;
+    }
+    std::thread([this]() {
+        bool prevDown = false;
+        while (true) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            if (!inDialogue_.load()) {
+                prevDown = false;
+                continue;
+            }
+            const bool down = (GetAsyncKeyState('V') & 0x8000) != 0;
+            if (down && !prevDown) {
+                ToggleDialogueMic();
+            }
+            prevDown = down;
+        }
+    }).detach();
 }
 
 RE::BSEventNotifyControl DialogueListener::ProcessEvent(

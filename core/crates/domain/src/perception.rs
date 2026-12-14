@@ -217,6 +217,20 @@ impl LivePerceptionStore {
         }
     }
 
+    /// Evicts all live observations whose `location_id` does not match `active_location_id` (M14-1).
+    /// Ensures teleporting from Whiterun to Riften immediately releases all Whiterun agent pool slots.
+    pub fn evict_outside_location(&self, active_location_id: &str) -> usize {
+        if active_location_id.trim().is_empty() {
+            return 0;
+        }
+        let Ok(mut map) = self.entries.write() else {
+            return 0;
+        };
+        let before = map.len();
+        map.retain(|_, obs| obs.location_id.eq_ignore_ascii_case(active_location_id));
+        before.saturating_sub(map.len())
+    }
+
     /// Clears all volatile awareness (e.g., on `SessionLoad` or `SessionNewGame`).
     pub fn clear(&self) {
         if let Ok(mut map) = self.entries.write() {

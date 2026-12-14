@@ -23,8 +23,8 @@ pub use dialogue_fsm::{DialoguePhase, DialogueSessionState, DialogueStateMachine
 pub use error::{DomainError, DomainResult};
 pub use escalation::{ReputationEscalationConfig, ReputationEscalationEngine};
 pub use memory::{
-    GatekeeperOutcome, MAX_TURN_RELATIONSHIP_DELTA, MemoryExtractionInput, MemoryExtractorPort,
-    MemoryGatekeeper, MemoryProposal, RuleBasedMemoryExtractor,
+    GatekeeperOutcome, LlmMemoryExtractor, MAX_TURN_RELATIONSHIP_DELTA, MemoryExtractionInput,
+    MemoryExtractorPort, MemoryGatekeeper, MemoryProposal, RuleBasedMemoryExtractor,
 };
 pub use model::*;
 pub use orchestrator::{
@@ -1195,6 +1195,7 @@ mod tests {
                 AclScope::Faction("stormcloaks".into()),
                 AclScope::Npc("brynjolf".into()), // NOT a physical witness!
             ],
+            hud_memory_notice: None,
         });
         proposals.push(MemoryProposal::RelationshipShift {
             delta: 99.0,
@@ -1207,6 +1208,7 @@ mod tests {
             subject_id: Some("player".into()),
             importance: 0.8,
             requested_scopes: vec![],
+            hud_memory_notice: None,
         });
 
         let existing = HashSet::new();

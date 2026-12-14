@@ -1245,6 +1245,88 @@ impl AgentOrchestrator {
             )
         };
 
+        // M14-1 (journal#300): Ground radiant NPC-to-NPC banter in each NPC's own per-NPC ACL
+        // Knowledge Graph, directed relationship edge toward their partner, and worldview opinions.
+        let rel_a_to_b = self
+            .kg
+            .get_relationship(commit_id, npc_a_id, npc_b_id)
+            .await
+            .ok();
+        let rel_b_to_a = self
+            .kg
+            .get_relationship(commit_id, npc_b_id, npc_a_id)
+            .await
+            .ok();
+        let build_banter_context =
+            |view: &SubgraphView,
+             partner_name: &str,
+             rel: Option<&crate::model::RelationshipEdge>|
+             -> String {
+                let mut lines = Vec::new();
+                if let Some(edge) = rel {
+                    let reasons = if edge.reasons.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " (reasons: {})",
+                            edge.reasons
+                                .iter()
+                                .rev()
+                                .take(2)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        )
+                    };
+                    lines.push(format!(
+                        "- Relationship with {partner_name}: {} (score {:.0}){reasons}",
+                        edge.tier.as_str(),
+                        edge.score
+                    ));
+                }
+                let opinions: Vec<&str> = view
+                    .nodes
+                    .iter()
+                    .filter(|n| {
+                        n.kind == NodeKind::PersonalFact
+                            && n.metadata
+                                .get("kind")
+                                .and_then(|v| v.as_str())
+                                == Some("worldview_opinion")
+                    })
+                    .rev()
+                    .take(3)
+                    .map(|n| n.summary.as_str())
+                    .collect();
+                if !opinions.is_empty() {
+                    lines.push(format!(
+                        "- Your worldview opinions: {}",
+                        opinions.join(" | ")
+                    ));
+                }
+                let recent_events: Vec<&str> = view
+                    .nodes
+                    .iter()
+                    .filter(|n| n.kind == NodeKind::Event)
+                    .rev()
+                    .take(3)
+                    .map(|n| n.summary.as_str())
+                    .collect();
+                if !recent_events.is_empty() {
+                    lines.push(format!(
+                        "- Recent world events you know: {}",
+                        recent_events.join(" | ")
+                    ));
+                }
+                if lines.is_empty() {
+                    String::new()
+                } else {
+                    format!("[RADIANT BANTER KG CONTEXT]\n{}", lines.join("\n"))
+                }
+            };
+        let aug_a = build_banter_context(&view_a, &npc_b.name, rel_a_to_b.as_ref());
+        let aug_b = build_banter_context(&view_b, &npc_a.name, rel_b_to_a.as_ref());
+
         // Turn 1: NPC A speaks to NPC B
         let resp_a = self
             .invoke_llm(
@@ -1254,13 +1336,13 @@ impl AgentOrchestrator {
                     scene: scene.clone(),
                     user_message: gossip_prompt,
                     system_directives: format!(
-                        "Short 1-2 sentence radiant banter with {} in {}.",
+                        "Short 1-2 sentence radiant banter with {} in {}. Reflect your relationship, worldview opinions, and known world events naturally.",
                         npc_b.name, location_id
                     ),
                     available_tools: vec![],
                     vision_context: None,
                     turn_messages: vec![],
-                    state_augmentation: String::new(),
+                    state_augmentation: aug_a,
                     rendered_system_prompt: None,
                 },
                 &npc_a.id,
@@ -1276,13 +1358,13 @@ impl AgentOrchestrator {
                     scene: scene.clone(),
                     user_message: format!("{} says: \"{}\"", npc_a.name, resp_a.reply_text),
                     system_directives: format!(
-                        "Short 1-2 sentence radiant banter reply to {} in {}.",
+                        "Short 1-2 sentence radiant banter reply to {} in {}. Reflect your relationship, worldview opinions, and known world events naturally.",
                         npc_a.name, location_id
                     ),
                     available_tools: vec![],
                     vision_context: None,
                     turn_messages: vec![],
-                    state_augmentation: String::new(),
+                    state_augmentation: aug_b,
                     rendered_system_prompt: None,
                 },
                 &npc_b.id,

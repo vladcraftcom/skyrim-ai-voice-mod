@@ -8,7 +8,7 @@ use adapter_transport_ws::{
 use adapter_tts::ProfileStubTtsAdapter;
 use domain::{
     AgentOrchestrator, DebugCallbackPort, GraphDistancePropagator, KnowledgeGraphPort, LLMPort,
-    RuleBasedMemoryExtractor, WorldPack,
+    LlmMemoryExtractor, WorldPack,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -118,11 +118,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             world_pack.clone(),
             kg.clone(),
             Arc::new(GraphDistancePropagator),
-            llm,
+            llm.clone(),
             Arc::new(ProfileStubTtsAdapter),
             mcp,
         )
-        .with_memory_extractor(Arc::new(RuleBasedMemoryExtractor))
+        .with_memory_extractor(Arc::new(LlmMemoryExtractor::new(llm)))
         .with_debug_callback(debug_cb.clone()),
     );
 

@@ -1,11 +1,13 @@
 use crate::error::DomainResult;
 use crate::model::{
-    AclGrant, AclScope, EntityId, GraphDelta, GraphNode, NodeKind, RelationshipDelta, SceneContext,
+    AclGrant, AclScope, EntityId, GraphDelta, GraphNode, NodeKind, NpcProfile, RelationshipDelta,
+    SceneContext, SubgraphView,
 };
-use crate::ports::DebugCallbackPort;
+use crate::ports::{DebugCallbackPort, LLMPort, LlmRequest};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// Hard per-turn relationship delta clamp enforced by `MemoryGatekeeper` (P-4 / journal#64).
@@ -28,6 +30,10 @@ pub enum MemoryProposal {
         /// outside `Npc(speaker_id)` and `Npc(physical_witness)`.
         #[serde(default)]
         requested_scopes: Vec<AclScope>,
+        /// Optional concise Telltale-style HUD notice generated on the fly by AI
+        /// (e.g. `"Ralof will remember that you insulted his honor."`, journal#319).
+        #[serde(default)]
+        hud_memory_notice: Option<String>,
     },
     /// Personal relationship drift toward the player, clamped to `[-10.0, +10.0]` by Gatekeeper.
     RelationshipShift {
@@ -95,6 +101,7 @@ impl MemoryExtractorPort for RuleBasedMemoryExtractor {
                 subject_id: Some("player".into()),
                 importance: 0.85,
                 requested_scopes: vec![],
+                hud_memory_notice: Some(format!("{} will remember your promise.", input.npc_name)),
             });
             proposals.push(MemoryProposal::RelationshipShift {
                 delta: 4.0,
@@ -123,6 +130,7 @@ impl MemoryExtractorPort for RuleBasedMemoryExtractor {
                 subject_id: Some("player".into()),
                 importance: 0.8,
                 requested_scopes: vec![],
+                hud_memory_notice: Some(format!("{} will keep your secret in mind.", input.npc_name)),
             });
             proposals.push(MemoryProposal::GossipCandidate {
                 summary: format!(
@@ -165,6 +173,10 @@ impl MemoryExtractorPort for RuleBasedMemoryExtractor {
                 subject_id: Some("player".into()),
                 importance: 0.75,
                 requested_scopes: vec![],
+                hud_memory_notice: Some(format!(
+                    "{} will remember that you threatened or insulted them.",
+                    input.npc_name
+                )),
             });
             proposals.push(MemoryProposal::RelationshipShift {
                 delta: -6.0,
@@ -191,10 +203,188 @@ impl MemoryExtractorPort for RuleBasedMemoryExtractor {
                 subject_id: Some("player".into()),
                 importance: 0.4,
                 requested_scopes: vec![],
+                hud_memory_notice: None,
             });
         }
 
         Ok(proposals)
+    }
+}
+
+/// LLM-powered P-4 Scribe (`MemoryExtractorPort`) that generates on-the-fly custom memories,
+/// relationship shifts, and vivid Telltale-style `hud_memory_notice` lines (journal#319).
+/// Falls back seamlessly to `RuleBasedMemoryExtractor` when running against mock/non-JSON LLMs.
+pub struct LlmMemoryExtractor {
+    llm: Arc<dyn LLMPort>,
+}
+
+impl LlmMemoryExtractor {
+    pub fn new(llm: Arc<dyn LLMPort>) -> Self {
+        Self { llm }
+    }
+}
+
+#[derive(Deserialize)]
+struct RawScribeJson {
+    #[serde(default)]
+    personal_facts: Vec<RawPersonalFact>,
+    #[serde(default)]
+    relationship_shifts: Vec<RawRelationshipShift>,
+    #[serde(default)]
+    gossip_candidates: Vec<RawGossipCandidate>,
+}
+
+#[derive(Deserialize)]
+struct RawPersonalFact {
+    summary: String,
+    #[serde(default)]
+    subject_id: Option<String>,
+    #[serde(default = "default_importance")]
+    importance: f32,
+    #[serde(default)]
+    hud_memory_notice: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawRelationshipShift {
+    delta: f32,
+    reason: String,
+    #[serde(default)]
+    add_trait: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawGossipCandidate {
+    summary: String,
+    #[serde(default)]
+    subject_id: Option<String>,
+    #[serde(default = "default_importance")]
+    importance: f32,
+    #[serde(default = "default_true")]
+    willing_to_share: bool,
+}
+
+#[async_trait]
+impl MemoryExtractorPort for LlmMemoryExtractor {
+    async fn extract(&self, input: &MemoryExtractionInput) -> DomainResult<Vec<MemoryProposal>> {
+        if input.speaker_text.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let system_directives = concat!(
+            "You are a concise RPG Memory Scribe extracting what an NPC remembers from a dialogue exchange. ",
+            "Respond ONLY with compact JSON matching: ",
+            "{\"personal_facts\":[{\"summary\":\"<1-sentence memory stored in NPC KG>\",\"subject_id\":\"player\",\"importance\":0.8,\"hud_memory_notice\":\"<optional short vivid Telltale-style notice like 'Ralof will remember that you insulted his honor.' or null if trivial small talk>\"}],",
+            "\"relationship_shifts\":[{\"delta\":-6.0,\"reason\":\"<short reason>\",\"add_trait\":null}],",
+            "\"gossip_candidates\":[{\"summary\":\"<short rumor NPC might share>\",\"subject_id\":\"player\",\"importance\":0.6,\"willing_to_share\":true}]}. ",
+            "No markdown fences. Set hud_memory_notice ONLY for meaningful choices, threats, insults, promises, kindness, crimes, or revelations — never for mundane greetings. ",
+            "Keep relationship delta within [-10, +10] and omit relationship_shifts if attitude did not change."
+        )
+        .to_string();
+
+        let npc_stub = NpcProfile {
+            id: input.npc_id.clone(),
+            name: input.npc_name.clone(),
+            race: "Unknown".into(),
+            gender: "Unknown".into(),
+            current_location: input.scene.location_id.clone(),
+            factions: vec![],
+            traits: vec![],
+            base_lore: String::new(),
+            player_relationship: 0.0,
+            capabilities: vec![],
+            voice_profile: None,
+            backstory: String::new(),
+            motivations: vec![],
+            values_and_taboos: vec![],
+            speech_style: String::new(),
+            social_links: vec![],
+            knowledge_boundaries: vec![],
+            quest_archetypes: vec![],
+            is_dead: false,
+            birthsign: None,
+        };
+        let req = LlmRequest {
+            npc: npc_stub,
+            knowledge: SubgraphView {
+                commit_id: String::new(),
+                viewed_as_npc: Some(input.npc_id.clone()),
+                npc_profile: None,
+                nodes: vec![],
+                edges: vec![],
+                grants: vec![],
+                reputation: None,
+            },
+            scene: input.scene.clone(),
+            user_message: format!(
+                "NPC: {} @ {}\nPlayer said: \"{}\"\n{} replied: \"{}\"\nExtract memories, relationship shift, and optional custom hud_memory_notice.",
+                input.npc_name,
+                input.scene.location_id,
+                input.speaker_text.trim(),
+                input.npc_name,
+                input.npc_reply.trim(),
+            ),
+            system_directives,
+            available_tools: vec![],
+            vision_context: None,
+            turn_messages: vec![],
+            state_augmentation: String::new(),
+            rendered_system_prompt: None,
+        };
+
+        if let Ok(resp) = self.llm.generate(req).await {
+            let trimmed = resp
+                .reply_text
+                .trim()
+                .trim_start_matches("```json")
+                .trim_start_matches("```")
+                .trim_end_matches("```")
+                .trim();
+            if let Ok(parsed) = serde_json::from_str::<RawScribeJson>(trimmed) {
+                let mut proposals = Vec::new();
+                for pf in parsed.personal_facts {
+                    if pf.summary.trim().is_empty() {
+                        continue;
+                    }
+                    let notice = pf
+                        .hud_memory_notice
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"));
+                    proposals.push(MemoryProposal::PersonalFact {
+                        summary: pf.summary.trim().to_string(),
+                        subject_id: pf.subject_id.or_else(|| Some("player".into())),
+                        importance: pf.importance.clamp(0.0, 1.0),
+                        requested_scopes: vec![],
+                        hud_memory_notice: notice,
+                    });
+                }
+                for rs in parsed.relationship_shifts {
+                    if rs.delta.abs() >= 0.5 && !rs.reason.trim().is_empty() {
+                        proposals.push(MemoryProposal::RelationshipShift {
+                            delta: rs.delta,
+                            reason: rs.reason.trim().to_string(),
+                            add_trait: rs.add_trait.filter(|s| !s.trim().is_empty()),
+                        });
+                    }
+                }
+                for gc in parsed.gossip_candidates {
+                    if gc.summary.trim().is_empty() {
+                        continue;
+                    }
+                    proposals.push(MemoryProposal::GossipCandidate {
+                        summary: gc.summary.trim().to_string(),
+                        subject_id: gc.subject_id.or_else(|| Some("player".into())),
+                        importance: gc.importance.clamp(0.0, 1.0),
+                        willing_to_share: gc.willing_to_share,
+                        requested_scopes: vec![],
+                    });
+                }
+                if !proposals.is_empty() {
+                    return Ok(proposals);
+                }
+            }
+        }
+
+        RuleBasedMemoryExtractor.extract(input).await
     }
 }
 
@@ -206,6 +396,10 @@ pub struct GatekeeperOutcome {
     pub rejected_scopes: usize,
     pub deduplicated_count: usize,
     pub clamped_shifts: usize,
+    /// Accepted Telltale-style HUD memory notices (`"<NPC> will remember that..."`, journal#319).
+    pub hud_notices: Vec<String>,
+    /// Accepted clamped relationship shifts `(clamped_delta, reason)` for HUD notification (journal#318).
+    pub relationship_shifts: Vec<(f32, String)>,
 }
 
 /// Domain Core Gatekeeper (P-4 / INV-1 / INV-3):
@@ -244,6 +438,7 @@ impl MemoryGatekeeper {
                     subject_id,
                     importance,
                     requested_scopes,
+                    hud_memory_notice,
                 } => {
                     let norm = normalize_summary(summary);
                     if norm.is_empty() || seen_normalized.contains(&norm) {
@@ -269,6 +464,14 @@ impl MemoryGatekeeper {
                     );
                     if let Some(subj) = subject_id {
                         metadata.insert("subject_id".into(), serde_json::json!(subj));
+                    }
+                    if let Some(notice) = hud_memory_notice
+                        .as_ref()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                    {
+                        metadata.insert("hud_memory_notice".into(), serde_json::json!(notice));
+                        out.hud_notices.push(notice.to_string());
                     }
 
                     out.deltas.push(GraphDelta::UpsertNode(GraphNode {
@@ -307,6 +510,9 @@ impl MemoryGatekeeper {
                             add_trait: add_trait.clone(),
                             reason: reason.clone(),
                         }));
+                    if clamped.abs() >= 0.5 {
+                        out.relationship_shifts.push((clamped, reason.clone()));
+                    }
                     out.accepted_proposals += 1;
                 }
                 MemoryProposal::GossipCandidate {

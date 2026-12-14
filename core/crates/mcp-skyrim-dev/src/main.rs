@@ -301,6 +301,118 @@ fn tool_definitions() -> Value {
                         "timeout_ms": { "type": "integer", "description": "Ack timeout in ms (default 6000)." }
                     }
                 }
+            },
+            {
+                "name": "skyrim_teleport",
+                "description": "Teleport the player to a Skyrim settlement/cell (e.g. whiterun, riften, riverwood, solitude, windhelm, markarth).",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["location_id"],
+                    "properties": {
+                        "location_id": { "type": "string", "description": "Settlement ID or Skyrim cell EditorID." },
+                        "timeout_ms": { "type": "integer", "description": "Ack timeout in ms (default 10000)." }
+                    }
+                }
+            },
+            {
+                "name": "skyrim_move_npc",
+                "description": "Move an existing named NPC directly in front of the player via MoveTo + SetPosition.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["npc_id"],
+                    "properties": {
+                        "npc_id": { "type": "string", "description": "NPC FormID hex (e.g. 0x0001A66A Amren)." },
+                        "distance_meters": { "type": "number", "description": "Meters in front of player (default 3.0)." },
+                        "timeout_ms": { "type": "integer", "description": "Ack timeout in ms (default 6000)." }
+                    }
+                }
+            },
+            {
+                "name": "skyrim_spawn_custom_item",
+                "description": "Runtime-instantiate a custom legendary Skyrim item with custom display name and boosted temper/damage via ExtraTextDisplayData + ExtraHealth (M15-2).",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["base_form_id", "custom_name"],
+                    "properties": {
+                        "base_form_id": { "type": "string", "description": "Hex FormID of base Skyrim item (e.g. 0x0009F25D Skyforge Steel Sword)." },
+                        "custom_name": { "type": "string", "description": "Custom legendary display name." },
+                        "lore_description": { "type": "string" },
+                        "temper_health_mult": { "type": "number", "description": "Boosted temper multiplier (default 1.6)." },
+                        "target_actor_id": { "type": "string", "description": "'player' or NPC FormID hex; omit to spawn in world near player." },
+                        "timeout_ms": { "type": "integer" }
+                    }
+                }
+            },
+            {
+                "name": "skyrim_trigger_world_consequence",
+                "description": "Trigger a cascading WorldConsequenceOrchestrator plan (KG aftermath + vanilla Skyrim Courier contract + runtime custom legendary item, M15-2).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "template_id": { "type": "string", "description": "Optional template id (e.g. legendary_blade_forged, stolen_heirloom_bounty, ancient_relic_unearthed)." },
+                        "target_actor_id": { "type": "string", "description": "Optional override actor ('player' or NPC FormID) for the custom item." }
+                    }
+                }
+            },
+            {
+                "name": "skyrim_set_god_mode",
+                "description": "Enable or disable Skyrim God Mode (tgm) for safe autonomous E2E combat testing.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["enabled"],
+                    "properties": {
+                        "enabled": { "type": "boolean" },
+                        "timeout_ms": { "type": "integer" }
+                    }
+                }
+            },
+            {
+                "name": "skyrim_set_player_state",
+                "description": "Programmatically set player weapon_drawn and/or sneaking state to test live perception & triggers.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "weapon_drawn": { "type": "boolean" },
+                        "sneaking": { "type": "boolean" },
+                        "timeout_ms": { "type": "integer" }
+                    }
+                }
+            },
+            {
+                "name": "skyrim_attack_npc",
+                "description": "Deal controlled damage or kill a target NPC on the main thread so organic TESHitEvent/TESDeathEvent + WitnessResolver fire.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["target_id"],
+                    "properties": {
+                        "target_id": { "type": "string", "description": "Target NPC FormID hex." },
+                        "kill": { "type": "boolean", "description": "If true, kills target immediately (default false)." },
+                        "timeout_ms": { "type": "integer" }
+                    }
+                }
+            },
+            {
+                "name": "skyrim_query_state",
+                "description": "Query live Skyrim player location, cell, coordinates, god_mode, weapon_drawn, sneaking, and up to 10 nearby NPCs.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "timeout_ms": { "type": "integer" }
+                    }
+                }
+            },
+            {
+                "name": "skyrim_speak_to_npc",
+                "description": "Send a text utterance from the player to an NPC via POST /api/sim/utterance and return the full LLM reply, PASM tool calls, and KG commit.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["npc_id", "text"],
+                    "properties": {
+                        "npc_id": { "type": "string" },
+                        "text": { "type": "string" },
+                        "location_id": { "type": "string" }
+                    }
+                }
             }
         ]
     })
@@ -687,6 +799,220 @@ async fn call_tool(name: &str, args: &Value, http: &reqwest::Client) -> Value {
                 .await
             {
                 Ok(resp) => resp.json::<Value>().await.unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })),
+                Err(e) => json!({ "ok": false, "error": format!("sidecar POST failed: {e}") }),
+            }
+        }
+        "skyrim_teleport" => {
+            let location_id = args.get("location_id").and_then(|v| v.as_str()).unwrap_or_default();
+            let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(10_000);
+            let req_id = format!("req_tp_{}", Uuid::new_v4().simple());
+            let body = json!({
+                "command": {
+                    "type": "teleport_to_location",
+                    "payload": { "request_id": req_id, "location_id": location_id }
+                },
+                "wait_ack_ms": timeout_ms
+            });
+            match http
+                .post(format!("{}/api/dev/command", sidecar_base_url()))
+                .json(&body)
+                .timeout(std::time::Duration::from_millis(timeout_ms + 3000))
+                .send()
+                .await
+            {
+                Ok(resp) => resp.json::<Value>().await.unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })),
+                Err(e) => json!({ "ok": false, "error": format!("sidecar POST failed: {e}") }),
+            }
+        }
+        "skyrim_move_npc" => {
+            let npc_id = args.get("npc_id").and_then(|v| v.as_str()).unwrap_or_default();
+            let distance_meters = args.get("distance_meters").and_then(|v| v.as_f64()).unwrap_or(3.0);
+            let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(6000);
+            let req_id = format!("req_mv_{}", Uuid::new_v4().simple());
+            let body = json!({
+                "command": {
+                    "type": "move_npc_to_player",
+                    "payload": { "request_id": req_id, "npc_id": npc_id, "distance_meters": distance_meters }
+                },
+                "wait_ack_ms": timeout_ms
+            });
+            match http
+                .post(format!("{}/api/dev/command", sidecar_base_url()))
+                .json(&body)
+                .timeout(std::time::Duration::from_millis(timeout_ms + 3000))
+                .send()
+                .await
+            {
+                Ok(resp) => resp.json::<Value>().await.unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })),
+                Err(e) => json!({ "ok": false, "error": format!("sidecar POST failed: {e}") }),
+            }
+        }
+        "skyrim_set_god_mode" => {
+            let enabled = args.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+            let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(6000);
+            let req_id = format!("req_god_{}", Uuid::new_v4().simple());
+            let body = json!({
+                "command": {
+                    "type": "set_god_mode",
+                    "payload": { "request_id": req_id, "enabled": enabled }
+                },
+                "wait_ack_ms": timeout_ms
+            });
+            match http
+                .post(format!("{}/api/dev/command", sidecar_base_url()))
+                .json(&body)
+                .timeout(std::time::Duration::from_millis(timeout_ms + 3000))
+                .send()
+                .await
+            {
+                Ok(resp) => resp.json::<Value>().await.unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })),
+                Err(e) => json!({ "ok": false, "error": format!("sidecar POST failed: {e}") }),
+            }
+        }
+        "skyrim_set_player_state" => {
+            let weapon_drawn = args.get("weapon_drawn").and_then(|v| v.as_bool());
+            let sneaking = args.get("sneaking").and_then(|v| v.as_bool());
+            let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(6000);
+            let req_id = format!("req_st_{}", Uuid::new_v4().simple());
+            let body = json!({
+                "command": {
+                    "type": "set_player_state",
+                    "payload": { "request_id": req_id, "weapon_drawn": weapon_drawn, "sneaking": sneaking }
+                },
+                "wait_ack_ms": timeout_ms
+            });
+            match http
+                .post(format!("{}/api/dev/command", sidecar_base_url()))
+                .json(&body)
+                .timeout(std::time::Duration::from_millis(timeout_ms + 3000))
+                .send()
+                .await
+            {
+                Ok(resp) => resp.json::<Value>().await.unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })),
+                Err(e) => json!({ "ok": false, "error": format!("sidecar POST failed: {e}") }),
+            }
+        }
+        "skyrim_attack_npc" => {
+            let target_id = args.get("target_id").and_then(|v| v.as_str()).unwrap_or_default();
+            let kill = args.get("kill").and_then(|v| v.as_bool()).unwrap_or(false);
+            let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(6000);
+            let req_id = format!("req_atk_{}", Uuid::new_v4().simple());
+            let body = json!({
+                "command": {
+                    "type": "simulate_attack_npc",
+                    "payload": { "request_id": req_id, "target_id": target_id, "kill": kill }
+                },
+                "wait_ack_ms": timeout_ms
+            });
+            match http
+                .post(format!("{}/api/dev/command", sidecar_base_url()))
+                .json(&body)
+                .timeout(std::time::Duration::from_millis(timeout_ms + 3000))
+                .send()
+                .await
+            {
+                Ok(resp) => resp.json::<Value>().await.unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })),
+                Err(e) => json!({ "ok": false, "error": format!("sidecar POST failed: {e}") }),
+            }
+        }
+        "skyrim_query_state" => {
+            let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(6000);
+            let req_id = format!("req_q_{}", Uuid::new_v4().simple());
+            let body = json!({
+                "command": {
+                    "type": "query_game_state",
+                    "payload": { "request_id": req_id }
+                },
+                "wait_ack_ms": timeout_ms
+            });
+            match http
+                .post(format!("{}/api/dev/command", sidecar_base_url()))
+                .json(&body)
+                .timeout(std::time::Duration::from_millis(timeout_ms + 3000))
+                .send()
+                .await
+            {
+                Ok(resp) => resp.json::<Value>().await.unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })),
+                Err(e) => json!({ "ok": false, "error": format!("sidecar POST failed: {e}") }),
+            }
+        }
+        "skyrim_speak_to_npc" => {
+            let npc_id = args.get("npc_id").and_then(|v| v.as_str()).unwrap_or_default();
+            let text = args.get("text").and_then(|v| v.as_str()).unwrap_or_default();
+            let location_id = args.get("location_id").and_then(|v| v.as_str()).unwrap_or("whiterun");
+            let body = json!({
+                "npc_id": npc_id,
+                "text": text,
+                "location_id": location_id
+            });
+            match http
+                .post(format!("{}/api/sim/utterance", sidecar_base_url()))
+                .json(&body)
+                .timeout(std::time::Duration::from_secs(30))
+                .send()
+                .await
+            {
+                Ok(resp) => resp.json::<Value>().await.unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })),
+                Err(e) => json!({ "ok": false, "error": format!("sidecar POST failed: {e}") }),
+            }
+        }
+        "skyrim_spawn_custom_item" => {
+            let Some(base_form_id) = args.get("base_form_id").and_then(|v| v.as_str()) else {
+                return json!({ "ok": false, "error": "missing base_form_id" });
+            };
+            let Some(custom_name) = args.get("custom_name").and_then(|v| v.as_str()) else {
+                return json!({ "ok": false, "error": "missing custom_name" });
+            };
+            let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(6000);
+            let request_id = format!("req_{}", Uuid::new_v4().simple());
+            let body = json!({
+                "command": {
+                    "type": "spawn_custom_item",
+                    "payload": {
+                        "request_id": request_id,
+                        "item_id": format!("mcp_item_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                        "base_form_id": base_form_id,
+                        "custom_name": custom_name,
+                        "lore_description": args.get("lore_description").and_then(|v| v.as_str()).unwrap_or(""),
+                        "temper_health_mult": args.get("temper_health_mult").and_then(|v| v.as_f64()).unwrap_or(1.6),
+                        "value_bonus": 400,
+                        "target_actor_id": args.get("target_actor_id").and_then(|v| v.as_str()),
+                        "near_actor_id": "player"
+                    }
+                },
+                "wait_request_id": request_id,
+                "timeout_ms": timeout_ms
+            });
+            match http
+                .post(format!("{}/api/dev/command", sidecar_base_url()))
+                .json(&body)
+                .timeout(std::time::Duration::from_millis(timeout_ms + 3000))
+                .send()
+                .await
+            {
+                Ok(resp) => resp
+                    .json::<Value>()
+                    .await
+                    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })),
+                Err(e) => json!({ "ok": false, "error": format!("sidecar POST failed: {e}") }),
+            }
+        }
+        "skyrim_trigger_world_consequence" => {
+            let body = json!({
+                "template_id": args.get("template_id").and_then(|v| v.as_str()),
+                "target_actor_id": args.get("target_actor_id").and_then(|v| v.as_str()),
+            });
+            match http
+                .post(format!("{}/api/world-sim/consequence", sidecar_base_url()))
+                .json(&body)
+                .timeout(std::time::Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(resp) => resp
+                    .json::<Value>()
+                    .await
+                    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })),
                 Err(e) => json!({ "ok": false, "error": format!("sidecar POST failed: {e}") }),
             }
         }
