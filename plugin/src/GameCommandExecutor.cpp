@@ -677,15 +677,27 @@ void GameCommandExecutor::ExecuteSpawnCourierNote(const std::string& json) {
         // renders our exact text + antique crimson AI-mod wax seal whenever the player opens the note.
         std::string fullLetter = title;
         if (!sender.empty()) {
-            fullLetter += "\n\nFrom: " + sender;
+            fullLetter += "\nFrom: " + sender;
         }
         if (!resolvedBody.empty()) {
             fullLetter += "\n\n" + resolvedBody;
         }
         // Skyrim BookMenu single-sheet note UV mapping stretches Scaleform height by ~1.14x
-        // relative to width (128x128 rendered as 258x294px, w/h=0.878). Using width='146'
-        // height='128' compensates the parchment UV ratio so the crimson wax seal renders 1:1 round.
-        fullLetter += "\n\n<p align='right'><img src='img://Textures/Interface/Books/SkyrimAIVoiceMod_Seal.dds' width='146' height='128'></p>";
+        // relative to width (128x128 rendered as 258x294px, w/h=0.878). Keep width/height ~= 1.14
+        // so the crimson wax seal always renders 1:1 round, and adapt seal height for longer
+        // letters so it stays on Page 1 instead of overflowing onto a blank Page 2.
+        const size_t textLen = title.size() + sender.size() + resolvedBody.size();
+        int sealH = 128;
+        int sealW = 146;
+        if (textLen > 240) {
+            sealH = 88;
+            sealW = 100;
+        } else if (textLen > 160) {
+            sealH = 104;
+            sealW = 119;
+        }
+        fullLetter += "\n<p align='right'><img src='img://Textures/Interface/Books/SkyrimAIVoiceMod_Seal.dds' width='" +
+            std::to_string(sealW) + "' height='" + std::to_string(sealH) + "'></p>";
         {
             std::lock_guard<std::mutex> lock(g_customBooksMutex);
             g_customBooks[noteForm->GetFormID()] = CustomNoteEntry{
