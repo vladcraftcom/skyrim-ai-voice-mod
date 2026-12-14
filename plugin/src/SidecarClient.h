@@ -18,7 +18,7 @@ public:
     void SendNpcActivated(const std::string& npcId, const std::string& npcName, const std::string& locationId, double gameTimeHours, const std::vector<std::string>& nearbyNpcs = {});
     void SendDialogueStarted(const std::string& npcId, const std::string& npcName, const std::string& locationId, double gameTimeHours, const std::vector<std::string>& nearbyNpcs = {});
     void SendGameTimeAdvanced(double gameTimeHours);
-    void SendSessionLoad(const std::string& commitId, const std::string& saveName);
+    void SendSessionLoad(const std::string& commitId, const std::string& saveName, const std::string& playerName = "");
     void SendLocationEntered(const std::string& locationId, double gameTimeHours);
     void SendCombatHit(const std::string& attackerId, const std::string& targetId, const std::string& locationId, double gameTimeHours, const std::vector<std::string>& witnesses);
     void SendActorDeath(const std::string& killerId, const std::string& victimId, const std::string& victimName, const std::string& locationId, double gameTimeHours, const std::vector<std::string>& witnesses);

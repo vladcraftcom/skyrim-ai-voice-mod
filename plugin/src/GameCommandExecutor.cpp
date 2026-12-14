@@ -646,15 +646,27 @@ void GameCommandExecutor::ExecuteSpawnCourierNote(const std::string& json) {
 
         noteForm->SetFullName(title.c_str());
 
+        // Replace any residual `{player}` placeholder with the actual player character name.
+        std::string resolvedBody = body;
+        if (const char* pName = player->GetName(); pName && pName[0] != '\0') {
+            const std::string placeholder = "{player}";
+            size_t pos = 0;
+            while ((pos = resolvedBody.find(placeholder, pos)) != std::string::npos) {
+                resolvedBody.replace(pos, placeholder.size(), pName);
+                pos += std::strlen(pName);
+            }
+        }
+
         // Format the full dynamic letter text and bind it to this note's FormID so BookMenu
-        // renders our exact text whenever the player opens the note from their inventory.
+        // renders our exact text + antique crimson AI-mod wax seal whenever the player opens the note.
         std::string fullLetter = title;
         if (!sender.empty()) {
             fullLetter += "\n\nFrom: " + sender;
         }
-        if (!body.empty()) {
-            fullLetter += "\n\n" + body;
+        if (!resolvedBody.empty()) {
+            fullLetter += "\n\n" + resolvedBody;
         }
+        fullLetter += "\n\n<p align='center'><img src='img://Textures/Interface/Books/SkyrimAIVoiceMod_Seal.dds' width='128' height='128'></p>";
         {
             std::lock_guard<std::mutex> lock(g_customBooksMutex);
             g_customBooks[noteForm->GetFormID()] = CustomNoteEntry{

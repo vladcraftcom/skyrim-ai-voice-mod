@@ -344,13 +344,17 @@ void SidecarClient::SendGameTimeAdvanced(double gameTimeHours) {
     EnqueueJson(oss.str());
 }
 
-void SidecarClient::SendSessionLoad(const std::string& commitId, const std::string& saveName) {
+void SidecarClient::SendSessionLoad(const std::string& commitId, const std::string& saveName, const std::string& playerName) {
     SetActiveCommitId(commitId);
     std::ostringstream oss;
     oss << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":0.0,\"body\":{"
         << "\"type\":\"session_load\",\"payload\":{"
         << "\"commit_id\":\"" << EscapeJson(commitId) << "\","
-        << "\"save_name\":\"" << EscapeJson(saveName) << "\"}}}";
+        << "\"save_name\":\"" << EscapeJson(saveName) << "\"";
+    if (!playerName.empty()) {
+        oss << ",\"player_name\":\"" << EscapeJson(playerName) << "\"";
+    }
+    oss << "}}}";
     EnqueueJson(oss.str());
 }
 

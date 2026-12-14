@@ -290,6 +290,7 @@ pub struct SidecarRuntime {
     pub consequence_director: Arc<consequence_engine::ConsequenceDirector>,
     pub archetypes: Arc<scenario_router::SkyrimArchetypeRegistry>,
     pub pending_scenarios: Arc<scenario_router::PendingScenarioQueue>,
+    active_player_name: Arc<Mutex<Option<String>>>,
     game_stream_adapter: Arc<director_adapters::SkyrimGameStreamAdapter>,
     pub debug_gate: Arc<DebugGateState>,
 }
@@ -312,10 +313,12 @@ impl SidecarRuntime {
         let journal = Arc::new(Mutex::new(Vec::new()));
         let archetypes = Arc::new(scenario_router::SkyrimArchetypeRegistry::new());
         let pending_scenarios = Arc::new(scenario_router::PendingScenarioQueue::new());
+        let active_player_name = Arc::new(Mutex::new(None));
         let kg_adapter = Arc::new(director_adapters::SkyrimKgConsequenceAdapter {
             world_pack: Arc::clone(&world_pack),
             kg: Arc::clone(&kg),
             debug_cb: Arc::clone(&debug_cb),
+            active_player_name: Arc::clone(&active_player_name),
         });
         let game_stream_adapter = Arc::new(director_adapters::SkyrimGameStreamAdapter {
             outbound_cmd_tx: outbound_cmd_tx.clone(),
@@ -367,6 +370,7 @@ impl SidecarRuntime {
             consequence_director,
             archetypes,
             pending_scenarios,
+            active_player_name,
             game_stream_adapter,
             debug_gate: Arc::new(DebugGateState::new(debug_token, step_debug)),
         }
@@ -1830,7 +1834,17 @@ impl SidecarRuntime {
             GameEvent::SessionLoad {
                 commit_id,
                 save_name,
+                player_name,
             } => {
+                if let Some(clean_name) = player_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    && let Ok(mut guard) = self.active_player_name.lock()
+                {
+                    *guard = Some(clean_name);
+                }
                 self.orchestrator.live_perception().clear();
                 self.orchestrator.callback_scheduler().reset_on_save_load();
                 match self.kg.checkout(&commit_id).await {
@@ -3378,6 +3392,7 @@ mod tests {
         ws.send(send_ev(GameEvent::SessionLoad {
             commit_id: saved_commit,
             save_name: "Save1_Riverwood".into(),
+            player_name: None,
         }))
         .await
         .unwrap();
@@ -3669,6 +3684,7 @@ mod tests {
             .process_game_event(GameEvent::SessionLoad {
                 commit_id: save_before_death,
                 save_name: "Save_BeforeDeath".into(),
+                player_name: None,
             })
             .await
             .unwrap();
@@ -3790,6 +3806,7 @@ mod tests {
             .process_game_event(GameEvent::SessionLoad {
                 commit_id: "00000000-dead-beef-0000-000000000000".into(),
                 save_name: "OldPreModSave".into(),
+                player_name: None,
             })
             .await
             .unwrap();
@@ -4231,6 +4248,7 @@ mod tests {
             .process_game_event(GameEvent::SessionLoad {
                 commit_id: "".into(),
                 save_name: "Whiterun_Save01".into(),
+                player_name: None,
             })
             .await
             .unwrap();
@@ -4363,6 +4381,7 @@ mod tests {
             .process_game_event(GameEvent::SessionLoad {
                 commit_id: "".into(),
                 save_name: "Whiterun_10NPC_Test".into(),
+                player_name: None,
             })
             .await
             .unwrap();
@@ -4510,6 +4529,7 @@ mod tests {
             .process_game_event(GameEvent::SessionLoad {
                 save_name: "Whiterun_M12B_Test".into(),
                 commit_id: String::new(),
+                player_name: None,
             })
             .await
             .unwrap();
@@ -4693,6 +4713,7 @@ mod tests {
             .process_game_event(GameEvent::SessionLoad {
                 commit_id: String::new(),
                 save_name: "Whiterun_M13_Test".into(),
+                player_name: None,
             })
             .await
             .unwrap();
@@ -4954,6 +4975,7 @@ mod tests {
             .process_game_event(GameEvent::SessionLoad {
                 commit_id: String::new(),
                 save_name: "Whiterun_M14_Test".into(),
+                player_name: None,
             })
             .await
             .unwrap();
@@ -5075,6 +5097,7 @@ mod tests {
             .process_game_event(GameEvent::SessionLoad {
                 save_name: "Whiterun_M15_Test".into(),
                 commit_id: String::new(),
+                player_name: None,
             })
             .await
             .unwrap();
@@ -5222,6 +5245,7 @@ mod tests {
             .process_game_event(GameEvent::SessionLoad {
                 save_name: "Whiterun_M15_2_Test".into(),
                 commit_id: String::new(),
+                player_name: None,
             })
             .await
             .unwrap();
@@ -5295,6 +5319,7 @@ mod tests {
             .process_game_event(GameEvent::SessionLoad {
                 save_name: "Whiterun_M16_2_Test".into(),
                 commit_id: String::new(),
+                player_name: None,
             })
             .await
             .unwrap();
@@ -5474,5 +5499,94 @@ mod tests {
         if std::env::var("MULTITOOL_CALLBACK_URL").is_ok() {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn m17b_1_session_load_propagates_player_name_to_courier_letters() {
+        // 1. Verify backwards-compatible JSON deserialization (with and without player_name)
+        let without_name: GameEvent = serde_json::from_str(
+            r#"{"type":"session_load","payload":{"commit_id":"","save_name":"OldSave"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            without_name,
+            GameEvent::SessionLoad { player_name: None, .. }
+        ));
+
+        let with_name: GameEvent = serde_json::from_str(
+            r#"{"type":"session_load","payload":{"commit_id":"","save_name":"Save12","player_name":"James"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            with_name,
+            GameEvent::SessionLoad {
+                player_name: Some(ref n),
+                ..
+            } if n == "James"
+        ));
+
+        // 2. Verify SessionLoad updates active_player_name and deterministic director courier letter
+        //    addresses "James" directly (never "Dragonborn").
+        let runtime = build_runtime();
+        let mut rx = runtime.outbound_cmd_tx.subscribe();
+
+        runtime
+            .process_game_event(GameEvent::SessionLoad {
+                commit_id: String::new(),
+                save_name: "Whiterun_M17B_Test".into(),
+                player_name: Some("James".into()),
+            })
+            .await
+            .unwrap();
+        while rx.try_recv().is_ok() {}
+
+        let sig = consequence_engine::InboundWorldSignal {
+            signal_id: "sig_m17b_player_name".into(),
+            game_id: "skyrim".into(),
+            event_kind: "legendary_forging".into(),
+            category: "craft".into(),
+            location_id: "whiterun".into(),
+            location_name: "Whiterun".into(),
+            summary: "Eorlund Gray-Mane forged a legendary blade in Whiterun.".into(),
+            primary_actor_id: Some("0x0001A683".into()),
+            primary_actor_name: Some("Eorlund Gray-Mane".into()),
+            secondary_actor_id: None,
+            secondary_actor_name: None,
+            significance: 0.9,
+            game_time_hours: 32.0,
+            metadata: Default::default(),
+        };
+        let mut pol = runtime.consequence_director.policy();
+        pol.use_llm = false;
+        runtime.consequence_director.update_policy(pol);
+
+        let outcome = runtime
+            .consequence_director
+            .evaluate_signal(&sig, None, None, true)
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            consequence_engine::EvaluationOutcome::Triggered { .. }
+        ));
+
+        let mut saw_personalized_courier = false;
+        while let Ok(env) = rx.try_recv() {
+            if let GameCommand::SpawnCourierNote { body, .. } = env.body {
+                assert!(
+                    body.contains("James"),
+                    "Courier note body must address player by real character name 'James': {body}"
+                );
+                assert!(
+                    !body.contains("Dragonborn"),
+                    "Courier note body must NOT hardcode 'Dragonborn': {body}"
+                );
+                saw_personalized_courier = true;
+            }
+        }
+        assert!(
+            saw_personalized_courier,
+            "Expected SpawnCourierNote addressed to 'James'"
+        );
     }
 }

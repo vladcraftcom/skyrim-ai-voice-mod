@@ -140,6 +140,7 @@ mod tests {
                 }],
                 recent_facts: vec!["Emission swept Lesser Zone at dawn.".into()],
                 player_standing: 15.0,
+                player_name: Some("Skif".into()),
             },
             committed: Mutex::new(Vec::new()),
         });
@@ -225,6 +226,7 @@ mod tests {
                 local_actors: vec![],
                 recent_facts: vec![],
                 player_standing: 5.0,
+                player_name: Some("James".into()),
             },
             committed: Mutex::new(Vec::new()),
         });
@@ -315,6 +317,7 @@ mod tests {
                 }],
                 recent_facts: vec![],
                 player_standing: 0.0,
+                player_name: Some("James".into()),
             },
             committed: Mutex::new(Vec::new()),
         });

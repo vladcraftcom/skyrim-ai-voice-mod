@@ -201,6 +201,7 @@ impl ConsequenceDirector {
             &location_name,
             primary_actor_id,
             primary_actor_name,
+            snapshot.player_name.as_deref(),
             target_actor_override,
             llm_draft,
         );
@@ -428,6 +429,7 @@ impl ConsequenceDirector {
         location_name: &str,
         primary_actor_id: Option<String>,
         primary_actor_name: Option<String>,
+        player_name: Option<&str>,
         target_actor_override: Option<&str>,
         llm_draft: Option<crate::model::LlmConsequenceDraft>,
     ) -> ConsequencePlan {
@@ -435,10 +437,20 @@ impl ConsequenceDirector {
         let actor_label = primary_actor_name
             .clone()
             .unwrap_or_else(|| "a local figure".to_string());
+        let default_player = if self.catalog.game_id == "stalker2" {
+            "Stalker"
+        } else {
+            "Traveler"
+        };
+        let player_label = player_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_player);
 
         let render = |s: &str| {
             s.replace("{actor}", &actor_label)
                 .replace("{npc}", &actor_label)
+                .replace("{player}", player_label)
                 .replace("{location}", location_name)
                 .replace("{reward}", &tmpl.reward_currency.to_string())
         };

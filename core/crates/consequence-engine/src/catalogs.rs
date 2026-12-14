@@ -61,7 +61,7 @@ pub fn skyrim_director_catalog() -> ConsequenceCatalog {
                 local_memory_template: "{actor} is fiercely proud of forging '{item}' in {location} and guards it closely.".into(),
                 contract_sender_template: "Anonymous Collector".into(),
                 contract_title_template: "Contract: Acquire {item}".into(),
-                contract_body_template: "Word reached me that {actor} in {location} just forged a one-of-a-kind blade called '{item}'. Bring it to me by any means — stealth or coin — and {reward} septims are yours.".into(),
+                contract_body_template: "{player}, word reached me that {actor} in {location} just forged a one-of-a-kind blade called '{item}'. Bring it to me by any means — stealth or coin — and {reward} septims are yours.".into(),
                 reward_currency: 650,
                 // Verified Skyrim.esm Skyforge Steel Sword base FormID
                 item_base_archetype_id: "0x0009F25D".into(),
@@ -85,7 +85,7 @@ pub fn skyrim_director_catalog() -> ConsequenceCatalog {
                 local_memory_template: "{actor} is furious about the trouble in {location} and wants '{item}' recovered.".into(),
                 contract_sender_template: "{actor} of {location}".into(),
                 contract_title_template: "Urgent: Recover {item}".into(),
-                contract_body_template: "I need a capable hand in {location}. My heirloom '{item}' is at risk after recent trouble. Retrieve it and I will pay {reward} septims.".into(),
+                contract_body_template: "{player}, I need a capable hand in {location}. My heirloom '{item}' is at risk after recent trouble. Retrieve it and I will pay {reward} septims.".into(),
                 reward_currency: 400,
                 // Verified Skyrim.esm Steel Dagger base FormID
                 item_base_archetype_id: "0x0001397E".into(),
@@ -109,7 +109,7 @@ pub fn skyrim_director_catalog() -> ConsequenceCatalog {
                 local_memory_template: "{actor} witnessed the discovery of '{item}' near {location}.".into(),
                 contract_sender_template: "Arcane Researcher".into(),
                 contract_title_template: "Expedition Notice: {item}".into(),
-                contract_body_template: "Reports from {location} say {actor} uncovered '{item}'. Inspect it before rival hunters claim it — {reward} septims await.".into(),
+                contract_body_template: "{player}, reports from {location} say {actor} uncovered '{item}'. Inspect it before rival hunters claim it — {reward} septims await.".into(),
                 reward_currency: 800,
                 // Verified Skyrim.esm Dwarven Sword base FormID
                 item_base_archetype_id: "0x00013991".into(),
@@ -139,7 +139,7 @@ pub fn stalker2_director_catalog() -> ConsequenceCatalog {
             local_memory_template: "{actor} picked up strong detector readings for '{item}' near {location}.".into(),
             contract_sender_template: "Sidorovich (PDA Broadcast)".into(),
             contract_title_template: "PDA Contract: Retrieve {item}".into(),
-            contract_body_template: "Stalker, {actor} near {location} logged readings of '{item}'. Haul it back before rival squads reach the anomaly field — {reward} coupons.".into(),
+            contract_body_template: "{player}, {actor} near {location} logged readings of '{item}'. Haul it back before rival squads reach the anomaly field — {reward} coupons.".into(),
             reward_currency: 12000,
             item_base_archetype_id: "stalker2_artifact_compass_base".into(),
             item_custom_name_template: "{location} Soul-Shard".into(),

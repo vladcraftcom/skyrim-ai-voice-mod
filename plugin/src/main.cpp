@@ -60,14 +60,25 @@ namespace {
         }
     }
 
+    std::string GetPlayerCharacterName() {
+        if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+            const char* name = player->GetName();
+            if (name && name[0] != '\0') {
+                return std::string(name);
+            }
+        }
+        return "";
+    }
+
     void OnLoadGame(SKSE::SerializationInterface* a_intfc) {
         std::uint32_t type = 0, version = 0, length = 0;
         while (a_intfc->GetNextRecordInfo(type, version, length)) {
             if (type == kCommitRecordType && version == kCommitRecordVersion && length > 0 && length <= 128) {
                 std::string commitId(length, '\0');
                 if (a_intfc->ReadRecordData(commitId.data(), length) == length) {
-                    WriteDebugFile("OnLoadGame: restored commit_id=" + commitId + " from .skse co-save");
-                    SidecarClient::GetSingleton()->SendSessionLoad(commitId, "SkyrimSave");
+                    const std::string playerName = GetPlayerCharacterName();
+                    WriteDebugFile("OnLoadGame: restored commit_id=" + commitId + " player_name=" + playerName + " from .skse co-save");
+                    SidecarClient::GetSingleton()->SendSessionLoad(commitId, "SkyrimSave", playerName);
                 }
             }
         }
@@ -165,8 +176,9 @@ SKSEPluginLoad(const LoadInterface* a_skse) {
                 if (loadSuccess) {
                     const std::string restoredCommit = SidecarClient::GetSingleton()->GetActiveCommitId();
                     if (restoredCommit.empty()) {
-                        WriteDebugFile("kPostLoadGame: vanilla/co-save-less save loaded -> sending SessionLoad to arm AI Life Loop");
-                        SidecarClient::GetSingleton()->SendSessionLoad("", "SkyrimSave");
+                        const std::string playerName = GetPlayerCharacterName();
+                        WriteDebugFile("kPostLoadGame: vanilla/co-save-less save loaded -> sending SessionLoad (player_name=" + playerName + ")");
+                        SidecarClient::GetSingleton()->SendSessionLoad("", "SkyrimSave", playerName);
                     } else {
                         WriteDebugFile("kPostLoadGame: co-save commit_id already restored (" + restoredCommit + ")");
                     }

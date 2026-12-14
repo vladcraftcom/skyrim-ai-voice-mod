@@ -30,6 +30,7 @@ pub struct SkyrimKgConsequenceAdapter {
     pub world_pack: Arc<WorldPack>,
     pub kg: Arc<dyn KnowledgeGraphPort>,
     pub debug_cb: Arc<dyn DebugCallbackPort>,
+    pub active_player_name: Arc<Mutex<Option<String>>>,
 }
 
 #[async_trait]
@@ -92,12 +93,19 @@ impl KnowledgeAdapterPort for SkyrimKgConsequenceAdapter {
             }
         }
 
+        let player_name = self
+            .active_player_name
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+
         Ok(KnowledgeSnapshot {
             location_id: location_id.to_string(),
             location_name,
             local_actors,
             recent_facts,
             player_standing: 0.0,
+            player_name,
         })
     }
 
@@ -506,13 +514,20 @@ impl DirectorLlmPort for SkyrimLlmDirectorAdapter {
         snapshot: &KnowledgeSnapshot,
         fallback_archetype_id: &str,
     ) -> EngineResult<Option<LlmConsequenceDraft>> {
+        let recipient_name = snapshot
+            .player_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Traveler");
+
         let system_directives = concat!(
             "You are the Skyrim Global AI Consequence Director. Given an off-screen world event and local settlement context, ",
             "invent a vivid, lore-friendly cascading RPG consequence (aftermath, courier contract, and custom legendary item). ",
             "Respond ONLY with compact JSON matching: ",
             "{\"aftermath_summary\":\"<1-2 sentences>\",\"local_actor_memory\":\"<1 sentence>\",",
             "\"contract_sender\":\"<NPC or patron name>\",\"contract_title\":\"<short courier letter title>\",",
-            "\"contract_body\":\"<2 sentences addressed to the Dragonborn>\",\"reward_currency\":650,",
+            "\"contract_body\":\"<2 sentences addressed directly to the recipient by their character name; NEVER call them 'Dragonborn' unless their name is Dragonborn>\",\"reward_currency\":650,",
             "\"custom_item_name\":\"<unique legendary Skyrim weapon/item name>\",\"custom_item_lore\":\"<1 sentence>\",",
             "\"base_archetype_id\":\"<keep provided hex FormID>\",\"power_multiplier\":1.65,",
             "\"agent_reaction_prompt\":\"<1 sentence directing local NPCs how to react>\"}. ",
@@ -571,7 +586,9 @@ impl DirectorLlmPort for SkyrimLlmDirectorAdapter {
                 nearby_items: vec![],
             },
             user_message: format!(
-                "Event: [{}] {} in {} ({})\nActor: {}\nLocal residents: {}\nRecent local history: {}\nBase item FormID to use: {}\nAvailable semantic archetypes for optional extra_directives: {}",
+                "Recipient (player character name): {}\nAddress the courier letter directly to {} by name (do NOT use 'Dragonborn').\nEvent: [{}] {} in {} ({})\nActor: {}\nLocal residents: {}\nRecent local history: {}\nBase item FormID to use: {}\nAvailable semantic archetypes for optional extra_directives: {}",
+                recipient_name,
+                recipient_name,
                 signal.event_kind,
                 signal.summary,
                 snapshot.location_name,

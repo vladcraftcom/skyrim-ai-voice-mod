@@ -26,6 +26,8 @@ pub enum GameEvent {
     SessionLoad {
         commit_id: CommitId,
         save_name: String,
+        #[serde(default)]
+        player_name: Option<String>,
     },
     DialogueStarted {
         npc_id: EntityId,

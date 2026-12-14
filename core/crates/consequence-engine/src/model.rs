@@ -45,6 +45,10 @@ pub struct KnowledgeSnapshot {
     pub recent_facts: Vec<String>,
     #[serde(default)]
     pub player_standing: f32,
+    /// Optional actual player character name (e.g. "James", "Skif") so courier letters and
+    /// director prompts address the player personally instead of generic titles.
+    #[serde(default)]
+    pub player_name: Option<String>,
 }
 
 /// Normalized world/simulation event entering the `ConsequenceDirector` from any game stream.
