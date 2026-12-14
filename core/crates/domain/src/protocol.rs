@@ -337,6 +337,10 @@ pub enum GameCommand {
     /// Autonomous Dev Router: queries live player cell/location, coordinates, states, and nearby NPCs via `CommandAck` (M14-1).
     QueryGameState {
         request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        open_latest_courier_note: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        screenshot_path: Option<String>,
     },
     /// M15-2 (journal#311): Runtime-instantiated custom legendary item with custom display name & boosted temper/stats.
     SpawnCustomItem {

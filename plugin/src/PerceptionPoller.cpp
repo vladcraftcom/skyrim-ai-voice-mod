@@ -119,6 +119,56 @@ void PerceptionPoller::PollOnMainThread() {
         gameHours = static_cast<double>(cal->GetHoursPassed());
     }
 
+    // Authentic WICourier ForceGreet arrival watchdog:
+    // After WICourier (0x00039FB7) spawns out-of-sight and sprints up to ForceGreet range (<= 4.6m)
+    // via vanilla PACK 0x00039FC0 with pending letters (WICourierItemCount >= 1), if vanilla
+    // ForceGreet hasn't opened DialogueMenu after ~1.5s, invoke native SetDialogueWithPlayer with
+    // vanilla INFO 0x00039F79 ("I've been looking for you...") so TIF__00039F81 hands over the letter.
+    {
+        static int s_courierWaitingTicks = 0;
+        static int s_courierCooldownTicks = 0;
+        if (s_courierCooldownTicks > 0) {
+            --s_courierCooldownTicks;
+        } else if (!playerInCombat &&
+                   !ui->IsMenuOpen(RE::DialogueMenu::MENU_NAME) &&
+                   !ui->IsMenuOpen(RE::BookMenu::MENU_NAME)) {
+            auto* courierItemCount = RE::TESForm::LookupByID<RE::TESGlobal>(0x00039FBB);
+            auto* courierActor = RE::TESForm::LookupByID<RE::Actor>(0x00039FB7);
+            if (courierItemCount && courierItemCount->value >= 1.0f &&
+                courierActor && !courierActor->IsDisabled() && !courierActor->IsDead() &&
+                courierActor->GetParentCell() == playerCell) {
+                const float distM = courierActor->GetPosition().GetDistance(playerPos) / WitnessResolver::kUnitsPerMeter;
+                if (distM <= 4.6f) {
+                    ++s_courierWaitingTicks;
+                    if (s_courierWaitingTicks >= 6) {
+                        auto* topic = RE::TESForm::LookupByID<RE::TESTopic>(0x00039F70);
+                        RE::TESTopicInfo* topicInfo = nullptr;
+                        if (topic && topic->topicInfos && topic->numTopicInfos > 0) {
+                            for (std::uint32_t i = 0; i < topic->numTopicInfos; ++i) {
+                                if (topic->topicInfos[i] && topic->topicInfos[i]->GetFormID() == 0x00039F79) {
+                                    topicInfo = topic->topicInfos[i];
+                                    break;
+                                }
+                            }
+                            if (!topicInfo) {
+                                topicInfo = topic->topicInfos[0];
+                            }
+                        }
+                        const bool dlgRet = courierActor->SetDialogueWithPlayer(true, true, topicInfo);
+                        SKSE::log::info("WICourier arrival fallback: dist={:.1f}m nInfos={} SetDlg={}",
+                            distM, topic ? topic->numTopicInfos : 0, dlgRet);
+                        s_courierWaitingTicks = 0;
+                        s_courierCooldownTicks = 10;
+                    }
+                } else {
+                    s_courierWaitingTicks = 0;
+                }
+            } else {
+                s_courierWaitingTicks = 0;
+            }
+        }
+    }
+
     constexpr float kMaxScanMeters = 35.0f;
     constexpr float kSightMeters = 30.0f;
     constexpr float kHearClearMeters = 18.0f;

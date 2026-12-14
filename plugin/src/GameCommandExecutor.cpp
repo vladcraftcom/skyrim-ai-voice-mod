@@ -10,6 +10,7 @@
 #include "RE/M/MessageBoxMenu.h"
 #include "RE/S/SendHUDMessage.h"
 #include "RE/T/TESDataHandler.h"
+#include "RE/T/TESGlobal.h"
 #include "RE/T/TESObjectBOOK.h"
 #include "RE/T/TESQuest.h"
 #include "RE/U/UIMessage.h"
@@ -666,7 +667,7 @@ void GameCommandExecutor::ExecuteSpawnCourierNote(const std::string& json) {
         if (!resolvedBody.empty()) {
             fullLetter += "\n\n" + resolvedBody;
         }
-        fullLetter += "\n\n<p align='center'><img src='img://Textures/Interface/Books/SkyrimAIVoiceMod_Seal.dds' width='128' height='128'></p>";
+        fullLetter += "\n\n<p align='right'><img src='img://Textures/Interface/Books/SkyrimAIVoiceMod_Seal.dds' width='128' height='128'></p>";
         {
             std::lock_guard<std::mutex> lock(g_customBooksMutex);
             g_customBooks[noteForm->GetFormID()] = CustomNoteEntry{
@@ -676,65 +677,190 @@ void GameCommandExecutor::ExecuteSpawnCourierNote(const std::string& json) {
             };
         }
 
-        // Move and enable WICourier next to the player for immersive physical delivery.
+        // Authentic vanilla WICourier delivery ("I've been looking for you. Got something I'm supposed to deliver..."):
+        // 1. Place the dynamic note directly in WICourierContainerRef (0x00039FB9).
+        // 2. Increment global WICourierItemCount (0x00039FBB) so WICourierDeliverToPlayer (0x00039FC0)
+        //    condition `GetGlobalValue(WICourierItemCount) >= 1` is satisfied.
+        // 3. Ensure WICourier quest (0x00039F82) is running.
+        // 4. Force WICourier's Location alias (ALLS id=1) to the player's current BGSLocation via
+        //    Papyrus `LocationAlias.ForceLocationTo(curLoc)` so `GetInCurrentLocAlias(1) == 1` is
+        //    satisfied immediately without requiring a cell/location transition, then re-evaluate
+        //    the Courier's AI package on the main thread via the Papyrus completion callback.
+        // 5. Enable & position WICourierNPCRef (0x00039FB7) ~6m in front of the player facing them.
+        struct CourierEvalPackageCallback : public RE::BSScript::IStackCallbackFunctor {
+            void operator()(RE::BSScript::Variable) override {
+                if (auto* t = SKSE::GetTaskInterface()) {
+                    t->AddTask([]() {
+                        if (auto* c = RE::TESForm::LookupByID<RE::Actor>(0x00039FB7)) {
+                            c->EnableAI(true);
+                            c->AllowPCDialogue(true);
+                            c->EvaluatePackage(true, true);
+                            auto* pkg = c->GetCurrentPackage();
+                            WriteExecLog("CourierEvalPackageCallback: EvaluatePackage done, pkg=" +
+                                (pkg ? WitnessResolver::FormatFormId(pkg->GetFormID()) : std::string("null")) +
+                                " ai=" + (c->IsAIEnabled() ? "true" : "false"));
+                        }
+                    });
+                }
+            }
+            void SetObject(const RE::BSTSmartPointer<RE::BSScript::Object>&) override {}
+        };
+
+        RE::FormID nfid = noteForm->GetFormID();
+        auto* courierItemCount = RE::TESForm::LookupByID<RE::TESGlobal>(0x00039FBB);
+        if (courierContainer) {
+            courierContainer->AddObjectToContainer(noteForm, nullptr, 1, nullptr);
+        }
+        if (courierItemCount) {
+            if (courierItemCount->value < 0.0f) courierItemCount->value = 0.0f;
+            courierItemCount->value += 1.0f;
+        }
+        bool questStartedOk = false;
+        if (courierQuest && !courierQuest->IsEnabled()) {
+            const auto savedEventId = courierQuest->eventID;
+            courierQuest->eventID = RE::QuestEvent::kNone;
+            bool ensureResult = false;
+            questStartedOk = courierQuest->EnsureQuestStarted(ensureResult, true);
+            if (!courierQuest->IsEnabled()) {
+                courierQuest->SetEnabled(true);
+                if (auto* st = RE::BGSStoryTeller::GetSingleton()) {
+                    st->BeginStartUpQuest(courierQuest);
+                }
+                questStartedOk = courierQuest->EnsureQuestStarted(ensureResult, true) || courierQuest->IsEnabled();
+            }
+            courierQuest->eventID = savedEventId;
+        } else if (courierQuest) {
+            questStartedOk = true;
+        }
+        if (courierQuest) {
+            courierQuest->ForceRefIntoAlias(2, player);               // ALST id=2: LocationCenterMarker -> Player (ForceGreet trigger area)
+            if (courierActor) {
+                courierQuest->ForceRefIntoAlias(3, courierActor);     // ALST id=3: Courier (0x00039FB7)
+            }
+            if (courierContainer) {
+                courierQuest->ForceRefIntoAlias(4, courierContainer); // ALST id=4: Container (0x00039FB9)
+            }
+            courierQuest->ForceRefIntoAlias(6, player);               // ALST id=6: Player (0x00000014)
+        }
+
+        bool locationAliasForced = false;
+        if (courierQuest) {
+            if (auto* curLoc = player->GetCurrentLocation()) {
+                RE::BGSBaseAlias* locAlias = nullptr;
+                for (auto* alias : courierQuest->aliases) {
+                    if (alias && alias->aliasID == 1) {
+                        locAlias = alias;
+                        break;
+                    }
+                }
+                if (locAlias) {
+                    if (auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton()) {
+                        if (auto* policy = vm->GetObjectHandlePolicy()) {
+                            auto locHandle = policy->GetHandleForObject(RE::BGSLocAlias::VMTYPEID, locAlias);
+                            if (locHandle != policy->EmptyHandle()) {
+                                RE::BSTSmartPointer<RE::BSScript::Object> locObj;
+                                if (!vm->FindBoundObject(locHandle, "LocationAlias", locObj) || !locObj) {
+                                    if (vm->CreateObject("LocationAlias", locObj) && locObj) {
+                                        if (auto* bindPolicy = vm->GetObjectBindPolicy()) {
+                                            bindPolicy->BindObject(locObj, locHandle);
+                                        }
+                                    }
+                                }
+                                if (locObj) {
+                                    auto* args = RE::MakeFunctionArguments(std::move(curLoc));
+                                    RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb(
+                                        new CourierEvalPackageCallback());
+                                    locationAliasForced = vm->DispatchMethodCall(
+                                        locObj, "ForceLocationTo", args, cb);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         std::string courierHex;
         if (courierActor) {
+            const auto pPos = player->GetPosition();
+            const bool alreadyNearby =
+                !courierActor->IsDisabled() &&
+                courierActor->GetParentCell() == player->GetParentCell() &&
+                courierActor->GetPosition().GetDistance(pPos) <= (45.0f * WitnessResolver::kUnitsPerMeter);
+
             courierActor->Enable(false);
-            courierActor->MoveTo(player);
-            courierActor->MoveToNearestNavmesh();
-            courierActor->EvaluatePackage(true, false);
+            courierActor->EnableAI(true);
+            courierActor->AllowPCDialogue(true);
+
+            if (!alreadyNearby) {
+                // Spawn the Courier out of the player's field of view (~18m behind the player's back)
+                // on the nearest valid navmesh, just like vanilla Skyrim WICourier, so he sprints up
+                // organically instead of popping in front of the player's face.
+                courierActor->MoveTo(player);
+                const float behindAngle = player->GetAngleZ() + 3.14159265f;
+                const float distUnits = 18.0f * WitnessResolver::kUnitsPerMeter;
+                RE::NiPoint3 behindPos{
+                    pPos.x + std::sin(behindAngle) * distUnits,
+                    pPos.y + std::cos(behindAngle) * distUnits,
+                    pPos.z + 10.0f
+                };
+                courierActor->SetPosition(behindPos, true);
+                courierActor->MoveToNearestNavmesh();
+                const auto cPos = courierActor->GetPosition();
+                const float faceAngle = std::atan2(pPos.x - cPos.x, pPos.y - cPos.y);
+                courierActor->data.angle.z = faceAngle;
+            }
+            courierActor->EvaluatePackage(true, true);
             courierHex = WitnessResolver::FormatFormId(courierActor->GetFormID());
         }
 
-        // Deliver the dynamic parchment note directly into the player's inventory (with the Courier
-        // as source) so it is 100% guaranteed to appear in Inventory -> Books even if WICourier's
-        // Papyrus quest state rejects dynamic 0xFF FormIDs.
-        player->AddObjectToContainer(noteForm, nullptr, 1, courierActor);
-
+        int inCourierContainer = 0;
+        if (courierContainer) {
+            auto cInv = courierContainer->GetInventoryCounts([nfid](RE::TESBoundObject& obj) {
+                return obj.GetFormID() == nfid;
+            });
+            for (const auto& kv : cInv) inCourierContainer += kv.second;
+        }
         int inPlayerInventory = 0;
-        RE::FormID nfid = noteForm->GetFormID();
         auto pInv = player->GetInventoryCounts([nfid](RE::TESBoundObject& obj) {
             return obj.GetFormID() == nfid;
         });
         for (const auto& kv : pInv) inPlayerInventory += kv.second;
-
-        std::string hudMsg = "Courier delivered: " + title;
-        RE::SendHUDMessage::ShowHUDMessage(hudMsg.c_str());
-
-        // If player is not in combat and BookMenu isn't already open, open the parchment note
-        // immediately so the player can read the dynamic text (and keep it in Inventory -> Books).
-        bool bookMenuOpened = false;
-        auto* ui = RE::UI::GetSingleton();
-        if (!player->IsInCombat() && ui && !ui->IsMenuOpen(RE::BookMenu::MENU_NAME)) {
-            RE::BookMenu::OpenMenuFromBaseForm(noteForm);
-            bookMenuOpened = true;
-        }
+        const float globalCount = courierItemCount ? courierItemCount->value : -1.0f;
 
         std::ostringstream data;
+        const float spawnDistM = courierActor
+            ? (courierActor->GetPosition().GetDistance(player->GetPosition()) / WitnessResolver::kUnitsPerMeter)
+            : -1.0f;
         data << "{\"courier_id\":\"" << courierHex << "\","
+             << "\"courier_spawn_dist_m\":" << std::fixed << std::setprecision(1) << spawnDistM << ","
              << "\"note_form_id\":\"" << WitnessResolver::FormatFormId(nfid) << "\","
              << "\"duplicated_form\":" << (duplicatedForm ? "true" : "false") << ","
-             << "\"is_note_scroll\":" << (noteForm->IsNoteScroll() ? "true" : "false") << ","
              << "\"book_menu_hook_installed\":" << (g_bookMenuHookInstalled ? "true" : "false") << ","
              << "\"custom_text_registered\":true,"
              << "\"custom_text_len\":" << fullLetter.size() << ","
+             << "\"in_courier_container\":" << inCourierContainer << ","
              << "\"in_player_inventory\":" << inPlayerInventory << ","
-             << "\"book_menu_opened\":" << (bookMenuOpened ? "true" : "false") << ","
+             << "\"wicourier_item_count\":" << static_cast<int>(globalCount) << ","
+             << "\"location_alias_forced\":" << (locationAliasForced ? "true" : "false") << ","
              << "\"quest_found\":" << (courierQuest ? "true" : "false") << ","
+             << "\"quest_enabled\":" << (courierQuest && courierQuest->IsEnabled() ? "true" : "false") << ","
+             << "\"quest_started_ok\":" << (questStartedOk ? "true" : "false") << ","
+             << "\"quest_running\":" << (courierQuest && courierQuest->IsRunning() ? "true" : "false") << ","
              << "\"container_found\":" << (courierContainer ? "true" : "false") << "}";
 
         WriteExecLog("SpawnCourierNote ok: courier=" + courierHex +
                      " note=" + WitnessResolver::FormatFormId(nfid) +
                      " dup=" + (duplicatedForm ? "true" : "false") +
+                     " in_courier=" + std::to_string(inCourierContainer) +
                      " in_inv=" + std::to_string(inPlayerInventory) +
-                     " opened=" + (bookMenuOpened ? "true" : "false") +
-                     " text_len=" + std::to_string(fullLetter.size()) +
+                     " global_count=" + std::to_string(static_cast<int>(globalCount)) +
                      " title=" + title);
         SidecarClient::GetSingleton()->SendCommandAck(
             reqId,
             "spawn_courier_note",
-            inPlayerInventory > 0,
-            "Courier (" + courierHex + ") delivered note '" + title + "' to player inventory (count=" + std::to_string(inPlayerInventory) + ")",
+            inCourierContainer > 0,
+            "Dispatched vanilla WICourier (" + courierHex + ") approaching with '" + title + "'",
             data.str()
         );
     });
@@ -1421,6 +1547,8 @@ void GameCommandExecutor::ExecuteSimulateAttackNpc(const std::string& json) {
 
 void GameCommandExecutor::ExecuteQueryGameState(const std::string& json) {
     std::string reqId = ExtractJsonString(json, "request_id");
+    bool openLatestNote = ExtractJsonBool(json, "open_latest_courier_note", false);
+    std::string screenshotPath = ExtractJsonString(json, "screenshot_path");
     auto* taskIfc = SKSE::GetTaskInterface();
     if (!taskIfc) {
         SidecarClient::GetSingleton()->SendCommandAck(
@@ -1428,7 +1556,7 @@ void GameCommandExecutor::ExecuteQueryGameState(const std::string& json) {
         return;
     }
 
-    taskIfc->AddTask([reqId]() {
+    taskIfc->AddTask([reqId, openLatestNote, screenshotPath]() {
         auto* player = RE::PlayerCharacter::GetSingleton();
         if (!player) {
             SidecarClient::GetSingleton()->SendCommandAck(
@@ -1500,8 +1628,30 @@ void GameCommandExecutor::ExecuteQueryGameState(const std::string& json) {
         data << "],\"book_menu_hook_installed\":" << (g_bookMenuHookInstalled ? "true" : "false");
 
         // Report all registered dynamic courier notes and whether they are in player inventory
-        // or still in WICourierContainerRef (0x00039FB9), plus the last rendered BookMenu text.
+        // or still in WICourierContainerRef (0x00039FB9), plus WICourierItemCount and BookMenu text.
         auto* courierContainer = RE::TESForm::LookupByID<RE::TESObjectREFR>(0x00039FB9);
+        auto* courierItemCount = RE::TESForm::LookupByID<RE::TESGlobal>(0x00039FBB);
+        auto* courierQuest = RE::TESForm::LookupByID<RE::TESQuest>(0x00039F82);
+        auto* courierActor = RE::TESForm::LookupByID<RE::Actor>(0x00039FB7);
+        std::string courierPkgId;
+        bool courierAiEnabled = false;
+        float courierDistM = -1.0f;
+        if (courierActor) {
+            courierAiEnabled = courierActor->IsAIEnabled();
+            courierDistM = courierActor->GetPosition().GetDistance(pPos) / WitnessResolver::kUnitsPerMeter;
+            if (auto* pkg = courierActor->GetCurrentPackage()) {
+                courierPkgId = WitnessResolver::FormatFormId(pkg->GetFormID());
+            }
+        }
+        auto* ui = RE::UI::GetSingleton();
+        bool dialogueOpen = ui && ui->IsMenuOpen(RE::DialogueMenu::MENU_NAME);
+        data << ",\"wicourier_item_count\":" << (courierItemCount ? static_cast<int>(courierItemCount->value) : -1)
+             << ",\"wicourier_stage\":" << (courierQuest ? static_cast<int>(courierQuest->GetCurrentStageID()) : -1)
+             << ",\"courier_package_id\":\"" << EscapeJsonVal(courierPkgId) << "\""
+             << ",\"courier_ai_enabled\":" << (courierAiEnabled ? "true" : "false")
+             << ",\"courier_distance_m\":" << courierDistM
+             << ",\"dialogue_menu_open\":" << (dialogueOpen ? "true" : "false");
+
         std::vector<CustomNoteEntry> notesSnapshot;
         std::string lastBookId;
         std::string lastBookDesc;
@@ -1513,6 +1663,7 @@ void GameCommandExecutor::ExecuteQueryGameState(const std::string& json) {
             lastBookId = g_lastOpenedBookFormId;
             lastBookDesc = g_lastOpenedBookDescription;
         }
+        RE::TESObjectBOOK* deliveredBookToOpen = nullptr;
         data << ",\"courier_notes\":[";
         for (size_t i = 0; i < notesSnapshot.size(); ++i) {
             if (i > 0) data << ",";
@@ -1522,6 +1673,11 @@ void GameCommandExecutor::ExecuteQueryGameState(const std::string& json) {
                 return obj.GetFormID() == nfid;
             });
             for (const auto& kv : pInv) playerCount += kv.second;
+            if (openLatestNote && playerCount > 0) {
+                if (auto* b = RE::TESForm::LookupByID<RE::TESObjectBOOK>(nfid)) {
+                    deliveredBookToOpen = b;
+                }
+            }
 
             int courierCount = 0;
             if (courierContainer) {
@@ -1537,7 +1693,23 @@ void GameCommandExecutor::ExecuteQueryGameState(const std::string& json) {
                  << ",\"in_courier_container\":" << courierCount
                  << ",\"registered_text_len\":" << notesSnapshot[i].text.size() << "}";
         }
-        data << "],\"last_opened_book\":{\"form_id\":\"" << EscapeJsonVal(lastBookId)
+        if (deliveredBookToOpen && ui && !ui->IsMenuOpen(RE::BookMenu::MENU_NAME)) {
+            RE::BookMenu::OpenMenuFromBaseForm(deliveredBookToOpen);
+        }
+        bool screenshotSaved = false;
+        if (!screenshotPath.empty()) {
+            if (auto* renderer = RE::BSGraphics::Renderer::GetSingleton()) {
+                renderer->Lock();
+                renderer->SaveRenderTargetToFile(
+                    RE::RENDER_TARGET::kFRAMEBUFFER,
+                    screenshotPath.c_str(),
+                    RE::BSGraphics::TextureFileFormat::kPNG);
+                renderer->Unlock();
+                screenshotSaved = true;
+            }
+        }
+        data << "],\"screenshot_saved\":" << (screenshotSaved ? "true" : "false")
+             << ",\"last_opened_book\":{\"form_id\":\"" << EscapeJsonVal(lastBookId)
              << "\",\"rendered_description\":\"" << EscapeJsonVal(lastBookDesc) << "\"}}";
         WriteExecLog("QueryGameState ok: loc=" + locId + " nearby=" + std::to_string(nearby.size()) +
                      " courier_notes=" + std::to_string(notesSnapshot.size()));
