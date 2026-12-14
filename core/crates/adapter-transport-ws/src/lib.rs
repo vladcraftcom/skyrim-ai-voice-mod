@@ -1,5 +1,11 @@
 pub mod director_adapters;
+pub mod harness_llm_bridge;
 pub mod scenario_router;
+
+pub use harness_llm_bridge::{
+    classify_openai_request, harness_llm_router, maybe_harness_llm_router, HarnessLlmBridge,
+    HarnessLlmBridgeConfig,
+};
 
 use async_trait::async_trait;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};

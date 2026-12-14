@@ -3,7 +3,8 @@ use adapter_kg_sqlite::{SqliteKnowledgeGraph, SqliteSessionAuditLog};
 use adapter_llm::{MockLlmAdapter, OpenAiCompatibleLlm};
 use adapter_mcp_world::PortableWorldMcpAdapter;
 use adapter_transport_ws::{
-    maybe_debug_router, ws_router, EnvHttpDebugCallback, SidecarRuntime,
+    maybe_debug_router, maybe_harness_llm_router, ws_router, EnvHttpDebugCallback,
+    HarnessLlmBridge, SidecarRuntime,
 };
 use adapter_tts::ProfileStubTtsAdapter;
 use domain::{
@@ -156,7 +157,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         world_pack,
         kg,
         orchestrator,
-        debug_cb,
+        debug_cb.clone(),
         session_audit.clone(),
     ));
     // M11-2: Start Save-Load-Gated AI Life Loop (strictly dormant until SessionLoad / SessionNewGame).
@@ -164,9 +165,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // M13-2 / M13B: Start 0-LLM Living World Ticker (every 5s while armed -> native [WORLD] HUD).
     runtime.spawn_world_sim_ticker(5);
 
+    let bridge_enabled = debug_enabled
+        || std::env::var("HARNESS_LLM_BRIDGE").ok().as_deref() == Some("1");
+    let harness_bridge = Arc::new(HarnessLlmBridge::from_env().with_debug_callback(debug_cb.clone()));
+
     let ws_app = ws_router(runtime.clone())
         .merge(maybe_debug_router(runtime.debug_gate.clone(), debug_enabled));
-    let dash_app = dashboard_router(runtime.clone());
+    let dash_app = dashboard_router(runtime.clone())
+        .merge(maybe_harness_llm_router(harness_bridge, bridge_enabled));
 
     let ws_addr = std::env::var("SIDECAR_ADDR").unwrap_or_else(|_| "127.0.0.1:17420".into());
     let dash_addr = std::env::var("DASHBOARD_ADDR").unwrap_or_else(|_| "127.0.0.1:17421".into());
@@ -174,7 +180,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ws_listener = TcpListener::bind(&ws_addr).await?;
     let dash_listener = TcpListener::bind(&dash_addr).await?;
     tracing::info!(%ws_addr, debug_enabled, "Skyrim AI Sidecar WS listening on ws://{ws_addr}/ws/game");
-    tracing::info!(%dash_addr, "Multitool-style Dashboard listening on http://{dash_addr}/");
+    tracing::info!(%dash_addr, bridge_enabled, "Multitool-style Dashboard listening on http://{dash_addr}/");
+    if bridge_enabled {
+        tracing::info!(
+            "Harness-in-the-Loop LLM Bridge mounted at http://{dash_addr}/harness-llm/v1/chat/completions"
+        );
+    }
 
     tokio::select! {
         res = async {

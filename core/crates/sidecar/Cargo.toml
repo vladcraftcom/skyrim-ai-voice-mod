@@ -5,6 +5,14 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[[bin]]
+name = "sidecar"
+path = "src/main.rs"
+
+[[bin]]
+name = "harness-llm-bridge"
+path = "src/bin/harness_llm_bridge.rs"
+
 [dependencies]
 adapter-dashboard-web = { path = "../adapter-dashboard-web" }
 adapter-kg-sqlite = { path = "../adapter-kg-sqlite" }
