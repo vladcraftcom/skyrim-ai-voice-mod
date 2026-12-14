@@ -68,12 +68,21 @@ namespace {
     RE::UI_MESSAGE_RESULTS HookedBookMenuProcessMessage(RE::BookMenu* a_this, RE::UIMessage& a_message) {
         if (a_message.type == RE::UI_MESSAGE_TYPE::kShow) {
             if (auto* targetBook = RE::BookMenu::GetTargetForm()) {
+                std::string bookFormHex = WitnessResolver::FormatFormId(targetBook->GetFormID());
+                std::string bookTitle = (targetBook->GetName() && targetBook->GetName()[0] != '\0')
+                    ? std::string(targetBook->GetName())
+                    : std::string();
                 std::string customText;
+                bool isCustomNote = false;
                 {
                     std::lock_guard<std::mutex> lock(g_customBooksMutex);
                     auto it = g_customBooks.find(targetBook->GetFormID());
                     if (it != g_customBooks.end()) {
                         customText = it->second.text;
+                        isCustomNote = true;
+                        if (bookTitle.empty() && !it->second.title.empty()) {
+                            bookTitle = it->second.title;
+                        }
                     }
                 }
                 if (!customText.empty()) {
@@ -85,13 +94,19 @@ namespace {
                     const char* applied = RE::BookMenu::GetDescription().c_str();
                     {
                         std::lock_guard<std::mutex> lock(g_customBooksMutex);
-                        g_lastOpenedBookFormId = WitnessResolver::FormatFormId(targetBook->GetFormID());
+                        g_lastOpenedBookFormId = bookFormHex;
                         g_lastOpenedBookDescription = applied ? applied : "";
                     }
                     WriteExecLog("BookMenuHook: injecting custom letter text (" +
-                                 std::to_string(customText.size()) + " bytes) for " +
-                                 WitnessResolver::FormatFormId(targetBook->GetFormID()));
+                                 std::to_string(customText.size()) + " bytes) for " + bookFormHex);
                 }
+                double gameHours = 0.0;
+                if (auto* cal = RE::Calendar::GetSingleton()) {
+                    gameHours = static_cast<double>(cal->GetHoursPassed());
+                }
+                SidecarClient::GetSingleton()->SendBookOpened(bookFormHex, bookTitle, isCustomNote, gameHours);
+                WriteExecLog("BookMenuHook: emitted BookOpened form=" + bookFormHex +
+                             " title='" + bookTitle + "' custom=" + (isCustomNote ? "true" : "false"));
             }
         }
         auto res = g_origBookMenuProcessMessage(a_this, a_message);

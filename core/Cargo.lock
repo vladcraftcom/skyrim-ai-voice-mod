@@ -361,6 +361,7 @@ name = "domain"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "consequence-engine",
  "serde",
  "serde_json",
  "thiserror",

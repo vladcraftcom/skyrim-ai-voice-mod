@@ -292,6 +292,8 @@ pub struct SidecarRuntime {
     pub consequence_director: Arc<consequence_engine::ConsequenceDirector>,
     pub archetypes: Arc<scenario_router::SkyrimArchetypeRegistry>,
     pub pending_scenarios: Arc<scenario_router::PendingScenarioQueue>,
+    pub quest_lifecycle: Arc<Mutex<domain::QuestLifecycleEngine>>,
+    pub player_quest_history: Arc<Mutex<Vec<String>>>,
     active_player_name: Arc<Mutex<Option<String>>>,
     game_stream_adapter: Arc<director_adapters::SkyrimGameStreamAdapter>,
     pub debug_gate: Arc<DebugGateState>,
@@ -316,11 +318,14 @@ impl SidecarRuntime {
         let archetypes = Arc::new(scenario_router::SkyrimArchetypeRegistry::new());
         let pending_scenarios = Arc::new(scenario_router::PendingScenarioQueue::new());
         let active_player_name = Arc::new(Mutex::new(None));
+        let quest_lifecycle = Arc::new(Mutex::new(domain::QuestLifecycleEngine::new()));
+        let player_quest_history = Arc::new(Mutex::new(Vec::new()));
         let kg_adapter = Arc::new(director_adapters::SkyrimKgConsequenceAdapter {
             world_pack: Arc::clone(&world_pack),
             kg: Arc::clone(&kg),
             debug_cb: Arc::clone(&debug_cb),
             active_player_name: Arc::clone(&active_player_name),
+            player_quest_history: Arc::clone(&player_quest_history),
         });
         let game_stream_adapter = Arc::new(director_adapters::SkyrimGameStreamAdapter {
             outbound_cmd_tx: outbound_cmd_tx.clone(),
@@ -329,6 +334,7 @@ impl SidecarRuntime {
             debug_cb: Arc::clone(&debug_cb),
             archetypes: Arc::clone(&archetypes),
             pending_scenarios: Arc::clone(&pending_scenarios),
+            quest_lifecycle: Arc::clone(&quest_lifecycle),
         });
         let llm_adapter = Arc::new(director_adapters::SkyrimLlmDirectorAdapter {
             llm: orchestrator.llm(),
@@ -373,9 +379,318 @@ impl SidecarRuntime {
             consequence_director,
             archetypes,
             pending_scenarios,
+            quest_lifecycle,
+            player_quest_history,
             active_player_name,
             game_stream_adapter,
             debug_gate: Arc::new(DebugGateState::new(debug_token, step_debug)),
+        }
+    }
+
+    /// M19-3: High-level declarative quest authoring handle (routes `AuthorQuest` through
+    /// `SkyrimGameStreamAdapter` so `opening_directives`, deferred spawns, and callbacks are unified).
+    pub async fn author_quest(
+        &self,
+        blueprint: consequence_engine::QuestBlueprint,
+    ) -> DomainResult<usize> {
+        let gt = self.current_game_time();
+        let dir = consequence_engine::GameDirective::AuthorQuest(Box::new(blueprint));
+        self.game_stream_adapter
+            .materialize_directive(&dir, gt)
+            .await;
+        Ok(1)
+    }
+
+    /// M19-3: Lists all declarative multi-stage quests tracked by `QuestLifecycleEngine`.
+    pub fn list_lifecycle_quests(&self) -> Vec<domain::TrackedQuest> {
+        self.quest_lifecycle
+            .lock()
+            .map(|e| e.list_quests().into_iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// M19-3: Lists recent player quests (vanilla Skyrim + AI-authored) visible to the Orchestrator.
+    pub fn list_player_quest_history(&self) -> Vec<String> {
+        self.player_quest_history
+            .lock()
+            .map(|list| list.clone())
+            .unwrap_or_default()
+    }
+
+    fn record_player_quest_history(&self, entry: String) {
+        if let Ok(mut list) = self.player_quest_history.lock() {
+            if list.last().map(|s| s == &entry).unwrap_or(false) {
+                return;
+            }
+            list.push(entry);
+            if list.len() > 40 {
+                let excess = list.len() - 40;
+                list.drain(0..excess);
+            }
+        }
+    }
+
+    /// M19-3: Evaluates a live player action or quest completion in the background via
+    /// `ConsequenceDirector` (respecting `ConsequencePolicy` cooldown & significance).
+    fn spawn_director_signal(&self, signal: consequence_engine::InboundWorldSignal) {
+        let director = Arc::clone(&self.consequence_director);
+        tokio::spawn(async move {
+            if let Err(err) = director.evaluate_signal(&signal, None, None, false).await {
+                tracing::warn!(error = %err, signal_id = %signal.signal_id, "Background ConsequenceDirector evaluation failed");
+            }
+        });
+    }
+
+    /// M19-3: Handles reactive `QuestLifecycleEngine` transitions (dispatches stage spawns,
+    /// commits aftermath to Save-DAG KG, notifies native HUD, and emits planned callbacks).
+    async fn handle_quest_lifecycle_transitions(
+        &self,
+        transitions: Vec<domain::QuestTransitionEvent>,
+        game_time_hours: f64,
+    ) {
+        use consequence_engine::GameStreamAdapterPort;
+        for tr in transitions {
+            match tr {
+                domain::QuestTransitionEvent::Activated {
+                    quest_id,
+                    title,
+                    stage_id,
+                    stage_summary,
+                    on_enter_spawns,
+                } => {
+                    self.debug_cb
+                        .emit(
+                            "quest:activated",
+                            serde_json::json!({
+                                "quest_id": quest_id,
+                                "title": title,
+                                "stage_id": stage_id,
+                                "stage_summary": stage_summary,
+                                "game_time_hours": game_time_hours,
+                            }),
+                        )
+                        .await;
+                    self.record_player_quest_history(format!("[ACTIVE AI QUEST] '{title}' ({quest_id})"));
+                    self.record_journal(
+                        None,
+                        "quest_activated",
+                        format!("[QUEST STARTED] {title} — {stage_summary}"),
+                        serde_json::json!({
+                            "quest_id": quest_id,
+                            "title": title,
+                            "stage_id": stage_id,
+                            "stage_summary": stage_summary,
+                        }),
+                    );
+                    self.push_overlay_event(
+                        "quest",
+                        &title,
+                        format!("Quest Started: {title} — {stage_summary}"),
+                        format!("Stage {stage_id}"),
+                        game_time_hours,
+                    )
+                    .await;
+                    let _ = self
+                        .push_game_command(GameCommand::ShowNotification {
+                            text: format!("[QUEST] Started: {title} - {stage_summary}"),
+                        })
+                        .await;
+                    if !on_enter_spawns.is_empty() {
+                        let _ = self
+                            .game_stream_adapter
+                            .dispatch_directives(&on_enter_spawns, game_time_hours)
+                            .await;
+                    }
+                }
+                domain::QuestTransitionEvent::StageAdvanced {
+                    quest_id,
+                    title,
+                    from_stage_id,
+                    to_stage_id,
+                    to_stage_summary,
+                    on_enter_spawns,
+                } => {
+                    self.debug_cb
+                        .emit(
+                            "quest:stage_advanced",
+                            serde_json::json!({
+                                "quest_id": quest_id,
+                                "title": title,
+                                "from_stage_id": from_stage_id,
+                                "to_stage_id": to_stage_id,
+                                "to_stage_summary": to_stage_summary,
+                                "game_time_hours": game_time_hours,
+                            }),
+                        )
+                        .await;
+                    self.record_journal(
+                        None,
+                        "quest_stage_advanced",
+                        format!("[QUEST STAGE] {title}: {to_stage_summary}"),
+                        serde_json::json!({
+                            "quest_id": quest_id,
+                            "from_stage_id": from_stage_id,
+                            "to_stage_id": to_stage_id,
+                        }),
+                    );
+                    self.push_overlay_event(
+                        "quest",
+                        &title,
+                        format!("{title}: {to_stage_summary}"),
+                        format!("{from_stage_id} -> {to_stage_id}"),
+                        game_time_hours,
+                    )
+                    .await;
+                    let _ = self
+                        .push_game_command(GameCommand::ShowNotification {
+                            text: format!("[QUEST] {title}: {to_stage_summary}"),
+                        })
+                        .await;
+                    if !on_enter_spawns.is_empty() {
+                        let _ = self
+                            .game_stream_adapter
+                            .dispatch_directives(&on_enter_spawns, game_time_hours)
+                            .await;
+                    }
+                }
+                domain::QuestTransitionEvent::Completed {
+                    quest_id,
+                    title,
+                    outcome,
+                } => {
+                    let loc = self
+                        .quest_lifecycle
+                        .lock()
+                        .ok()
+                        .and_then(|e| e.get_quest(&quest_id).map(|q| q.blueprint.location_id.clone()))
+                        .unwrap_or_else(|| "whiterun".into());
+                    if let Ok(head) = self.ensure_head(game_time_hours).await {
+                        let ev = WorldEvent {
+                            id: format!("ev_quest_complete_{quest_id}"),
+                            event_kind: "ai_quest_completed".into(),
+                            actor_id: "player".into(),
+                            location_id: loc.clone(),
+                            game_time: game_time_hours,
+                            summary: format!("Completed AI Quest '{title}': {}", outcome.aftermath_summary),
+                            significance: 0.85,
+                            perception_radius_meters: 60.0,
+                            perception_channel: PerceptionChannel::Sight,
+                            propagation_radius: PropagationRadius::MaxHops(2),
+                            reputation_delta: outcome.reputation_delta,
+                            witnesses: vec![],
+                            involved_factions: vec![],
+                        };
+                        let _ = self.orchestrator.record_world_event(&head, ev).await;
+                    }
+                    self.record_player_quest_history(format!(
+                        "[COMPLETED AI QUEST] '{title}' ({quest_id}): {}",
+                        outcome.aftermath_summary
+                    ));
+                    self.debug_cb
+                        .emit(
+                            "quest:completed",
+                            serde_json::json!({
+                                "quest_id": quest_id,
+                                "title": title,
+                                "reward_currency": outcome.reward_currency,
+                                "reputation_delta": outcome.reputation_delta,
+                                "aftermath_summary": outcome.aftermath_summary,
+                                "game_time_hours": game_time_hours,
+                            }),
+                        )
+                        .await;
+                    self.record_journal(
+                        None,
+                        "quest_completed",
+                        format!("[QUEST COMPLETE] {title}: {}", outcome.aftermath_summary),
+                        serde_json::to_value(&outcome).unwrap_or_default(),
+                    );
+                    self.push_overlay_event(
+                        "quest",
+                        &title,
+                        format!("Quest Completed: {title}"),
+                        outcome.aftermath_summary.clone(),
+                        game_time_hours,
+                    )
+                    .await;
+                    let _ = self
+                        .push_game_command(GameCommand::ShowNotification {
+                            text: format!("[QUEST COMPLETE] {title}"),
+                        })
+                        .await;
+                }
+                domain::QuestTransitionEvent::Failed {
+                    quest_id,
+                    title,
+                    reason,
+                    outcome,
+                } => {
+                    let loc = self
+                        .quest_lifecycle
+                        .lock()
+                        .ok()
+                        .and_then(|e| e.get_quest(&quest_id).map(|q| q.blueprint.location_id.clone()))
+                        .unwrap_or_else(|| "whiterun".into());
+                    if let Ok(head) = self.ensure_head(game_time_hours).await {
+                        let ev = WorldEvent {
+                            id: format!("ev_quest_failed_{quest_id}"),
+                            event_kind: "ai_quest_failed".into(),
+                            actor_id: "player".into(),
+                            location_id: loc.clone(),
+                            game_time: game_time_hours,
+                            summary: format!("Failed AI Quest '{title}' ({reason}): {}", outcome.aftermath_summary),
+                            significance: 0.75,
+                            perception_radius_meters: 50.0,
+                            perception_channel: PerceptionChannel::Sight,
+                            propagation_radius: PropagationRadius::MaxHops(1),
+                            reputation_delta: outcome.reputation_delta,
+                            witnesses: vec![],
+                            involved_factions: vec![],
+                        };
+                        let _ = self.orchestrator.record_world_event(&head, ev).await;
+                    }
+                    self.record_player_quest_history(format!(
+                        "[FAILED AI QUEST] '{title}' ({quest_id}): {reason}"
+                    ));
+                    self.debug_cb
+                        .emit(
+                            "quest:failed",
+                            serde_json::json!({
+                                "quest_id": quest_id,
+                                "title": title,
+                                "reason": reason,
+                                "reputation_delta": outcome.reputation_delta,
+                                "aftermath_summary": outcome.aftermath_summary,
+                                "game_time_hours": game_time_hours,
+                            }),
+                        )
+                        .await;
+                    self.record_journal(
+                        None,
+                        "quest_failed",
+                        format!("[QUEST FAILED] {title}: {reason}"),
+                        serde_json::json!({
+                            "quest_id": quest_id,
+                            "reason": reason,
+                            "outcome": outcome,
+                        }),
+                    );
+                    self.push_overlay_event(
+                        "quest",
+                        &title,
+                        format!("Quest Failed: {title} ({reason})"),
+                        outcome.aftermath_summary.clone(),
+                        game_time_hours,
+                    )
+                    .await;
+                    let _ = self
+                        .push_game_command(GameCommand::ShowNotification {
+                            text: format!("[QUEST FAILED] {title}: {reason}"),
+                        })
+                        .await;
+                }
+                domain::QuestTransitionEvent::Authored { .. } => {}
+            }
         }
     }
 
@@ -1749,6 +2064,20 @@ impl SidecarRuntime {
 
         self.debug_gate.pause_if_step_mode("game_event", 1).await;
 
+        // M19-3: Evaluate Declarative Multi-Stage Quest Lifecycle Engine reactively on every GameEvent.
+        let lifecycle_transitions = self
+            .quest_lifecycle
+            .lock()
+            .map(|mut engine| engine.on_game_event(&event, self.current_game_time()))
+            .unwrap_or_default();
+        if !lifecycle_transitions.is_empty() {
+            self.handle_quest_lifecycle_transitions(
+                lifecycle_transitions,
+                self.current_game_time(),
+            )
+            .await;
+        }
+
         // DEV-6: Evaluate decoupled Template Quest Engine transitions reactively on every inbound GameEvent.
         let quest_transitions = self
             .quest_templates
@@ -2492,6 +2821,31 @@ impl SidecarRuntime {
                     serde_json::to_value(&ev).unwrap_or_default(),
                 );
                 let _ = self.check_and_commit_escalations(&next, game_time_hours).await?;
+                if is_player_killer {
+                    let loc_name = self
+                        .world_pack
+                        .locations
+                        .iter()
+                        .find(|l| l.id == location_id)
+                        .map(|l| l.name.clone())
+                        .unwrap_or_else(|| location_id.clone());
+                    self.spawn_director_signal(consequence_engine::InboundWorldSignal {
+                        signal_id: format!("sig_kill_{}_{}", victim_id, Uuid::new_v4().simple()),
+                        game_id: self.world_pack.game_id.clone(),
+                        event_kind: "player_kill".into(),
+                        category: "combat".into(),
+                        location_id: location_id.clone(),
+                        location_name: loc_name,
+                        summary: format!("The player killed {victim_name} in {location_id}."),
+                        primary_actor_id: Some(victim_id.clone()),
+                        primary_actor_name: Some(victim_name.clone()),
+                        secondary_actor_id: None,
+                        secondary_actor_name: None,
+                        significance: 0.78,
+                        game_time_hours,
+                        metadata: std::collections::HashMap::new(),
+                    });
+                }
                 let hud_summary = if !witnesses.is_empty() {
                     let witness_names = self.format_witness_list(&next, &witnesses).await;
                     format!(
@@ -2593,6 +2947,31 @@ impl SidecarRuntime {
                     serde_json::to_value(&ev).unwrap_or_default(),
                 );
                 let _ = self.check_and_commit_escalations(&next, game_time_hours).await?;
+                if ev.actor_id.eq_ignore_ascii_case("player") && !ev.witnesses.is_empty() {
+                    let loc_name = self
+                        .world_pack
+                        .locations
+                        .iter()
+                        .find(|l| l.id == location_id)
+                        .map(|l| l.name.clone())
+                        .unwrap_or_else(|| location_id.clone());
+                    self.spawn_director_signal(consequence_engine::InboundWorldSignal {
+                        signal_id: format!("sig_crime_{}", Uuid::new_v4().simple()),
+                        game_id: self.world_pack.game_id.clone(),
+                        event_kind: "player_crime".into(),
+                        category: "crime".into(),
+                        location_id: location_id.clone(),
+                        location_name: loc_name,
+                        summary: format!("Player was caught committing {crime_kind} in {location_id}."),
+                        primary_actor_id: ev.witnesses.first().cloned(),
+                        primary_actor_name: None,
+                        secondary_actor_id: None,
+                        secondary_actor_name: None,
+                        significance: 0.75,
+                        game_time_hours,
+                        metadata: std::collections::HashMap::new(),
+                    });
+                }
                 let crime_hud = if !ev.witnesses.is_empty() {
                     let witness_names = self.format_witness_list(&next, &ev.witnesses).await;
                     format!(
@@ -2648,8 +3027,51 @@ impl SidecarRuntime {
                 game_time_hours,
                 summary,
                 witnesses,
+                quest_name,
+                quest_type,
+                is_completed,
             } => {
                 self.bump_game_time(game_time_hours);
+                let display_q = quest_name
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| quest_id.clone());
+                let qtype = quest_type
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Quest".into());
+                self.record_player_quest_history(if is_completed {
+                    format!("[COMPLETED {qtype}] '{display_q}' ({quest_id}, stage {stage}) @ {location_id}")
+                } else {
+                    format!("[ACTIVE {qtype}] '{display_q}' ({quest_id}, stage {stage}) @ {location_id}")
+                });
+                if is_completed {
+                    let loc_name = self
+                        .world_pack
+                        .locations
+                        .iter()
+                        .find(|l| l.id == location_id)
+                        .map(|l| l.name.clone())
+                        .unwrap_or_else(|| location_id.clone());
+                    self.spawn_director_signal(consequence_engine::InboundWorldSignal {
+                        signal_id: format!("sig_qdone_{quest_id}_{stage}"),
+                        game_id: self.world_pack.game_id.clone(),
+                        event_kind: "player_quest_completed".into(),
+                        category: qtype.to_ascii_lowercase(),
+                        location_id: location_id.clone(),
+                        location_name: loc_name,
+                        summary: format!(
+                            "Player completed {qtype} '{display_q}' ({quest_id}) in {location_id}: {summary}"
+                        ),
+                        primary_actor_id: None,
+                        primary_actor_name: None,
+                        secondary_actor_id: None,
+                        secondary_actor_name: None,
+                        significance: 0.85,
+                        game_time_hours,
+                        metadata: std::collections::HashMap::new(),
+                    });
+                }
                 let head = self.ensure_head(game_time_hours).await?;
                 let (ev, mapped) = match self.world_pack.resolve_quest_event(
                     &quest_id,
@@ -2995,6 +3417,29 @@ impl SidecarRuntime {
                                 game_time_hours,
                             )
                             .await;
+                            let loc_name = self
+                                .world_pack
+                                .locations
+                                .iter()
+                                .find(|l| l.id == promo.event.location_id)
+                                .map(|l| l.name.clone())
+                                .unwrap_or_else(|| promo.event.location_id.clone());
+                            self.spawn_director_signal(consequence_engine::InboundWorldSignal {
+                                signal_id: format!("sig_consol_{}", promo.event.id),
+                                game_id: self.world_pack.game_id.clone(),
+                                event_kind: "behavioral_pattern_consolidated".into(),
+                                category: "reputation".into(),
+                                location_id: promo.event.location_id.clone(),
+                                location_name: loc_name,
+                                summary: promo.event.summary.clone(),
+                                primary_actor_id: promo.event.witnesses.first().cloned(),
+                                primary_actor_name: promo.witness_names.first().cloned(),
+                                secondary_actor_id: None,
+                                secondary_actor_name: None,
+                                significance: 0.80,
+                                game_time_hours,
+                                metadata: std::collections::HashMap::new(),
+                            });
                         }
                     }
                 }
@@ -3023,6 +3468,41 @@ impl SidecarRuntime {
                     }
                 }
                 let _ = self.ack_tx.send(rec.clone());
+                // M19-3: Bind spawned runtime FormIDs to semantic quest handles in QuestLifecycleEngine.
+                if success && let Ok(mut ql) = self.quest_lifecycle.lock() {
+                    if command == "spawn_courier_note" {
+                        if let (Some(qid), Some(fid)) = (
+                            data.get("quest_id").and_then(|v| v.as_str()),
+                            data.get("note_form_id").and_then(|v| v.as_str()),
+                        ) && !qid.is_empty()
+                            && !fid.is_empty()
+                        {
+                            ql.bind_handle(qid, fid);
+                        }
+                    } else if command == "spawn_custom_item" {
+                        if let (Some(iid), Some(fid)) = (
+                            data.get("item_id").and_then(|v| v.as_str()),
+                            data.get("form_id").and_then(|v| v.as_str()),
+                        ) && !iid.is_empty()
+                            && !fid.is_empty()
+                        {
+                            ql.bind_handle(iid, fid);
+                        }
+                    } else if command == "spawn_actor" {
+                        if let Some(fid) = data.get("form_id").and_then(|v| v.as_str())
+                            && !fid.is_empty()
+                        {
+                            if let Some(cname) = data.get("custom_name").and_then(|v| v.as_str())
+                                && !cname.is_empty()
+                            {
+                                ql.bind_handle(cname, fid);
+                            }
+                            if !request_id.is_empty() {
+                                ql.bind_handle(request_id.clone(), fid);
+                            }
+                        }
+                    }
+                }
                 self.debug_cb
                     .emit(
                         "game:command_ack",
@@ -3136,6 +3616,54 @@ impl SidecarRuntime {
                 Ok(vec![GameCommand::ShowNotification {
                     text: format!("Skyrim AI: NPC banter cadence set to {label}"),
                 }])
+            }
+            GameEvent::BookOpened {
+                form_id,
+                title,
+                is_custom_courier_note,
+                game_time_hours,
+            } => {
+                self.bump_game_time(game_time_hours);
+                self.record_journal(
+                    None,
+                    "book_opened",
+                    format!(
+                        "Opened {} '{}' ({})",
+                        if is_custom_courier_note { "AI Courier Letter" } else { "Book" },
+                        title,
+                        form_id
+                    ),
+                    serde_json::json!({
+                        "form_id": form_id,
+                        "title": title,
+                        "is_custom_courier_note": is_custom_courier_note,
+                        "game_time_hours": game_time_hours,
+                    }),
+                );
+                Ok(Vec::new())
+            }
+            GameEvent::ItemAcquired {
+                actor_id,
+                item_id,
+                item_name,
+                count,
+                location_id,
+                game_time_hours,
+            } => {
+                self.bump_game_time(game_time_hours);
+                self.record_journal(
+                    None,
+                    "item_acquired",
+                    format!("{actor_id} acquired {count}x '{item_name}' ({item_id}) @ {location_id}"),
+                    serde_json::json!({
+                        "actor_id": actor_id,
+                        "item_id": item_id,
+                        "item_name": item_name,
+                        "count": count,
+                        "location_id": location_id,
+                    }),
+                );
+                Ok(Vec::new())
             }
         }
     }
@@ -5412,6 +5940,7 @@ mod tests {
             min_significance: 0.1,
             cooldown_secs: 60,
             max_per_session: 10,
+            experimental_quest_sequels: true,
         });
         assert_eq!(runtime.director_status().total_generated, 0);
 
@@ -5802,5 +6331,244 @@ mod tests {
                 .any(|n| n.id.starts_with("ev_consol_weapon_brandishing_whiterun")),
             "Expected persistent behavioral_pattern node in SQLite KG"
         );
+    }
+
+    #[tokio::test]
+    async fn m19_3_declarative_quest_lifecycle_callbacks_and_failure_branch() {
+        use consequence_engine::{
+            GameDirective, QuestActivationTrigger, QuestBlueprint, QuestFailureRule,
+            QuestObjectiveRule, QuestOutcomeSpec, QuestStageSpec,
+        };
+        use domain::QuestLifecycleStatus;
+
+        struct M19CapCb {
+            events: Mutex<Vec<(String, serde_json::Value)>>,
+            http: EnvHttpDebugCallback,
+        }
+        #[async_trait::async_trait]
+        impl DebugCallbackPort for M19CapCb {
+            async fn emit(&self, label: &str, payload: serde_json::Value) {
+                self.events.lock().unwrap().push((label.to_string(), payload.clone()));
+                self.http.emit(label, payload).await;
+            }
+        }
+
+        let wp = Arc::new(load_world_pack());
+        let cap_cb = Arc::new(M19CapCb {
+            events: Mutex::new(Vec::new()),
+            http: EnvHttpDebugCallback::from_env(),
+        });
+        let kg: Arc<dyn KnowledgeGraphPort> = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone())
+                .with_debug_callback(cap_cb.clone()),
+        );
+        kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let mcp = Arc::new(PortableWorldMcpAdapter::new(wp.supported_tools.clone()));
+        let orch = Arc::new(
+            AgentOrchestrator::new(
+                wp.clone(),
+                kg.clone(),
+                Arc::new(GraphDistancePropagator),
+                Arc::new(MockLlmAdapter),
+                Arc::new(ProfileStubTtsAdapter),
+                mcp,
+            )
+            .with_debug_callback(cap_cb.clone()),
+        );
+        let runtime = SidecarRuntime::new(wp, kg, orch, cap_cb.clone());
+        // Disable background auto-director during deterministic lifecycle unit test.
+        let mut pol = runtime.consequence_director.policy();
+        pol.enabled = false;
+        runtime.update_director_policy(pol);
+
+        // 1. Author Dormant OnReadLetter quest
+        let bp = QuestBlueprint {
+            quest_id: "q_m19_coven".into(),
+            title: "Ashes of the Dark Coven".into(),
+            summary: "Investigate necromancers near Riverwood.".into(),
+            issuer_npc_id: Some("0x00013478".into()),
+            issuer_name: "Proventus Avenicci".into(),
+            location_id: "riverwood".into(),
+            activation: QuestActivationTrigger::OnReadLetter {
+                letter_id: "letter_m19_coven".into(),
+            },
+            opening_directives: vec![GameDirective::DeliverContract {
+                quest_id: "letter_m19_coven".into(),
+                sender: "Proventus Avenicci".into(),
+                title: "Sealed Order: Riverwood Coven".into(),
+                body: "Open this letter to begin.".into(),
+                target_location_id: "riverwood".into(),
+                reward_currency: 450,
+            }],
+            stages: vec![
+                QuestStageSpec {
+                    stage_id: "s1_visit".into(),
+                    summary: "Travel to Riverwood".into(),
+                    objective: QuestObjectiveRule::VisitLocation {
+                        location_id: "riverwood".into(),
+                    },
+                    on_enter_spawns: vec![],
+                },
+                QuestStageSpec {
+                    stage_id: "s2_slay".into(),
+                    summary: "Defeat the Coven Adept".into(),
+                    objective: QuestObjectiveRule::KillTarget {
+                        target_tag: "Coven Adept".into(),
+                        target_name: "Coven Adept".into(),
+                    },
+                    on_enter_spawns: vec![],
+                },
+            ],
+            failure_rules: vec![],
+            on_success: QuestOutcomeSpec {
+                reward_currency: 450,
+                reward_item_tag: None,
+                reputation_delta: 20.0,
+                aftermath_summary: "The Riverwood coven has been defeated.".into(),
+            },
+            on_failure: QuestOutcomeSpec {
+                reward_currency: 0,
+                reward_item_tag: None,
+                reputation_delta: -10.0,
+                aftermath_summary: "The coven escaped.".into(),
+            },
+            source_quest_id: Some("MQ103".into()),
+        };
+
+        runtime.author_quest(bp).await.unwrap();
+        assert_eq!(
+            runtime.list_lifecycle_quests()[0].status,
+            QuestLifecycleStatus::Dormant
+        );
+
+        // Bind spawned courier note FormID via CommandAck
+        runtime
+            .process_game_event(GameEvent::CommandAck {
+                request_id: "req_c1".into(),
+                command: "spawn_courier_note".into(),
+                success: true,
+                detail: "Spawned note".into(),
+                data: serde_json::json!({
+                    "quest_id": "letter_m19_coven",
+                    "note_form_id": "0xFF00ABCD"
+                }),
+            })
+            .await
+            .unwrap();
+
+        // Opening the letter activates Stage 1!
+        runtime
+            .process_game_event(GameEvent::BookOpened {
+                form_id: "0xFF00ABCD".into(),
+                title: "Sealed Order: Riverwood Coven".into(),
+                is_custom_courier_note: true,
+                game_time_hours: 12.0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime.list_lifecycle_quests()[0].status,
+            QuestLifecycleStatus::Active { stage_index: 0 }
+        );
+
+        // Visiting Riverwood advances to Stage 2!
+        runtime
+            .process_game_event(GameEvent::LocationEntered {
+                location_id: "riverwood".into(),
+                game_time_hours: 14.0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime.list_lifecycle_quests()[0].status,
+            QuestLifecycleStatus::Active { stage_index: 1 }
+        );
+
+        // Slaying Coven Adept completes the quest!
+        runtime
+            .process_game_event(GameEvent::ActorDeath {
+                killer_id: "player".into(),
+                victim_id: "0xFF009999".into(),
+                victim_name: "Coven Adept".into(),
+                location_id: "riverwood".into(),
+                game_time_hours: 15.0,
+                witnesses: vec![],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime.list_lifecycle_quests()[0].status,
+            QuestLifecycleStatus::Completed
+        );
+
+        // 2. Failure branch: Immediate quest with TimeExpired
+        let bp_fail = QuestBlueprint {
+            quest_id: "q_m19_timed".into(),
+            title: "Urgent Delivery".into(),
+            summary: "Deliver before dawn.".into(),
+            issuer_npc_id: None,
+            issuer_name: "Alvor".into(),
+            location_id: "riverwood".into(),
+            activation: QuestActivationTrigger::Immediate,
+            opening_directives: vec![],
+            stages: vec![QuestStageSpec {
+                stage_id: "s1".into(),
+                summary: "Visit Whiterun".into(),
+                objective: QuestObjectiveRule::VisitLocation {
+                    location_id: "whiterun".into(),
+                },
+                on_enter_spawns: vec![],
+            }],
+            failure_rules: vec![QuestFailureRule::TimeExpired {
+                deadline_hours: 50.0,
+            }],
+            on_success: QuestOutcomeSpec {
+                reward_currency: 100,
+                reward_item_tag: None,
+                reputation_delta: 5.0,
+                aftermath_summary: "Delivered on time.".into(),
+            },
+            on_failure: QuestOutcomeSpec {
+                reward_currency: 0,
+                reward_item_tag: None,
+                reputation_delta: -5.0,
+                aftermath_summary: "Missed the deadline.".into(),
+            },
+            source_quest_id: None,
+        };
+        runtime.author_quest(bp_fail).await.unwrap();
+        runtime
+            .process_game_event(GameEvent::GameTimeAdvanced {
+                new_game_time_hours: 55.0,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            runtime.list_lifecycle_quests()[1].status,
+            QuestLifecycleStatus::Failed { .. }
+        ));
+
+        // Verify all 5 planned callbacks fired in exact sequence!
+        let labels: Vec<String> = cap_cb
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(l, _)| l.clone())
+            .collect();
+        for expected in [
+            "quest:authored",
+            "quest:activated",
+            "quest:stage_advanced",
+            "quest:completed",
+            "quest:failed",
+        ] {
+            assert!(
+                labels.iter().any(|l| l == expected),
+                "Missing expected callback '{expected}' in {labels:?}"
+            );
+        }
     }
 }

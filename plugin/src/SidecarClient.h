@@ -24,7 +24,8 @@ public:
     void SendActorDeath(const std::string& killerId, const std::string& victimId, const std::string& victimName, const std::string& locationId, double gameTimeHours, const std::vector<std::string>& witnesses);
     void SendPlayerDied(const std::string& killerId, const std::string& locationId, double gameTimeHours);
     void SendCrimeDetected(const std::string& actorId, const std::string& crimeKind, const std::string& locationId, double gameTimeHours, const std::vector<std::string>& witnesses, float reputationDelta);
-    void SendQuestStageChanged(const std::string& questId, uint32_t stage, const std::string& locationId, double gameTimeHours, const std::string& summary, const std::vector<std::string>& witnesses);
+    void SendQuestStageChanged(const std::string& questId, uint32_t stage, const std::string& locationId, double gameTimeHours, const std::string& summary, const std::vector<std::string>& witnesses, const std::string& questName = "", const std::string& questType = "", bool isCompleted = false);
+    void SendBookOpened(const std::string& formId, const std::string& title, bool isCustomCourierNote, double gameTimeHours);
     void SendPerceptionSnapshotJson(const std::string& locationId, bool isInterior, double gameTimeHours, const std::string& observationsJsonArray);
     void SendCommandAck(const std::string& requestId, const std::string& command, bool success, const std::string& detail, const std::string& dataJson = "{}");
     void SendPlayerConsentResult(const std::string& requestId, const std::string& npcId, bool accepted, const std::string& itemFormId, int amount);

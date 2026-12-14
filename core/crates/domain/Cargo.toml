@@ -8,6 +8,7 @@ description = "Game-agnostic hexagonal Domain Core for AI NPC communication, per
 
 [dependencies]
 async-trait.workspace = true
+consequence-engine = { path = "../consequence-engine" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -189,7 +189,33 @@ RE::BSEventNotifyControl WorldEventListener::ProcessEvent(
     }
 
     std::string questId = WitnessResolver::FormatFormId(event->formID);
-    std::string summary = "Quest " + questId + " advanced to stage " + std::to_string(event->stage);
+    std::string questName;
+    std::string questType;
+    bool isCompleted = false;
+    if (auto* quest = RE::TESForm::LookupByID<RE::TESQuest>(event->formID)) {
+        if (quest->GetName() && quest->GetName()[0] != '\0') {
+            questName = quest->GetName();
+        }
+        isCompleted = quest->IsCompleted();
+        switch (quest->GetType()) {
+            case RE::QUEST_DATA::Type::kMainQuest: questType = "MainQuest"; break;
+            case RE::QUEST_DATA::Type::kMagesGuild: questType = "MagesGuild"; break;
+            case RE::QUEST_DATA::Type::kThievesGuild: questType = "ThievesGuild"; break;
+            case RE::QUEST_DATA::Type::kDarkBrotherhood: questType = "DarkBrotherhood"; break;
+            case RE::QUEST_DATA::Type::kCompanionsQuest: questType = "Companions"; break;
+            case RE::QUEST_DATA::Type::kMiscellaneous: questType = "Miscellaneous"; break;
+            case RE::QUEST_DATA::Type::kDaedric: questType = "Daedric"; break;
+            case RE::QUEST_DATA::Type::kSideQuest: questType = "SideQuest"; break;
+            case RE::QUEST_DATA::Type::kCivilWar: questType = "CivilWar"; break;
+            case RE::QUEST_DATA::Type::kDLC01_Vampire: questType = "Dawnguard"; break;
+            case RE::QUEST_DATA::Type::kDLC02_Dragonborn: questType = "Dragonborn"; break;
+            default: questType = "Quest"; break;
+        }
+    }
+    std::string label = questName.empty() ? questId : ("'" + questName + "' (" + questId + ")");
+    std::string summary = isCompleted
+        ? ("Completed " + (questType.empty() ? std::string("Quest") : questType) + " " + label + " at stage " + std::to_string(event->stage))
+        : ("Quest " + label + " advanced to stage " + std::to_string(event->stage));
     auto witnesses = WitnessResolver::ResolveWitnesses(player, 40.0f, WitnessChannel::Sight);
     auto loc = WitnessResolver::ResolveLocationId(player);
     SidecarClient::GetSingleton()->SendQuestStageChanged(
@@ -198,7 +224,10 @@ RE::BSEventNotifyControl WorldEventListener::ProcessEvent(
         loc,
         CurrentGameHours(),
         summary,
-        witnesses
+        witnesses,
+        questName,
+        questType,
+        isCompleted
     );
     return RE::BSEventNotifyControl::kContinue;
 }

@@ -9,6 +9,7 @@ pub mod perception;
 pub mod ports;
 pub mod prompt_engine;
 pub mod protocol;
+pub mod quest_lifecycle;
 pub mod quest_templates;
 pub mod rumor;
 pub mod scheduler;
@@ -46,6 +47,9 @@ pub use prompt_engine::{
     RenderedPrompt, default_global_blocks,
 };
 pub use protocol::{Envelope, GameCommand, GameEvent, InputMode};
+pub use quest_lifecycle::{
+    QuestLifecycleEngine, QuestLifecycleStatus, QuestTransitionEvent, TrackedQuest,
+};
 pub use quest_templates::{
     ActiveTemplateQuest, QuestTemplateEngine, QuestTemplateKind, QuestTemplateRequest,
     QuestTransition, TemplateQuestStatus,

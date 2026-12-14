@@ -98,6 +98,15 @@ pub enum GameEvent {
         summary: String,
         #[serde(default)]
         witnesses: Vec<EntityId>,
+        /// Optional human-readable Skyrim quest title (e.g. "Bleak Falls Barrow", M19-2 / journal#393).
+        #[serde(default)]
+        quest_name: Option<String>,
+        /// Optional Skyrim quest category (e.g. "SideQuest", "MainQuest", M19-2 / journal#393).
+        #[serde(default)]
+        quest_type: Option<String>,
+        /// True when `RE::TESQuest::IsCompleted()` is true (M19-2 / journal#393).
+        #[serde(default)]
+        is_completed: bool,
     },
     RadiantBanterTriggered {
         npc_a: EntityId,
@@ -148,6 +157,29 @@ pub enum GameEvent {
     SetBanterInterval {
         seconds: u64,
     },
+    /// Native Skyrim `BookMenu` opened event (M19-2, journal#388): fires the exact millisecond the
+    /// player opens a book or custom AI courier letter, enabling `OnReadLetter` quest activation.
+    BookOpened {
+        form_id: String,
+        title: String,
+        #[serde(default)]
+        is_custom_courier_note: bool,
+        game_time_hours: f64,
+    },
+    /// Actor/player acquired an item (M19, journal#388): enables `OnAcquireItem` / `AcquireItem` / `DeliverItem`.
+    ItemAcquired {
+        actor_id: EntityId,
+        item_id: String,
+        item_name: String,
+        #[serde(default = "default_one_i32")]
+        count: i32,
+        location_id: EntityId,
+        game_time_hours: f64,
+    },
+}
+
+fn default_one_i32() -> i32 {
+    1
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -439,5 +471,38 @@ impl<T> Envelope<T> {
             ts_game,
             body,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m19_2_book_opened_and_enriched_quest_stage_changed_roundtrip() {
+        let raw_book = r#"{"id":"ev-1","ts_game":32.5,"body":{"type":"book_opened","payload":{"form_id":"0xFF000C2B","title":"Urgent Summons","is_custom_courier_note":true,"game_time_hours":32.5}}}"#;
+        let env: Envelope<GameEvent> = serde_json::from_str(raw_book).expect("parse book_opened");
+        assert!(matches!(
+            env.body,
+            GameEvent::BookOpened {
+                ref form_id,
+                ref title,
+                is_custom_courier_note: true,
+                ..
+            } if form_id == "0xFF000C2B" && title == "Urgent Summons"
+        ));
+
+        let raw_quest = r#"{"id":"ev-2","ts_game":33.0,"body":{"type":"quest_stage_changed","payload":{"quest_id":"0x0002C437","stage":200,"location_id":"whiterun","game_time_hours":33.0,"summary":"Completed SideQuest 'Amren's Family Sword'","witnesses":[],"quest_name":"Amren's Family Sword","quest_type":"SideQuest","is_completed":true}}}"#;
+        let env_q: Envelope<GameEvent> =
+            serde_json::from_str(raw_quest).expect("parse enriched quest_stage_changed");
+        assert!(matches!(
+            env_q.body,
+            GameEvent::QuestStageChanged {
+                ref quest_name,
+                ref quest_type,
+                is_completed: true,
+                ..
+            } if quest_name.as_deref() == Some("Amren's Family Sword") && quest_type.as_deref() == Some("SideQuest")
+        ));
     }
 }

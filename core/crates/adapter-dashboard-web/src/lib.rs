@@ -113,6 +113,12 @@ pub struct SimQuestStageRequest {
     pub summary: String,
     #[serde(default)]
     pub witnesses: Vec<String>,
+    #[serde(default)]
+    pub quest_name: Option<String>,
+    #[serde(default)]
+    pub quest_type: Option<String>,
+    #[serde(default)]
+    pub is_completed: bool,
 }
 
 #[derive(Deserialize)]
@@ -123,6 +129,12 @@ pub struct SimRadiantBanterRequest {
     pub game_time_hours: f64,
     #[serde(default)]
     pub witnesses: Vec<String>,
+    #[serde(default)]
+    pub quest_name: Option<String>,
+    #[serde(default)]
+    pub quest_type: Option<String>,
+    #[serde(default)]
+    pub is_completed: bool,
 }
 
 #[derive(Deserialize)]
@@ -143,6 +155,8 @@ pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
         .route("/api/commits", get(commits_handler))
         .route("/api/graph", get(graph_handler))
         .route("/api/quests", get(quests_handler))
+        .route("/api/quests/lifecycle", get(quests_lifecycle_list_handler))
+        .route("/api/quests/author", post(quests_author_handler))
         .route("/api/aftermath", get(aftermath_handler))
         .route("/api/gossip", get(gossip_handler))
         .route("/api/awareness", get(awareness_list_handler))
@@ -269,6 +283,56 @@ async fn world_sim_consequence_handler(
             })),
         )
             .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// M19-3: Lists all declarative multi-stage quests tracked by `QuestLifecycleEngine`
+/// plus the player's recent Skyrim + AI quest history.
+async fn quests_lifecycle_list_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+) -> impl IntoResponse {
+    let quests = rt.list_lifecycle_quests();
+    let player_quest_history = rt.list_player_quest_history();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "count": quests.len(),
+            "quests": quests,
+            "player_quest_history": player_quest_history,
+        })),
+    )
+}
+
+/// M19-3: High-level declarative quest authoring handle for Orchestrator / Dev / UI.
+async fn quests_author_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(blueprint): Json<consequence_engine::QuestBlueprint>,
+) -> impl IntoResponse {
+    let quest_id = blueprint.quest_id.clone();
+    let title = blueprint.title.clone();
+    match rt.author_quest(blueprint).await {
+        Ok(dispatched) => {
+            let tracked = rt
+                .list_lifecycle_quests()
+                .into_iter()
+                .find(|q| q.blueprint.quest_id == quest_id);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "quest_id": quest_id,
+                    "title": title,
+                    "dispatched": dispatched,
+                    "quest": tracked,
+                })),
+            )
+                .into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -1437,6 +1501,9 @@ async fn sim_quest_stage_handler(
         game_time_hours: req.game_time_hours,
         summary: req.summary,
         witnesses: req.witnesses,
+        quest_name: req.quest_name,
+        quest_type: req.quest_type,
+        is_completed: req.is_completed,
     };
     match rt.process_game_event(ev).await {
         Ok(cmds) => (StatusCode::OK, Json(cmds)).into_response(),

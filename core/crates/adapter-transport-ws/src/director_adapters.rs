@@ -31,6 +31,7 @@ pub struct SkyrimKgConsequenceAdapter {
     pub kg: Arc<dyn KnowledgeGraphPort>,
     pub debug_cb: Arc<dyn DebugCallbackPort>,
     pub active_player_name: Arc<Mutex<Option<String>>>,
+    pub player_quest_history: Arc<Mutex<Vec<String>>>,
 }
 
 #[async_trait]
@@ -98,6 +99,12 @@ impl KnowledgeAdapterPort for SkyrimKgConsequenceAdapter {
             .lock()
             .ok()
             .and_then(|g| g.clone());
+        let player_quests = self
+            .player_quest_history
+            .lock()
+            .ok()
+            .map(|list| list.iter().rev().take(10).cloned().collect())
+            .unwrap_or_default();
 
         Ok(KnowledgeSnapshot {
             location_id: location_id.to_string(),
@@ -106,6 +113,7 @@ impl KnowledgeAdapterPort for SkyrimKgConsequenceAdapter {
             recent_facts,
             player_standing: 0.0,
             player_name,
+            player_quests,
         })
     }
 
@@ -239,6 +247,7 @@ pub struct SkyrimGameStreamAdapter {
     pub debug_cb: Arc<dyn DebugCallbackPort>,
     pub archetypes: Arc<SkyrimArchetypeRegistry>,
     pub pending_scenarios: Arc<PendingScenarioQueue>,
+    pub quest_lifecycle: Arc<Mutex<domain::QuestLifecycleEngine>>,
 }
 
 impl SkyrimGameStreamAdapter {
@@ -442,6 +451,107 @@ impl SkyrimGameStreamAdapter {
                 let _ = self.events_tx.send(entry);
                 1
             }
+            GameDirective::AuthorQuest(bp) => {
+                let bp_owned = (**bp).clone();
+                let activation_json = serde_json::to_value(&bp_owned.activation).unwrap_or_default();
+                let stages_count = bp_owned.stages.len();
+                let source_quest_id = bp_owned.source_quest_id.clone();
+                let transitions = {
+                    let mut engine = self.quest_lifecycle.lock().unwrap();
+                    engine.register_quest(bp_owned, game_time_hours)
+                };
+                let mut total = 1usize;
+                for tr in transitions {
+                    match tr {
+                        domain::QuestTransitionEvent::Authored {
+                            quest_id,
+                            title,
+                            dormant,
+                            opening_directives,
+                        } => {
+                            self.debug_cb
+                                .emit(
+                                    "quest:authored",
+                                    serde_json::json!({
+                                        "quest_id": quest_id,
+                                        "title": title,
+                                        "dormant": dormant,
+                                        "activation": activation_json,
+                                        "stages_count": stages_count,
+                                        "source_quest_id": source_quest_id,
+                                        "game_time_hours": game_time_hours,
+                                    }),
+                                )
+                                .await;
+                            let entry = SessionJournalEntry {
+                                id: Uuid::new_v4().to_string(),
+                                timestamp: Utc::now().to_rfc3339(),
+                                commit_id: None,
+                                kind: "quest_authored".into(),
+                                summary: format!(
+                                    "[QUEST AUTHORED] {title} ({})",
+                                    if dormant { "dormant" } else { "immediate" }
+                                ),
+                                payload: serde_json::json!({
+                                    "quest_id": quest_id,
+                                    "title": title,
+                                    "dormant": dormant,
+                                }),
+                            };
+                            if let Ok(mut list) = self.journal.lock() {
+                                list.push(entry.clone());
+                            }
+                            let _ = self.events_tx.send(entry);
+                            if !opening_directives.is_empty()
+                                && let Ok(n) = Box::pin(
+                                    self.dispatch_directives(&opening_directives, game_time_hours),
+                                )
+                                .await
+                            {
+                                total += n;
+                            }
+                        }
+                        domain::QuestTransitionEvent::Activated {
+                            quest_id,
+                            title,
+                            stage_id,
+                            stage_summary,
+                            on_enter_spawns,
+                        } => {
+                            self.debug_cb
+                                .emit(
+                                    "quest:activated",
+                                    serde_json::json!({
+                                        "quest_id": quest_id,
+                                        "title": title,
+                                        "stage_id": stage_id,
+                                        "stage_summary": stage_summary,
+                                        "game_time_hours": game_time_hours,
+                                    }),
+                                )
+                                .await;
+                            let _ = self
+                                .push_cmd(
+                                    GameCommand::ShowNotification {
+                                        text: format!("[QUEST] Started: {title} - {stage_summary}"),
+                                    },
+                                    game_time_hours,
+                                )
+                                .await;
+                            if !on_enter_spawns.is_empty()
+                                && let Ok(n) = Box::pin(
+                                    self.dispatch_directives(&on_enter_spawns, game_time_hours),
+                                )
+                                .await
+                            {
+                                total += n;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                total
+            }
         }
     }
 }
@@ -524,15 +634,20 @@ impl DirectorLlmPort for SkyrimLlmDirectorAdapter {
             .unwrap_or("Traveler");
 
         let system_directives = concat!(
-            "You are the Skyrim Global AI Consequence Director. Given an off-screen world event and local settlement context, ",
-            "invent a vivid, lore-friendly cascading RPG consequence (aftermath, courier contract, and custom legendary item). ",
+            "You are the Skyrim Global AI Consequence Director. Given a world event, player deed, or completed player quest, ",
+            "invent a vivid, lore-friendly cascading RPG consequence (aftermath, courier letter, custom item, or multi-stage quest). ",
+            "You NEVER use raw engine plumbing — use high-level semantic handles only. ",
             "Respond ONLY with compact JSON matching: ",
             "{\"aftermath_summary\":\"<1-2 sentences>\",\"local_actor_memory\":\"<1 sentence>\",",
             "\"contract_sender\":\"<NPC or patron name>\",\"contract_title\":\"<short courier letter title>\",",
             "\"contract_body\":\"<2 sentences addressed directly to the recipient by their character name; NEVER call them 'Dragonborn' unless their name is Dragonborn>\",\"reward_currency\":650,",
             "\"custom_item_name\":\"<unique legendary Skyrim weapon/item name>\",\"custom_item_lore\":\"<1 sentence>\",",
             "\"base_archetype_id\":\"<keep provided hex FormID>\",\"power_multiplier\":1.65,",
-            "\"agent_reaction_prompt\":\"<1 sentence directing local NPCs how to react>\"}. ",
+            "\"agent_reaction_prompt\":\"<1 sentence directing local NPCs how to react>\",",
+            "\"authored_quest\":null,\"skip_sequel_reason\":null}. ",
+            "[EXPERIMENTAL QUEST SEQUELS]: When event_kind is 'player_quest_completed', examine the player's quest history and decide whether a narrative sequel makes sense. ",
+            "If the quest is already neatly concluded and needs no sequel, set \"skip_sequel_reason\" to a short explanation and leave \"authored_quest\":null. ",
+            "If a compelling sequel fits, you may populate \"authored_quest\" with a declarative QuestBlueprint (quest_id, title, summary, issuer_name, location_id, activation: {\"trigger\":\"on_read_letter\",\"letter_id\":\"...\"} or {\"trigger\":\"on_talk_to_npc\",\"npc_id\":\"...\"}, opening_directives, stages, failure_rules, on_success, on_failure). ",
             "No markdown fences."
         )
         .to_string();
@@ -588,7 +703,7 @@ impl DirectorLlmPort for SkyrimLlmDirectorAdapter {
                 nearby_items: vec![],
             },
             user_message: format!(
-                "Recipient (player character name): {}\nAddress the courier letter directly to {} by name (do NOT use 'Dragonborn').\nEvent: [{}] {} in {} ({})\nActor: {}\nLocal residents: {}\nRecent local history: {}\nBase item FormID to use: {}\nAvailable semantic archetypes for optional extra_directives: {}",
+                "Recipient (player character name): {}\nAddress the courier letter directly to {} by name (do NOT use 'Dragonborn').\nEvent: [{}] {} in {} ({})\nActor: {}\nLocal residents: {}\nRecent local history: {}\nPlayer quest history (vanilla + AI): {}\nBase item FormID to use: {}\nAvailable semantic archetypes for optional extra_directives: {}",
                 recipient_name,
                 recipient_name,
                 signal.event_kind,
@@ -598,6 +713,7 @@ impl DirectorLlmPort for SkyrimLlmDirectorAdapter {
                 signal.primary_actor_name.as_deref().unwrap_or("Local figure"),
                 if local_names.is_empty() { "none".into() } else { local_names.join(", ") },
                 if snapshot.recent_facts.is_empty() { "none".into() } else { snapshot.recent_facts.join("; ") },
+                if snapshot.player_quests.is_empty() { "none".into() } else { snapshot.player_quests.join("; ") },
                 fallback_archetype_id,
                 self.archetypes.prompt_menu(),
             ),

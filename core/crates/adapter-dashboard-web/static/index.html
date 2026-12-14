@@ -1011,16 +1011,31 @@ window.triggerWorldviewTick = async () => {
 async function loadQuestsAndAftermath() {
   if (!state.selectedCommit) return;
   const q = new URLSearchParams({ commit_id: state.selectedCommit }).toString();
-  const [quests, aftermath, gossip] = await Promise.all([
+  const [quests, lifecycle, aftermath, gossip] = await Promise.all([
     fetchJson('/api/quests?' + q),
+    fetchJson('/api/quests/lifecycle').catch(() => ({ quests: [], player_quest_history: [] })),
     fetchJson('/api/aftermath?' + q),
     fetchJson('/api/gossip?' + q)
   ]);
-  document.getElementById('questCount').textContent = quests.length || 0;
+  const lcQuests = (lifecycle && lifecycle.quests) || [];
+  document.getElementById('questCount').textContent = (quests.length || 0) + lcQuests.length;
   document.getElementById('aftermathCount').textContent = aftermath.length || 0;
   document.getElementById('gossipCount').textContent = (gossip.nodes || []).length;
   const ql = document.getElementById('questList');
   ql.innerHTML = '';
+  lcQuests.forEach(item => {
+    const bp = item.blueprint || {};
+    const st = item.status || {};
+    const stName = (st.state || 'dormant').toUpperCase();
+    const activeIdx = typeof st.stage_index === 'number' ? st.stage_index : -1;
+    const trig = bp.activation ? (bp.activation.trigger || 'immediate') : 'immediate';
+    const seqBadge = bp.source_quest_id ? ` • [EXP SEQUEL: ${esc(bp.source_quest_id)}]` : '';
+    const stagesHtml = (bp.stages || []).map((s, i) => {
+      const mark = st.state === 'completed' || (activeIdx >= 0 && i < activeIdx) ? '✅' : (i === activeIdx ? '▶' : '○');
+      return `<div style="font-size:11px;color:${i === activeIdx ? '#ffd54f' : 'var(--muted)'}">${mark} ${esc(s.summary)}</div>`;
+    }).join('');
+    ql.innerHTML += `<div class="journal-entry"><div class="journal-kind">${esc(stName)} • trigger: ${esc(trig)} • ${esc(bp.location_id || '')}${seqBadge}</div><div style="font-weight:600;margin-top:2px">${esc(bp.title || '')}</div><div style="color:var(--muted);margin-top:2px">${esc(bp.summary || '')}</div><div style="margin-top:4px">${stagesHtml}</div></div>`;
+  });
   (quests || []).forEach(item => {
     ql.innerHTML += `<div class="journal-entry"><div class="journal-kind">${esc(item.delivery)} • ${esc(item.status)} • ${item.reward_gold}g</div><div style="font-weight:600;margin-top:2px">${esc(item.title)}</div><div style="color:var(--muted);margin-top:2px">${esc(item.micro_story)}</div></div>`;
   });

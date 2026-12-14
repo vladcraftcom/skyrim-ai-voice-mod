@@ -49,6 +49,10 @@ pub struct KnowledgeSnapshot {
     /// director prompts address the player personally instead of generic titles.
     #[serde(default)]
     pub player_name: Option<String>,
+    /// Recent active and completed player quests (vanilla + AI-authored) so the Orchestrator
+    /// can weave narrative follow-ups and sequels.
+    #[serde(default)]
+    pub player_quests: Vec<String>,
 }
 
 /// Normalized world/simulation event entering the `ConsequenceDirector` from any game stream.
@@ -181,6 +185,142 @@ pub enum GameDirective {
         #[serde(default)]
         summary: String,
     },
+    /// High-level declarative quest authoring handle (M19): registers a complete multi-stage
+    /// quest with activation trigger, chained objectives, failure rules, bundled spawns, and
+    /// success/failure outcome bundles. Zero raw game FormIDs or engine plumbing.
+    AuthorQuest(Box<QuestBlueprint>),
+}
+
+impl GameDirective {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            GameDirective::DeliverContract { .. } => "deliver_contract",
+            GameDirective::SpawnCustomArtifact { .. } => "spawn_custom_artifact",
+            GameDirective::NotifyPlayer { .. } => "notify_player",
+            GameDirective::AgentReactionDirective { .. } => "agent_reaction_directive",
+            GameDirective::SpawnActors { .. } => "spawn_actors",
+            GameDirective::SpawnSkirmish { .. } => "spawn_skirmish",
+            GameDirective::AuthorQuest(_) => "author_quest",
+        }
+    }
+}
+
+/// How an authored quest transitions from `Dormant` to `Active` (M19).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "trigger", rename_all = "snake_case")]
+pub enum QuestActivationTrigger {
+    /// Starts immediately upon authoring.
+    Immediate,
+    /// Stays `Dormant` until the player opens & reads the specified courier letter / book.
+    OnReadLetter { letter_id: String },
+    /// Stays `Dormant` until the player speaks with the specified NPC.
+    OnTalkToNpc {
+        npc_id: String,
+        #[serde(default)]
+        location_id: Option<String>,
+    },
+    /// Stays `Dormant` until the player enters the specified location.
+    OnEnterLocation { location_id: String },
+    /// Stays `Dormant` until the player acquires the specified quest item.
+    OnAcquireItem { item_id: String },
+}
+
+/// Completion rule for a single stage inside a multi-stage `QuestBlueprint` (M19).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "rule", rename_all = "snake_case")]
+pub enum QuestObjectiveRule {
+    KillTarget {
+        target_tag: String,
+        target_name: String,
+    },
+    TalkToNpc {
+        npc_id: String,
+        npc_name: String,
+        #[serde(default)]
+        location_id: Option<String>,
+    },
+    ReadLetter {
+        letter_id: String,
+    },
+    AcquireItem {
+        item_tag: String,
+        item_name: String,
+    },
+    DeliverItem {
+        item_tag: String,
+        recipient_npc_id: String,
+        recipient_name: String,
+    },
+    VisitLocation {
+        location_id: String,
+    },
+    ClearSkirmish {
+        skirmish_tag: String,
+        location_id: String,
+    },
+}
+
+/// Condition that immediately fails an active (or dormant) quest (M19).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "rule", rename_all = "snake_case")]
+pub enum QuestFailureRule {
+    /// A protected NPC or quest-giver died.
+    NpcDied {
+        npc_tag: String,
+        npc_name: String,
+    },
+    /// In-game calendar time exceeded `deadline_hours`.
+    TimeExpired { deadline_hours: f64 },
+    /// Player was caught committing a crime in the patron's settlement.
+    CrimeCommittedIn { location_id: String },
+}
+
+/// One stage in a chained multi-stage quest (M19).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuestStageSpec {
+    pub stage_id: String,
+    pub summary: String,
+    pub objective: QuestObjectiveRule,
+    /// Directives automatically materialized through `ScenarioExecutionRouter` when this stage begins.
+    #[serde(default)]
+    pub on_enter_spawns: Vec<GameDirective>,
+}
+
+/// Outcome bundle applied on quest completion or failure (M19).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct QuestOutcomeSpec {
+    #[serde(default)]
+    pub reward_currency: i32,
+    #[serde(default)]
+    pub reward_item_tag: Option<String>,
+    #[serde(default)]
+    pub reputation_delta: f32,
+    pub aftermath_summary: String,
+}
+
+/// High-level declarative quest blueprint authored by the Orchestrator (M19).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuestBlueprint {
+    pub quest_id: String,
+    pub title: String,
+    pub summary: String,
+    #[serde(default)]
+    pub issuer_npc_id: Option<String>,
+    pub issuer_name: String,
+    pub location_id: String,
+    pub activation: QuestActivationTrigger,
+    /// Directives dispatched immediately upon authoring (e.g., `DeliverContract` courier letter
+    /// that carries `letter_id` matching `QuestActivationTrigger::OnReadLetter`).
+    #[serde(default)]
+    pub opening_directives: Vec<GameDirective>,
+    pub stages: Vec<QuestStageSpec>,
+    #[serde(default)]
+    pub failure_rules: Vec<QuestFailureRule>,
+    pub on_success: QuestOutcomeSpec,
+    pub on_failure: QuestOutcomeSpec,
+    /// Optional provenance tag when authored as an `[EXPERIMENTAL]` sequel to a completed quest.
+    #[serde(default)]
+    pub source_quest_id: Option<String>,
 }
 
 fn default_one() -> u32 {
@@ -233,6 +373,13 @@ pub struct LlmConsequenceDraft {
     /// Optional additional scenario directives proposed by the LLM Director (e.g., `SpawnActors`, `SpawnSkirmish`).
     #[serde(default)]
     pub extra_directives: Vec<GameDirective>,
+    /// Optional full multi-stage quest blueprint authored by the LLM Director (M19).
+    #[serde(default)]
+    pub authored_quest: Option<QuestBlueprint>,
+    /// Optional rationale when the LLM Director intentionally decides NOT to author a sequel
+    /// for a completed player quest (`[EXPERIMENTAL]` quest follow-up mode).
+    #[serde(default)]
+    pub skip_sequel_reason: Option<String>,
 }
 
 /// Concrete cascading consequence plan produced, committed, and dispatched by `ConsequenceDirector`.
@@ -259,6 +406,10 @@ pub struct ConsequencePlan {
     pub game_time_hours: f64,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Rate-limiting and mode configuration for `ConsequenceDirector`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConsequencePolicy {
@@ -267,6 +418,10 @@ pub struct ConsequencePolicy {
     pub min_significance: f32,
     pub cooldown_secs: u64,
     pub max_per_session: usize,
+    /// `[EXPERIMENTAL]` Allow the LLM Orchestrator to evaluate completed player quests and
+    /// optionally author narrative follow-up / sequel quests (journal#393).
+    #[serde(default = "default_true")]
+    pub experimental_quest_sequels: bool,
 }
 
 impl Default for ConsequencePolicy {
@@ -277,6 +432,7 @@ impl Default for ConsequencePolicy {
             min_significance: 0.70,
             cooldown_secs: 45,
             max_per_session: 25,
+            experimental_quest_sequels: true,
         }
     }
 }

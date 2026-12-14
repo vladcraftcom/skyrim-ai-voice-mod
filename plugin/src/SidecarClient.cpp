@@ -322,7 +322,7 @@ void SidecarClient::SendCrimeDetected(const std::string& actorId, const std::str
     EnqueueJson(oss.str());
 }
 
-void SidecarClient::SendQuestStageChanged(const std::string& questId, uint32_t stage, const std::string& locationId, double gameTimeHours, const std::string& summary, const std::vector<std::string>& witnesses) {
+void SidecarClient::SendQuestStageChanged(const std::string& questId, uint32_t stage, const std::string& locationId, double gameTimeHours, const std::string& summary, const std::vector<std::string>& witnesses, const std::string& questName, const std::string& questType, bool isCompleted) {
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(2)
         << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":" << gameTimeHours << ",\"body\":{"
@@ -332,7 +332,27 @@ void SidecarClient::SendQuestStageChanged(const std::string& questId, uint32_t s
         << "\"location_id\":\"" << EscapeJson(locationId) << "\","
         << "\"game_time_hours\":" << gameTimeHours << ","
         << "\"summary\":\"" << EscapeJson(summary) << "\","
-        << "\"witnesses\":" << FormatStringArrayJson(witnesses) << "}}}";
+        << "\"witnesses\":" << FormatStringArrayJson(witnesses) << ","
+        << "\"is_completed\":" << (isCompleted ? "true" : "false");
+    if (!questName.empty()) {
+        oss << ",\"quest_name\":\"" << EscapeJson(questName) << "\"";
+    }
+    if (!questType.empty()) {
+        oss << ",\"quest_type\":\"" << EscapeJson(questType) << "\"";
+    }
+    oss << "}}}";
+    EnqueueJson(oss.str());
+}
+
+void SidecarClient::SendBookOpened(const std::string& formId, const std::string& title, bool isCustomCourierNote, double gameTimeHours) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":" << gameTimeHours << ",\"body\":{"
+        << "\"type\":\"book_opened\",\"payload\":{"
+        << "\"form_id\":\"" << EscapeJson(formId) << "\","
+        << "\"title\":\"" << EscapeJson(title) << "\","
+        << "\"is_custom_courier_note\":" << (isCustomCourierNote ? "true" : "false") << ","
+        << "\"game_time_hours\":" << gameTimeHours << "}}}";
     EnqueueJson(oss.str());
 }
 

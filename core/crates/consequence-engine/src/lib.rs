@@ -16,7 +16,8 @@ pub use engine::ConsequenceDirector;
 pub use model::{
     ActorRef, ConsequencePlan, ConsequencePolicy, DirectorStatus, EngineError, EngineResult,
     EvaluationOutcome, GameDirective, InboundWorldSignal, KnowledgeSnapshot, KnowledgeWriteIntent,
-    LlmConsequenceDraft, ScenarioDirectiveRequest,
+    LlmConsequenceDraft, QuestActivationTrigger, QuestBlueprint, QuestFailureRule,
+    QuestObjectiveRule, QuestOutcomeSpec, QuestStageSpec, ScenarioDirectiveRequest,
 };
 pub use ports::{
     DirectorLlmPort, DirectorTelemetryPort, GameStreamAdapterPort, KnowledgeAdapterPort,
@@ -141,6 +142,7 @@ mod tests {
                 recent_facts: vec!["Emission swept Lesser Zone at dawn.".into()],
                 player_standing: 15.0,
                 player_name: Some("Skif".into()),
+                player_quests: vec![],
             },
             committed: Mutex::new(Vec::new()),
         });
@@ -160,6 +162,7 @@ mod tests {
                 min_significance: 0.6,
                 cooldown_secs: 60,
                 max_per_session: 10,
+                experimental_quest_sequels: true,
             },
         );
 
@@ -227,6 +230,7 @@ mod tests {
                 recent_facts: vec![],
                 player_standing: 5.0,
                 player_name: Some("James".into()),
+                player_quests: vec![],
             },
             committed: Mutex::new(Vec::new()),
         });
@@ -247,6 +251,8 @@ mod tests {
                 power_multiplier: Some(1.85),
                 agent_reaction_prompt: Some("Speak with awe about Skyforge Dawnbreaker.".into()),
                 extra_directives: vec![],
+                authored_quest: None,
+                skip_sequel_reason: None,
             }),
         });
         let telemetry = Arc::new(RecordingTelemetry::new());
@@ -262,6 +268,7 @@ mod tests {
                 min_significance: 0.7,
                 cooldown_secs: 120,
                 max_per_session: 5,
+                experimental_quest_sequels: true,
             },
         );
 
@@ -318,6 +325,7 @@ mod tests {
                 recent_facts: vec![],
                 player_standing: 0.0,
                 player_name: Some("James".into()),
+                player_quests: vec![],
             },
             committed: Mutex::new(Vec::new()),
         });
@@ -465,5 +473,88 @@ mod tests {
         let events = telemetry.events.lock().unwrap().clone();
         assert!(events.contains(&"director:consequence_committed".to_string()));
         assert!(events.contains(&"director:directives_dispatched".to_string()));
+    }
+
+    #[test]
+    fn m19_1_author_quest_blueprint_serde_roundtrip() {
+        let bp = QuestBlueprint {
+            quest_id: "quest_m19_necromancer_sequel".into(),
+            title: "Ashes of the Dark Coven".into(),
+            summary: "Investigate a splinter coven spotted near Riverwood.".into(),
+            issuer_npc_id: Some("0x00013478".into()),
+            issuer_name: "Proventus Avenicci".into(),
+            location_id: "riverwood".into(),
+            activation: QuestActivationTrigger::OnReadLetter {
+                letter_id: "letter_coven_summons".into(),
+            },
+            opening_directives: vec![GameDirective::DeliverContract {
+                quest_id: "letter_coven_summons".into(),
+                sender: "Proventus Avenicci".into(),
+                title: "A Dark Rumor in Riverwood".into(),
+                body: "Open this letter to begin the investigation.".into(),
+                target_location_id: "riverwood".into(),
+                reward_currency: 500,
+            }],
+            stages: vec![
+                QuestStageSpec {
+                    stage_id: "stage_1_travel".into(),
+                    summary: "Travel to Riverwood".into(),
+                    objective: QuestObjectiveRule::VisitLocation {
+                        location_id: "riverwood".into(),
+                    },
+                    on_enter_spawns: vec![GameDirective::SpawnActors {
+                        encounter_id: "enc_coven_leader".into(),
+                        archetype_id: "bandit".into(),
+                        count: 1,
+                        custom_name: Some("Coven Adept".into()),
+                        location_id: "riverwood".into(),
+                        hostile_to_player: true,
+                        faction_tag: Some("necromancer".into()),
+                    }],
+                },
+                QuestStageSpec {
+                    stage_id: "stage_2_slay".into(),
+                    summary: "Defeat the Coven Adept".into(),
+                    objective: QuestObjectiveRule::KillTarget {
+                        target_tag: "enc_coven_leader".into(),
+                        target_name: "Coven Adept".into(),
+                    },
+                    on_enter_spawns: vec![],
+                },
+            ],
+            failure_rules: vec![
+                QuestFailureRule::NpcDied {
+                    npc_tag: "0x00013478".into(),
+                    npc_name: "Proventus Avenicci".into(),
+                },
+                QuestFailureRule::TimeExpired {
+                    deadline_hours: 120.0,
+                },
+                QuestFailureRule::CrimeCommittedIn {
+                    location_id: "whiterun".into(),
+                },
+            ],
+            on_success: QuestOutcomeSpec {
+                reward_currency: 500,
+                reward_item_tag: Some("item_coven_blade".into()),
+                reputation_delta: 20.0,
+                aftermath_summary: "The splinter coven near Riverwood has been crushed.".into(),
+            },
+            on_failure: QuestOutcomeSpec {
+                reward_currency: 0,
+                reward_item_tag: None,
+                reputation_delta: -15.0,
+                aftermath_summary: "The coven escaped into the hills.".into(),
+            },
+            source_quest_id: Some("MQ103".into()),
+        };
+
+        let directive = GameDirective::AuthorQuest(Box::new(bp.clone()));
+        assert_eq!(directive.kind(), "author_quest");
+
+        let json = serde_json::to_string(&directive).expect("serialize AuthorQuest");
+        assert!(json.contains("\"kind\":\"author_quest\""));
+        let decoded: GameDirective = serde_json::from_str(&json).expect("deserialize AuthorQuest");
+        assert_eq!(decoded, directive);
     }
 }

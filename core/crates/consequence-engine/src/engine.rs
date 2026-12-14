@@ -112,6 +112,11 @@ impl ConsequenceDirector {
             let st = self.state.lock().unwrap();
             let reason = if !force && !st.policy.enabled {
                 Some("director_disabled".to_string())
+            } else if !force
+                && signal.event_kind == "player_quest_completed"
+                && !st.policy.experimental_quest_sequels
+            {
+                Some("experimental_quest_sequels_disabled".to_string())
             } else if !force && signal.significance < st.policy.min_significance {
                 Some(format!(
                     "below_min_significance ({:.2} < {:.2})",
@@ -194,6 +199,33 @@ impl ConsequenceDirector {
         } else {
             None
         };
+
+        // [EXPERIMENTAL] Quest Follow-Up / Sequel mode: allow the LLM Orchestrator to
+        // intentionally decide that a completed quest does NOT warrant a narrative sequel.
+        if signal.event_kind == "player_quest_completed"
+            && let Some(ref draft) = llm_draft
+            && draft.authored_quest.is_none()
+            && let Some(ref reason) = draft.skip_sequel_reason
+            && !reason.trim().is_empty()
+        {
+            let skip = format!("experimental_sequel_skipped: {}", reason.trim());
+            self.telemetry
+                .emit(
+                    "director:signal_evaluated",
+                    serde_json::json!({
+                        "signal_id": signal.signal_id,
+                        "game_id": signal.game_id,
+                        "event_kind": signal.event_kind,
+                        "location_id": signal.location_id,
+                        "significance": signal.significance,
+                        "force": force,
+                        "accepted": false,
+                        "skip_reason": skip,
+                    }),
+                )
+                .await;
+            return Ok(EvaluationOutcome::Skipped { reason: skip });
+        }
 
         let mut plan = self.build_plan(
             tmpl,
@@ -547,38 +579,49 @@ impl ConsequenceDirector {
             .map(|s| s.to_string())
             .or_else(|| primary_actor_id.clone());
 
-        let mut game_directives = vec![
-            GameDirective::DeliverContract {
+        let authored_quest_has_contract = llm_draft
+            .as_ref()
+            .and_then(|d| d.authored_quest.as_ref())
+            .map(|q| {
+                q.opening_directives
+                    .iter()
+                    .any(|dir| matches!(dir, GameDirective::DeliverContract { .. }))
+            })
+            .unwrap_or(false);
+
+        let mut game_directives = Vec::new();
+        if !authored_quest_has_contract {
+            game_directives.push(GameDirective::DeliverContract {
                 quest_id: format!("quest_{consequence_id}"),
                 sender: contract_sender,
                 title: contract_title,
                 body: contract_body,
                 target_location_id: signal.location_id.clone(),
                 reward_currency,
-            },
-            GameDirective::SpawnCustomArtifact {
-                item_id: format!("item_{consequence_id}"),
-                base_archetype_id: base_archetype_id.clone(),
-                custom_name: item_name.clone(),
-                lore_description: item_lore,
-                power_multiplier,
-                value_bonus: tmpl.item_value_bonus,
-                target_actor_id,
-                target_location_id: signal.location_id.clone(),
-            },
-            GameDirective::NotifyPlayer {
-                category: "consequence".into(),
-                title: location_name.to_string(),
-                summary: aftermath_summary.clone(),
-                detail: format!(
-                    "{} Item: {} ({})",
-                    if generated_by_llm { "AI" } else { "Template" },
-                    item_name,
-                    base_archetype_id
-                ),
-                game_time_hours: signal.game_time_hours,
-            },
-        ];
+            });
+        }
+        game_directives.push(GameDirective::SpawnCustomArtifact {
+            item_id: format!("item_{consequence_id}"),
+            base_archetype_id: base_archetype_id.clone(),
+            custom_name: item_name.clone(),
+            lore_description: item_lore,
+            power_multiplier,
+            value_bonus: tmpl.item_value_bonus,
+            target_actor_id,
+            target_location_id: signal.location_id.clone(),
+        });
+        game_directives.push(GameDirective::NotifyPlayer {
+            category: "consequence".into(),
+            title: location_name.to_string(),
+            summary: aftermath_summary.clone(),
+            detail: format!(
+                "{} Item: {} ({})",
+                if generated_by_llm { "AI" } else { "Template" },
+                item_name,
+                base_archetype_id
+            ),
+            game_time_hours: signal.game_time_hours,
+        });
 
         if let Some(ref actor_id) = primary_actor_id {
             game_directives.push(GameDirective::AgentReactionDirective {
@@ -590,6 +633,9 @@ impl ConsequenceDirector {
         }
 
         if let Some(draft) = llm_draft {
+            if let Some(bp) = draft.authored_quest {
+                game_directives.push(GameDirective::AuthorQuest(Box::new(bp)));
+            }
             for extra in draft.extra_directives {
                 game_directives.push(extra);
             }
