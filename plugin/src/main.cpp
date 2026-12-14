@@ -6,6 +6,7 @@
 #include "AudioDeviceManager.h"
 #include "SettingsMenu.h"
 #include "SidecarClient.h"
+#include "GameCommandExecutor.h"
 #include "WorldEventListener.h"
 #include "PerceptionPoller.h"
 #include "RE/C/Calendar.h"
@@ -126,6 +127,10 @@ SKSEPluginLoad(const LoadInterface* a_skse) {
     auto* voiceModeManager = VoiceModeManager::GetSingleton();
     voiceModeManager->Initialize();
     WriteDebugFile("VoiceModeManager initialized");
+
+    // Install BookMenu dynamic letter text hook for courier notes (M17)
+    GameCommandExecutor::GetSingleton()->InstallHooks();
+    WriteDebugFile("GameCommandExecutor hooks installed");
 
     // Запускаем фоновый WebSocket клиент к Rust sidecar (ws://127.0.0.1:17420/ws/game)
     SidecarClient::GetSingleton()->Start(L"127.0.0.1", 17420, L"/ws/game");

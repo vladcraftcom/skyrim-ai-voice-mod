@@ -3,6 +3,7 @@
 #include "WitnessResolver.h"
 #include "RE/Skyrim.h"
 #include "RE/B/BGSSaveLoadManager.h"
+#include "RE/B/BookMenu.h"
 #include "RE/F/FunctionArguments.h"
 #include "RE/I/IMessageBoxCallback.h"
 #include "RE/M/MessageBoxData.h"
@@ -11,15 +12,19 @@
 #include "RE/T/TESDataHandler.h"
 #include "RE/T/TESObjectBOOK.h"
 #include "RE/T/TESQuest.h"
+#include "RE/U/UIMessage.h"
 #include "RE/U/UIMessageDataFactory.h"
 #include "RE/V/VirtualMachine.h"
+#include "REL/Relocation.h"
 #include "SKSE/API.h"
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <mutex>
 #include <sstream>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -38,6 +43,101 @@ namespace {
                 file.close();
             }
         } catch (...) {}
+    }
+
+    // Dynamic in-inventory letter text registry for courier notes (M17).
+    // Hooked into BookMenu::ProcessMessage (vfunc 0x04) so opening any dynamically created
+    // courier note from the player's inventory displays the exact LLM/orchestrator letter text
+    // inside Skyrim's native parchment BookMenu.
+    struct CustomNoteEntry {
+        RE::FormID formId{ 0 };
+        std::string title;
+        std::string text;
+    };
+
+    std::mutex g_customBooksMutex;
+    std::unordered_map<RE::FormID, CustomNoteEntry> g_customBooks;
+    std::string g_lastOpenedBookFormId;
+    std::string g_lastOpenedBookDescription;
+    bool g_bookMenuHookInstalled = false;
+
+    using BookMenuProcessMessage_t = RE::UI_MESSAGE_RESULTS (*)(RE::BookMenu*, RE::UIMessage&);
+    BookMenuProcessMessage_t g_origBookMenuProcessMessage = nullptr;
+
+    RE::UI_MESSAGE_RESULTS HookedBookMenuProcessMessage(RE::BookMenu* a_this, RE::UIMessage& a_message) {
+        if (a_message.type == RE::UI_MESSAGE_TYPE::kShow) {
+            if (auto* targetBook = RE::BookMenu::GetTargetForm()) {
+                std::string customText;
+                {
+                    std::lock_guard<std::mutex> lock(g_customBooksMutex);
+                    auto it = g_customBooks.find(targetBook->GetFormID());
+                    if (it != g_customBooks.end()) {
+                        customText = it->second.text;
+                    }
+                }
+                if (!customText.empty()) {
+                    const char* oldPtr = RE::BookMenu::GetDescription().c_str();
+                    std::string oldPreview = oldPtr ? std::string(oldPtr).substr(0, 60) : "<null>";
+                    WriteExecLog("BookMenuHook: oldDesc='" + oldPreview + "' invModel=" +
+                                 (targetBook->inventoryModel ? WitnessResolver::FormatFormId(targetBook->inventoryModel->GetFormID()) : "null"));
+                    RE::BookMenu::GetDescription() = customText.c_str();
+                    const char* applied = RE::BookMenu::GetDescription().c_str();
+                    {
+                        std::lock_guard<std::mutex> lock(g_customBooksMutex);
+                        g_lastOpenedBookFormId = WitnessResolver::FormatFormId(targetBook->GetFormID());
+                        g_lastOpenedBookDescription = applied ? applied : "";
+                    }
+                    WriteExecLog("BookMenuHook: injecting custom letter text (" +
+                                 std::to_string(customText.size()) + " bytes) for " +
+                                 WitnessResolver::FormatFormId(targetBook->GetFormID()));
+                }
+            }
+        }
+        auto res = g_origBookMenuProcessMessage(a_this, a_message);
+        if (a_message.type == RE::UI_MESSAGE_TYPE::kShow) {
+            WriteExecLog("BookMenuHook: ProcessMessage(kShow) returned cleanly!");
+        }
+        return res;
+    }
+
+    RE::FormID ParseHexFormId(const std::string& hexStr);
+
+    RE::TESNPC* ResolveSpawnableNpc(RE::TESDataHandler* dataHandler, const std::string& hex, const std::string& labelHint) {
+        if (!dataHandler) return nullptr;
+        RE::FormID fid = ParseHexFormId(hex);
+        if (fid != 0) {
+            if (auto* npc = RE::TESForm::LookupByID<RE::TESNPC>(fid)) {
+                return npc;
+            }
+        }
+        std::string lowerHint = labelHint;
+        std::transform(lowerHint.begin(), lowerHint.end(), lowerHint.begin(), ::tolower);
+        std::string keyword = lowerHint;
+        if (lowerHint.find("troll") != std::string::npos) keyword = "troll";
+        else if (lowerHint.find("orc") != std::string::npos) keyword = "orc";
+        else if (lowerHint.find("wolf") != std::string::npos) keyword = "wolf";
+        else if (lowerHint.find("draugr") != std::string::npos) keyword = "draugr";
+        else if (lowerHint.find("guard") != std::string::npos) keyword = "guard";
+        else if (lowerHint.find("scout") != std::string::npos) keyword = "guard";
+        else if (lowerHint.find("stormcloak") != std::string::npos) keyword = "stormcloak";
+        else if (lowerHint.find("imperial") != std::string::npos) keyword = "imperial";
+        else if (lowerHint.find("bandit") != std::string::npos) keyword = "bandit";
+        else if (lowerHint.find("hunter") != std::string::npos) keyword = "hunter";
+        else if (auto sp = lowerHint.find(' '); sp != std::string::npos) keyword = lowerHint.substr(0, sp);
+
+        RE::TESNPC* banditFallback = nullptr;
+        for (auto* npc : dataHandler->GetFormArray<RE::TESNPC>()) {
+            if (!npc || !npc->GetName() || npc->GetName()[0] == '\0') continue;
+            std::string n = npc->GetName();
+            std::transform(n.begin(), n.end(), n.begin(), ::tolower);
+            if (!keyword.empty() && n.find(keyword) != std::string::npos) {
+                return npc;
+            }
+            if (!banditFallback && n.find("bandit") != std::string::npos) {
+                banditFallback = npc;
+            }
+        }
+        return banditFallback;
     }
 
     std::string EscapeJsonVal(const std::string& input) {
@@ -133,6 +233,21 @@ namespace {
 GameCommandExecutor* GameCommandExecutor::GetSingleton() {
     static GameCommandExecutor instance;
     return &instance;
+}
+
+void GameCommandExecutor::InstallHooks() {
+    if (g_bookMenuHookInstalled) return;
+    try {
+        REL::Relocation<std::uintptr_t> vtbl{ RE::VTABLE_BookMenu[0] };
+        g_origBookMenuProcessMessage = reinterpret_cast<BookMenuProcessMessage_t>(
+            vtbl.write_vfunc(0x04, HookedBookMenuProcessMessage)
+        );
+        g_bookMenuHookInstalled = (g_origBookMenuProcessMessage != nullptr);
+        WriteExecLog(std::string("InstallHooks: BookMenu::ProcessMessage vfunc 0x04 ") +
+                     (g_bookMenuHookInstalled ? "INSTALLED" : "FAILED"));
+    } catch (...) {
+        WriteExecLog("InstallHooks: exception installing BookMenu hook");
+    }
 }
 
 bool GameCommandExecutor::DispatchCommandJson(const std::string& json) {
@@ -286,18 +401,21 @@ void GameCommandExecutor::ExecuteSpawnActor(const std::string& json) {
     }
 
     taskIfc->AddTask([reqId, baseFormHex, nearActorId, distMeters, count, hostile, customName]() {
-        RE::FormID baseId = ParseHexFormId(baseFormHex);
-        auto* baseObj = baseId ? RE::TESForm::LookupByID<RE::TESBoundObject>(baseId) : nullptr;
-        if (!baseObj) {
-            SidecarClient::GetSingleton()->SendCommandAck(
-                reqId, "spawn_actor", false, "Base form not found: " + baseFormHex, "{}");
-            return;
-        }
         auto* anchor = ResolveActorByIdOrPlayer(nearActorId);
         auto* dataHandler = RE::TESDataHandler::GetSingleton();
         if (!anchor || !dataHandler) {
             SidecarClient::GetSingleton()->SendCommandAck(
                 reqId, "spawn_actor", false, "Anchor actor or TESDataHandler unavailable", "{}");
+            return;
+        }
+        RE::FormID baseId = ParseHexFormId(baseFormHex);
+        RE::TESBoundObject* baseObj = baseId ? RE::TESForm::LookupByID<RE::TESNPC>(baseId) : nullptr;
+        if (!baseObj) {
+            baseObj = ResolveSpawnableNpc(dataHandler, baseFormHex, customName);
+        }
+        if (!baseObj) {
+            SidecarClient::GetSingleton()->SendCommandAck(
+                reqId, "spawn_actor", false, "Base form not found: " + baseFormHex, "{}");
             return;
         }
 
@@ -480,60 +598,73 @@ void GameCommandExecutor::ExecuteSpawnCourierNote(const std::string& json) {
         auto* courierContainer = RE::TESForm::LookupByID<RE::TESObjectREFR>(0x00039FB9);
         auto* courierActor = RE::TESForm::LookupByID<RE::Actor>(0x00039FB7);
 
-        // Pick a real vanilla note TESObjectBOOK (non-skill-book) to carry our custom title.
-        RE::TESObjectBOOK* noteForm = nullptr;
+        // Pick a real vanilla parchment note/letter TESObjectBOOK (non-skill, non-spell, with a
+        // valid 3D inventoryModel) and clone it via CreateDuplicateForm so each courier letter has
+        // a unique FormID, title, and body text while keeping its valid 3D model intact.
+        RE::TESObjectBOOK* baseNote = nullptr;
         for (auto* book : dataHandler->GetFormArray<RE::TESObjectBOOK>()) {
-            if (book && !book->TeachesSkill() && !book->TeachesSpell() && book->GetName() && book->GetName()[0] != '\0') {
+            if (book && book->inventoryModel && !book->TeachesSkill() && !book->TeachesSpell() &&
+                book->GetName() && book->GetName()[0] != '\0') {
                 std::string bname = book->GetName();
-                if (bname.find("Note") != std::string::npos || bname.find("Letter") != std::string::npos) {
-                    noteForm = book;
+                if (bname.find("Letter") != std::string::npos || bname.find("Note") != std::string::npos) {
+                    baseNote = book;
                     break;
                 }
             }
         }
-        if (!noteForm) {
+        if (!baseNote) {
+            for (auto* book : dataHandler->GetFormArray<RE::TESObjectBOOK>()) {
+                if (book && book->inventoryModel && !book->TeachesSkill() && !book->TeachesSpell()) {
+                    baseNote = book;
+                    break;
+                }
+            }
+        }
+        if (!baseNote) {
             auto& books = dataHandler->GetFormArray<RE::TESObjectBOOK>();
-            if (!books.empty()) noteForm = books.front();
+            if (!books.empty()) baseNote = books.front();
         }
 
-        if (!noteForm) {
+        if (!baseNote) {
             SidecarClient::GetSingleton()->SendCommandAck(
                 reqId, "spawn_courier_note", false, "No TESObjectBOOK note template found", "{}");
             return;
         }
 
+        bool duplicatedForm = false;
+        RE::TESObjectBOOK* noteForm = nullptr;
+        if (auto* dup = baseNote->CreateDuplicateForm(false, nullptr)) {
+            noteForm = dup->As<RE::TESObjectBOOK>();
+            duplicatedForm = (noteForm != nullptr);
+        }
+        if (!noteForm) {
+            noteForm = baseNote;
+        }
+        if (!noteForm->inventoryModel) {
+            noteForm->inventoryModel = baseNote->inventoryModel;
+        }
+
         noteForm->SetFullName(title.c_str());
 
-        bool vmDispatched = false;
-        if (courierQuest) {
-            if (auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton()) {
-                if (auto* policy = vm->GetObjectHandlePolicy()) {
-                    RE::VMHandle handle = policy->GetHandleForObject(
-                        static_cast<RE::VMTypeID>(RE::TESQuest::FORMTYPE), courierQuest);
-                    if (handle != policy->EmptyHandle()) {
-                        RE::TESForm* argForm = noteForm;
-                        auto* args = RE::MakeFunctionArguments(std::move(argForm));
-                        RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb;
-                        vmDispatched = vm->DispatchMethodCall(
-                            handle,
-                            RE::BSFixedString("WICourierScript"),
-                            RE::BSFixedString("AddItemToContainer"),
-                            args,
-                            cb
-                        );
-                    }
-                }
-            }
-            if (!courierQuest->IsRunning()) {
-                courierQuest->Start();
-            }
+        // Format the full dynamic letter text and bind it to this note's FormID so BookMenu
+        // renders our exact text whenever the player opens the note from their inventory.
+        std::string fullLetter = title;
+        if (!sender.empty()) {
+            fullLetter += "\n\nFrom: " + sender;
+        }
+        if (!body.empty()) {
+            fullLetter += "\n\n" + body;
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_customBooksMutex);
+            g_customBooks[noteForm->GetFormID()] = CustomNoteEntry{
+                noteForm->GetFormID(),
+                title,
+                fullLetter
+            };
         }
 
-        // Also ensure note is in WICourierContainer if VM dispatch didn't bind.
-        if (!vmDispatched && courierContainer) {
-            courierContainer->AddObjectToContainer(noteForm, nullptr, 1, nullptr);
-        }
-
+        // Move and enable WICourier next to the player for immersive physical delivery.
         std::string courierHex;
         if (courierActor) {
             courierActor->Enable(false);
@@ -543,45 +674,55 @@ void GameCommandExecutor::ExecuteSpawnCourierNote(const std::string& json) {
             courierHex = WitnessResolver::FormatFormId(courierActor->GetFormID());
         }
 
-        std::string hudMsg = "Courier approaching with: " + title;
+        // Deliver the dynamic parchment note directly into the player's inventory (with the Courier
+        // as source) so it is 100% guaranteed to appear in Inventory -> Books even if WICourier's
+        // Papyrus quest state rejects dynamic 0xFF FormIDs.
+        player->AddObjectToContainer(noteForm, nullptr, 1, courierActor);
+
+        int inPlayerInventory = 0;
+        RE::FormID nfid = noteForm->GetFormID();
+        auto pInv = player->GetInventoryCounts([nfid](RE::TESBoundObject& obj) {
+            return obj.GetFormID() == nfid;
+        });
+        for (const auto& kv : pInv) inPlayerInventory += kv.second;
+
+        std::string hudMsg = "Courier delivered: " + title;
         RE::SendHUDMessage::ShowHUDMessage(hudMsg.c_str());
 
-        // M17-3 (journal#343): Show readable native Skyrim letter dialog with the dynamic LLM-generated
-        // sender, title, and body text so the player can read every word of the letter in-game.
-        bool letterDialogQueued = false;
-        if (!body.empty()) {
-            if (auto* msgData = RE::UIMessageDataFactory::Create<RE::MessageBoxData>()) {
-                std::string fullLetter = title;
-                if (!sender.empty()) {
-                    fullLetter += "\nFrom: " + sender;
-                }
-                fullLetter += "\n\n" + body;
-                msgData->bodyText = fullLetter.c_str();
-                msgData->buttonText.push_back(RE::BSString("Accept & Keep Letter"));
-                msgData->cancelButtonIndex = 0;
-                msgData->isCancellable = true;
-                msgData->useHtml = false;
-                msgData->verticalButtons = false;
-                RE::MessageBoxMenu::QueueMessage(msgData);
-                letterDialogQueued = true;
-            }
+        // If player is not in combat and BookMenu isn't already open, open the parchment note
+        // immediately so the player can read the dynamic text (and keep it in Inventory -> Books).
+        bool bookMenuOpened = false;
+        auto* ui = RE::UI::GetSingleton();
+        if (!player->IsInCombat() && ui && !ui->IsMenuOpen(RE::BookMenu::MENU_NAME)) {
+            RE::BookMenu::OpenMenuFromBaseForm(noteForm);
+            bookMenuOpened = true;
         }
 
         std::ostringstream data;
         data << "{\"courier_id\":\"" << courierHex << "\","
-             << "\"note_form_id\":\"" << WitnessResolver::FormatFormId(noteForm->GetFormID()) << "\","
+             << "\"note_form_id\":\"" << WitnessResolver::FormatFormId(nfid) << "\","
+             << "\"duplicated_form\":" << (duplicatedForm ? "true" : "false") << ","
+             << "\"is_note_scroll\":" << (noteForm->IsNoteScroll() ? "true" : "false") << ","
+             << "\"book_menu_hook_installed\":" << (g_bookMenuHookInstalled ? "true" : "false") << ","
+             << "\"custom_text_registered\":true,"
+             << "\"custom_text_len\":" << fullLetter.size() << ","
+             << "\"in_player_inventory\":" << inPlayerInventory << ","
+             << "\"book_menu_opened\":" << (bookMenuOpened ? "true" : "false") << ","
              << "\"quest_found\":" << (courierQuest ? "true" : "false") << ","
-             << "\"quest_running\":" << (courierQuest && courierQuest->IsRunning() ? "true" : "false") << ","
-             << "\"container_found\":" << (courierContainer ? "true" : "false") << ","
-             << "\"vm_dispatched\":" << (vmDispatched ? "true" : "false") << ","
-             << "\"letter_dialog_queued\":" << (letterDialogQueued ? "true" : "false") << "}";
+             << "\"container_found\":" << (courierContainer ? "true" : "false") << "}";
 
-        WriteExecLog("SpawnCourierNote ok: courier=" + courierHex + " vm=" + (vmDispatched ? "true" : "false") + " title=" + title);
+        WriteExecLog("SpawnCourierNote ok: courier=" + courierHex +
+                     " note=" + WitnessResolver::FormatFormId(nfid) +
+                     " dup=" + (duplicatedForm ? "true" : "false") +
+                     " in_inv=" + std::to_string(inPlayerInventory) +
+                     " opened=" + (bookMenuOpened ? "true" : "false") +
+                     " text_len=" + std::to_string(fullLetter.size()) +
+                     " title=" + title);
         SidecarClient::GetSingleton()->SendCommandAck(
             reqId,
             "spawn_courier_note",
-            true,
-            "Dispatched WICourier (" + courierHex + ") with note '" + title + "'",
+            inPlayerInventory > 0,
+            "Courier (" + courierHex + ") delivered note '" + title + "' to player inventory (count=" + std::to_string(inPlayerInventory) + ")",
             data.str()
         );
     });
@@ -1344,8 +1485,50 @@ void GameCommandExecutor::ExecuteQueryGameState(const std::string& json) {
                  << "\",\"distance_m\":" << nearby[i].dist
                  << ",\"dead\":" << (nearby[i].dead ? "true" : "false") << "}";
         }
-        data << "]}";
-        WriteExecLog("QueryGameState ok: loc=" + locId + " nearby=" + std::to_string(nearby.size()));
+        data << "],\"book_menu_hook_installed\":" << (g_bookMenuHookInstalled ? "true" : "false");
+
+        // Report all registered dynamic courier notes and whether they are in player inventory
+        // or still in WICourierContainerRef (0x00039FB9), plus the last rendered BookMenu text.
+        auto* courierContainer = RE::TESForm::LookupByID<RE::TESObjectREFR>(0x00039FB9);
+        std::vector<CustomNoteEntry> notesSnapshot;
+        std::string lastBookId;
+        std::string lastBookDesc;
+        {
+            std::lock_guard<std::mutex> lock(g_customBooksMutex);
+            for (const auto& kv : g_customBooks) {
+                notesSnapshot.push_back(kv.second);
+            }
+            lastBookId = g_lastOpenedBookFormId;
+            lastBookDesc = g_lastOpenedBookDescription;
+        }
+        data << ",\"courier_notes\":[";
+        for (size_t i = 0; i < notesSnapshot.size(); ++i) {
+            if (i > 0) data << ",";
+            RE::FormID nfid = notesSnapshot[i].formId;
+            int playerCount = 0;
+            auto pInv = player->GetInventoryCounts([nfid](RE::TESBoundObject& obj) {
+                return obj.GetFormID() == nfid;
+            });
+            for (const auto& kv : pInv) playerCount += kv.second;
+
+            int courierCount = 0;
+            if (courierContainer) {
+                auto cInv = courierContainer->GetInventoryCounts([nfid](RE::TESBoundObject& obj) {
+                    return obj.GetFormID() == nfid;
+                });
+                for (const auto& kv : cInv) courierCount += kv.second;
+            }
+
+            data << "{\"form_id\":\"" << WitnessResolver::FormatFormId(nfid)
+                 << "\",\"title\":\"" << EscapeJsonVal(notesSnapshot[i].title)
+                 << "\",\"in_player_inventory\":" << playerCount
+                 << ",\"in_courier_container\":" << courierCount
+                 << ",\"registered_text_len\":" << notesSnapshot[i].text.size() << "}";
+        }
+        data << "],\"last_opened_book\":{\"form_id\":\"" << EscapeJsonVal(lastBookId)
+             << "\",\"rendered_description\":\"" << EscapeJsonVal(lastBookDesc) << "\"}}";
+        WriteExecLog("QueryGameState ok: loc=" + locId + " nearby=" + std::to_string(nearby.size()) +
+                     " courier_notes=" + std::to_string(notesSnapshot.size()));
         SidecarClient::GetSingleton()->SendCommandAck(
             reqId,
             "query_game_state",
@@ -1520,44 +1703,8 @@ void GameCommandExecutor::ExecuteSpawnSkirmish(const std::string& json) {
             return;
         }
 
-        auto resolveNpcBase = [&](const std::string& hex, const std::string& labelHint) -> RE::TESNPC* {
-            RE::FormID fid = ParseHexFormId(hex);
-            if (fid != 0) {
-                if (auto* npc = RE::TESForm::LookupByID<RE::TESNPC>(fid)) {
-                    return npc;
-                }
-            }
-            // Fallback scan of real TESNPC records by keyword (handles leveled lists / mod load orders)
-            std::string lowerHint = labelHint;
-            std::transform(lowerHint.begin(), lowerHint.end(), lowerHint.begin(), ::tolower);
-            // Extract first word of labelHint (e.g. "Orc Hunter" -> "orc", "Raging Frost Troll" -> "troll")
-            std::string keyword = lowerHint;
-            if (lowerHint.find("troll") != std::string::npos) keyword = "troll";
-            else if (lowerHint.find("orc") != std::string::npos) keyword = "orc";
-            else if (lowerHint.find("wolf") != std::string::npos) keyword = "wolf";
-            else if (lowerHint.find("draugr") != std::string::npos) keyword = "draugr";
-            else if (lowerHint.find("guard") != std::string::npos) keyword = "guard";
-            else if (lowerHint.find("stormcloak") != std::string::npos) keyword = "stormcloak";
-            else if (lowerHint.find("imperial") != std::string::npos) keyword = "imperial";
-            else if (auto sp = lowerHint.find(' '); sp != std::string::npos) keyword = lowerHint.substr(0, sp);
-
-            RE::TESNPC* banditFallback = nullptr;
-            for (auto* npc : dataHandler->GetFormArray<RE::TESNPC>()) {
-                if (!npc || !npc->GetName() || npc->GetName()[0] == '\0') continue;
-                std::string n = npc->GetName();
-                std::transform(n.begin(), n.end(), n.begin(), ::tolower);
-                if (!keyword.empty() && n.find(keyword) != std::string::npos) {
-                    return npc;
-                }
-                if (!banditFallback && n.find("bandit") != std::string::npos) {
-                    banditFallback = npc;
-                }
-            }
-            return banditFallback;
-        };
-
-        auto* baseA = resolveNpcBase(sideAHex, sideALabel);
-        auto* baseB = resolveNpcBase(sideBHex, sideBLabel);
+        auto* baseA = ResolveSpawnableNpc(dataHandler, sideAHex, sideALabel);
+        auto* baseB = ResolveSpawnableNpc(dataHandler, sideBHex, sideBLabel);
         if (!baseA || !baseB) {
             SidecarClient::GetSingleton()->SendCommandAck(
                 reqId, "spawn_skirmish", false,

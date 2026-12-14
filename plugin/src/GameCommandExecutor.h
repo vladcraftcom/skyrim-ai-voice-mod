@@ -7,6 +7,9 @@ class GameCommandExecutor {
 public:
     static GameCommandExecutor* GetSingleton();
 
+    /// Installs SKSE runtime hooks (e.g. BookMenu::ProcessMessage for dynamic courier letter text).
+    void InstallHooks();
+
     /// Returns true if `json` matched a command handled by this executor.
     bool DispatchCommandJson(const std::string& json);
 
