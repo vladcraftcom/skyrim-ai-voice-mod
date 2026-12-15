@@ -1,9 +1,10 @@
+use crate::contract::{ContractSpec, execute_with_contract};
 use crate::error::DomainResult;
 use crate::model::{
     AclGrant, AclScope, EntityId, GraphDelta, GraphNode, NodeKind, NpcProfile, RelationshipDelta,
     SceneContext, SubgraphView,
 };
-use crate::ports::{DebugCallbackPort, LLMPort, LlmRequest};
+use crate::ports::{DebugCallbackPort, LLMPort, LlmRequest, NoopDebugCallback};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -217,6 +218,7 @@ impl MemoryExtractorPort for RuleBasedMemoryExtractor {
 pub struct LlmMemoryExtractor {
     llm: Arc<dyn LLMPort>,
     language_tracker: Arc<crate::language::LanguageTracker>,
+    debug_cb: Arc<dyn DebugCallbackPort>,
 }
 
 impl LlmMemoryExtractor {
@@ -224,6 +226,7 @@ impl LlmMemoryExtractor {
         Self {
             llm,
             language_tracker: Arc::new(crate::language::LanguageTracker::default()),
+            debug_cb: Arc::new(NoopDebugCallback),
         }
     }
 
@@ -232,6 +235,11 @@ impl LlmMemoryExtractor {
         language_tracker: Arc<crate::language::LanguageTracker>,
     ) -> Self {
         self.language_tracker = language_tracker;
+        self
+    }
+
+    pub fn with_debug_cb(mut self, debug_cb: Arc<dyn DebugCallbackPort>) -> Self {
+        self.debug_cb = debug_cb;
         self
     }
 }
@@ -244,6 +252,29 @@ struct RawScribeJson {
     relationship_shifts: Vec<RawRelationshipShift>,
     #[serde(default)]
     gossip_candidates: Vec<RawGossipCandidate>,
+}
+
+impl ContractSpec for RawScribeJson {
+    fn contract_name() -> &'static str {
+        "memory_scribe"
+    }
+
+    fn schema_description() -> &'static str {
+        r#"{"personal_facts":[{"summary":"<1-sentence memory>","subject_id":"player","importance":0.8,"hud_memory_notice":"<optional vivid Telltale notice or null>"}],"relationship_shifts":[{"delta":-6.0,"reason":"<short reason>","add_trait":null}],"gossip_candidates":[{"summary":"<short rumor>","subject_id":"player","importance":0.6,"willing_to_share":true}]}"#
+    }
+
+    fn json_example() -> &'static str {
+        r#"{"personal_facts":[{"summary":"The player promised to help retrieve Amren's family sword.","subject_id":"player","importance":0.8,"hud_memory_notice":"Amren will remember your promise."}],"relationship_shifts":[{"delta":4.0,"reason":"Offered to help recover family heirloom","add_trait":null}],"gossip_candidates":[]}"#
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        for rs in &self.relationship_shifts {
+            if !rs.delta.is_finite() || rs.delta.abs() > 25.0 {
+                return Err(format!("relationship_shifts.delta {} must be finite and within [-25, 25]", rs.delta));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -282,23 +313,17 @@ impl MemoryExtractorPort for LlmMemoryExtractor {
         if input.speaker_text.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let system_directives = format!(
-            concat!(
-                "You are a concise RPG Memory Scribe extracting what an NPC remembers from a dialogue exchange. ",
-                "Respond ONLY with compact JSON matching: ",
-                "{{\"personal_facts\":[{{\"summary\":\"<1-sentence memory stored in NPC KG>\",\"subject_id\":\"player\",\"importance\":0.8,\"hud_memory_notice\":\"<optional short vivid Telltale-style notice or null if trivial small talk>\"}}],",
-                "\"relationship_shifts\":[{{\"delta\":-6.0,\"reason\":\"<short reason>\",\"add_trait\":null}}],",
-                "\"gossip_candidates\":[{{\"summary\":\"<short rumor NPC might share>\",\"subject_id\":\"player\",\"importance\":0.6,\"willing_to_share\":true}}]}}. ",
-                "No markdown fences. Set hud_memory_notice ONLY for meaningful choices, threats, insults, promises, kindness, crimes, or revelations — never for mundane greetings. ",
-                "Keep relationship delta within [-10, +10] and omit relationship_shifts if attitude did not change. {}"
-            ),
+        let lean_system_prompt = format!(
+            "You are the RPG Memory Scribe system agent. Extract what the NPC remembers from the dialogue exchange. \
+             Set hud_memory_notice ONLY for meaningful choices, threats, insults, promises, kindness, crimes, or revelations — never for mundane greetings. \
+             Keep relationship delta within [-10, +10] and omit relationship_shifts if attitude did not change. {}",
             self.language_tracker.prompt_directive()
         );
 
         let npc_stub = NpcProfile {
             id: input.npc_id.clone(),
             name: input.npc_name.clone(),
-            race: "Unknown".into(),
+            race: "System".into(),
             gender: "Unknown".into(),
             current_location: input.scene.location_id.clone(),
             factions: vec![],
@@ -316,6 +341,7 @@ impl MemoryExtractorPort for LlmMemoryExtractor {
             quest_archetypes: vec![],
             is_dead: false,
             birthsign: None,
+            mood_score: 50,
         };
         let req = LlmRequest {
             npc: npc_stub,
@@ -337,23 +363,26 @@ impl MemoryExtractorPort for LlmMemoryExtractor {
                 input.npc_name,
                 input.npc_reply.trim(),
             ),
-            system_directives,
+            system_directives: lean_system_prompt.clone(),
             available_tools: vec![],
             vision_context: None,
+            history_messages: vec![],
             turn_messages: vec![],
             state_augmentation: String::new(),
-            rendered_system_prompt: None,
+            rendered_system_prompt: Some(lean_system_prompt),
+            conversation_id: None,
         };
 
-        if let Ok(resp) = self.llm.generate(req).await {
-            let trimmed = resp
-                .reply_text
-                .trim()
-                .trim_start_matches("```json")
-                .trim_start_matches("```")
-                .trim_end_matches("```")
-                .trim();
-            if let Ok(parsed) = serde_json::from_str::<RawScribeJson>(trimmed) {
+        if let Ok(exec) = execute_with_contract::<RawScribeJson>(
+            self.llm.as_ref(),
+            req,
+            2,
+            Some(self.debug_cb.as_ref()),
+        )
+        .await
+        {
+            let parsed = exec.value;
+            if true {
                 let mut proposals = Vec::new();
                 for pf in parsed.personal_facts {
                     if pf.summary.trim().is_empty() {

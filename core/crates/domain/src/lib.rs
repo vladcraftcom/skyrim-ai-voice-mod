@@ -1,16 +1,21 @@
 pub mod audit;
 pub mod consolidation;
+pub mod contract;
 pub mod dialogue_fsm;
 pub mod error;
 pub mod escalation;
+pub mod glossary;
+pub mod kg_activity;
 pub mod language;
 pub mod memory;
 pub mod model;
+pub mod npc_session;
 pub mod orchestrator;
 pub mod perception;
 pub mod ports;
 pub mod prompt_engine;
 pub mod protocol;
+pub mod quest_dag;
 pub mod quest_lifecycle;
 pub mod quest_templates;
 pub mod rumor;
@@ -33,9 +38,17 @@ pub use consolidation::{
     DEFAULT_CONSOLIDATION_THRESHOLD, DEFAULT_CONSOLIDATION_WINDOW_HOURS,
     MemoryConsolidationEngine,
 };
+pub use contract::{
+    ContractExecutionResult, ContractSpec, execute_with_contract, strip_markdown_json_fences,
+};
 pub use dialogue_fsm::{DialoguePhase, DialogueSessionState, DialogueStateMachine};
 pub use error::{DomainError, DomainResult};
 pub use escalation::{ReputationEscalationConfig, ReputationEscalationEngine};
+pub use glossary::{
+    GlossaryNormalizationResult, canonical_location_name, normalize_localized_text,
+    prompt_glossary_snippet,
+};
+pub use kg_activity::{KgActivityEvent, KgActivityOp, KgActivitySink, ObservingKnowledgeGraph};
 pub use language::{
     LanguageSource, LanguageState, LanguageTracker, detect_language_from_text,
     detect_startup_fallback, language_display_name, normalize_language_code,
@@ -46,6 +59,9 @@ pub use memory::{
     MemoryExtractorPort, MemoryGatekeeper, MemoryProposal, RuleBasedMemoryExtractor,
 };
 pub use model::*;
+pub use npc_session::{
+    NpcConversationStore, NpcConversationThread, NpcConversationTurn, NpcSessionCompactionOutcome,
+};
 pub use orchestrator::{
     AgentOrchestrator, BanterOutcome, PrewarmedContext, TurnOutcome, WorldviewSynthesisOutcome,
     parse_interact_narration,
@@ -58,7 +74,14 @@ pub use prompt_engine::{
     PromptBlockKind, PromptOverrideScope, PromptTemplateBlock, PromptTemplateEngine, RenderedBlock,
     RenderedPrompt, default_global_blocks,
 };
-pub use protocol::{Envelope, GameCommand, GameEvent, InputMode};
+pub use protocol::{
+    BranchingDialogueTree, DialogueBranchChoice, DialogueBranchNode, Envelope, GameCommand,
+    GameEvent, InputMode,
+};
+pub use quest_dag::{
+    QuestBlueprintContract, QuestDagPatternKind, QuestTriageContract, instantiate_dag_pattern,
+    run_pasm_quest_authoring, validate_quest_dag,
+};
 pub use quest_lifecycle::{
     QuestLifecycleEngine, QuestLifecycleStatus, QuestTransitionEvent, TrackedQuest,
 };
@@ -67,7 +90,9 @@ pub use quest_templates::{
     QuestTransition, TemplateQuestStatus,
 };
 pub use rumor::{
-    GraphDistancePropagator, ReachedSettlement, RumorWaveSnapshot, compute_rumor_waves,
+    DailyHopPropagator, GAME_HOURS_PER_DAY, GraphDistancePropagator, ReachedSettlement,
+    RumorPropagationMode, RumorWaveSnapshot, compute_rumor_waves, compute_rumor_waves_with_mode,
+    game_day_index,
 };
 pub use scheduler::{
     CallbackClockMode, CallbackGuards, DEFAULT_MAX_CALLBACKS_PER_NPC, NpcCallbackScheduler,
@@ -95,9 +120,10 @@ pub use triggers::{
 };
 pub use world_pack::{QuestBlastRadiusMapping, WorldPack};
 pub use worldview::{
-    RuleBasedWorldviewSynthesizer, WORLDVIEW_NODE_LABEL, WorldviewOpinion,
+    RawWorldviewJson, RuleBasedWorldviewSynthesizer, WORLDVIEW_NODE_LABEL, WorldviewOpinion,
     WorldviewSynthesisConfig, build_worldview_synthesis_prompt, extract_worldview_opinions,
-    find_undigested_events, parse_worldview_llm_output, worldview_opinion_to_deltas,
+    find_undigested_events, parse_worldview_llm_output, raw_worldview_to_opinion,
+    worldview_opinion_to_deltas,
 };
 
 #[cfg(test)]
@@ -268,6 +294,15 @@ mod tests {
                                     && let Some(npc) = mat.npcs.get_mut(source_npc_id)
                                 {
                                     npc.player_relationship = updated_score;
+                                }
+                            }
+                            GraphDelta::AdjustNpcMood {
+                                npc_id,
+                                delta,
+                                reason: _,
+                            } => {
+                                if let Some(npc) = mat.npcs.get_mut(npc_id) {
+                                    npc.mood_score = (npc.mood_score as i16 + delta).clamp(0, 100) as u8;
                                 }
                             }
                         }
@@ -755,6 +790,7 @@ mod tests {
             quest_archetypes: vec![],
             is_dead: false,
             birthsign: None,
+            mood_score: 50,
         }
     }
 
@@ -1384,6 +1420,7 @@ mod tests {
 
         let ralof_aw = NpcLiveAwareness {
             npc_id: "ralof".into(),
+            base_form_id: None,
             npc_name: "Ralof".into(),
             location_id: "helgen".into(),
             is_interior: true,
@@ -1429,6 +1466,7 @@ mod tests {
 
         let guard_aw = NpcLiveAwareness {
             npc_id: "riften_guard".into(),
+            base_form_id: None,
             npc_name: "Riften Guard".into(),
             location_id: "riften".into(),
             is_interior: false,
@@ -1657,6 +1695,7 @@ mod tests {
         .with_debug_callback(cb.clone());
         orch_obs.live_perception().upsert_observation(NpcLiveAwareness {
             npc_id: "ralof".into(),
+            base_form_id: None,
             npc_name: "Ralof".into(),
             location_id: "riverwood".into(),
             is_interior: false,
@@ -2152,6 +2191,7 @@ mod tests {
         let future_ms = current_wall_ms() + 350_000;
         perception.upsert_snapshot(vec![NpcLiveAwareness {
             npc_id: "ralof".into(),
+            base_form_id: None,
             npc_name: "Ralof".into(),
             location_id: "riverwood".into(),
             is_interior: false,
@@ -2188,6 +2228,7 @@ mod tests {
         let fire_ms = future_ms + 310_000;
         perception.upsert_snapshot(vec![NpcLiveAwareness {
             npc_id: "ralof".into(),
+            base_form_id: None,
             npc_name: "Ralof".into(),
             location_id: "riverwood".into(),
             is_interior: false,
@@ -2359,6 +2400,7 @@ mod tests {
         let perception = Arc::new(LivePerceptionStore::new(60_000));
         perception.upsert_snapshot(vec![NpcLiveAwareness {
             npc_id: "ralof".into(),
+            base_form_id: None,
             npc_name: "Ralof".into(),
             location_id: "riverwood".into(),
             is_interior: false,
@@ -2681,6 +2723,7 @@ mod tests {
         let perception = Arc::new(LivePerceptionStore::new(60_000));
         perception.upsert_snapshot(vec![NpcLiveAwareness {
             npc_id: "ralof".into(),
+            base_form_id: None,
             npc_name: "Ralof".into(),
             location_id: "riverwood".into(),
             is_interior: false,
@@ -2767,6 +2810,7 @@ mod tests {
             .unwrap();
         perception.upsert_snapshot(vec![NpcLiveAwareness {
             npc_id: "ralof".into(),
+            base_form_id: None,
             npc_name: "Ralof".into(),
             location_id: "riverwood".into(),
             is_interior: false,

@@ -1,8 +1,10 @@
 #include "WorldEventListener.h"
+#include "GameCommandExecutor.h"
 #include "SidecarClient.h"
 #include "WitnessResolver.h"
 #include "RE/C/Calendar.h"
 #include "RE/S/ScriptEventSourceHolder.h"
+#include "SKSE/API.h"
 #include "SKSE/Logger.h"
 
 WorldEventListener* WorldEventListener::GetSingleton() {
@@ -29,7 +31,9 @@ void WorldEventListener::RegisterAll() {
     holder->GetEventSource<RE::TESQuestStageEvent>()->AddEventSink(this);
     holder->GetEventSource<RE::TESContainerChangedEvent>()->AddEventSink(this);
     holder->GetEventSource<RE::TESCellFullyLoadedEvent>()->AddEventSink(this);
-    SKSE::log::info("WorldEventListener: registered 6 Skyrim world event sinks");
+    holder->GetEventSource<RE::TESActivateEvent>()->AddEventSink(this);
+    holder->GetEventSource<RE::TESTrackedStatsEvent>()->AddEventSink(this);
+    SKSE::log::info("WorldEventListener: registered 8 Skyrim world event sinks (including TESTrackedStatsEvent)");
 }
 
 RE::BSEventNotifyControl WorldEventListener::ProcessEvent(
@@ -212,6 +216,35 @@ RE::BSEventNotifyControl WorldEventListener::ProcessEvent(
             default: questType = "Quest"; break;
         }
     }
+
+    // M24-1 (#454): Prevent vanilla WICourier (0x00039F82) from popping out of existence right in
+    // front of the player mid-sentence on stage 200. Keep him enabled if within 60m and let him walk away.
+    if (event->formID == 0x00039F82 && event->stage == 200) {
+        if (auto* courier = RE::TESForm::LookupByID<RE::Actor>(0x00039FB7)) {
+            const float distM = courier->GetPosition().GetDistance(player->GetPosition()) / WitnessResolver::kUnitsPerMeter;
+            if (distM < 60.0f) {
+                if (auto* taskIfc = SKSE::GetTaskInterface()) {
+                    taskIfc->AddTask([]() {
+                        auto* p = RE::PlayerCharacter::GetSingleton();
+                        auto* c = RE::TESForm::LookupByID<RE::Actor>(0x00039FB7);
+                        if (!p || !c) return;
+                        if (c->IsDisabled()) {
+                            c->Enable(false);
+                        }
+                        c->EnableAI(true);
+                        c->EvaluatePackage(true, true);
+                    });
+                }
+            }
+        }
+        return RE::BSEventNotifyControl::kContinue;
+    }
+
+    // M24-1 (#451): Filter out hidden/internal engine quests with no journal display name
+    // and stage-0 engine init noise (plus internal WICourier system quest 0x00039F82).
+    if (questName.empty() || event->stage == 0 || event->formID == 0x00039F82) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
     std::string label = questName.empty() ? questId : ("'" + questName + "' (" + questId + ")");
     std::string summary = isCompleted
         ? ("Completed " + (questType.empty() ? std::string("Quest") : questType) + " " + label + " at stage " + std::to_string(event->stage))
@@ -244,10 +277,31 @@ RE::BSEventNotifyControl WorldEventListener::ProcessEvent(
         return RE::BSEventNotifyControl::kContinue;
     }
 
+    // M24-1 (#447): Never flag legitimate NPC/courier/merchant transfers as theft.
+    if (event->oldContainer == 0x00039F83 || event->oldContainer == 0x00039FB9 || event->oldContainer == 0x00039FB7) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+    if (GameCommandExecutor::GetSingleton()->IsRegisteredCourierNote(event->baseObj)) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+    if (auto* ui = RE::UI::GetSingleton()) {
+        if (ui->IsMenuOpen(RE::DialogueMenu::MENU_NAME) ||
+            ui->IsMenuOpen(RE::BarterMenu::MENU_NAME) ||
+            ui->IsMenuOpen(RE::GiftMenu::MENU_NAME)) {
+            return RE::BSEventNotifyControl::kContinue;
+        }
+    }
+
     // Check if the source container is owned by another NPC/faction (potential theft)
     auto* oldRef = RE::TESForm::LookupByID<RE::TESObjectREFR>(event->oldContainer);
     if (!oldRef) {
         return RE::BSEventNotifyControl::kContinue;
+    }
+    if (auto* oldActor = oldRef->As<RE::Actor>()) {
+        // Looting a dead actor or receiving a scripted gift/delivery while not pickpocketing is not theft.
+        if (oldActor->IsDead() || !player->IsSneaking()) {
+            return RE::BSEventNotifyControl::kContinue;
+        }
     }
     auto* owner = oldRef->GetOwner();
     if (!owner || owner == player->GetActorBase()) {
@@ -290,5 +344,78 @@ RE::BSEventNotifyControl WorldEventListener::ProcessEvent(
     }
 
     SidecarClient::GetSingleton()->SendLocationEntered(loc, CurrentGameHours());
+    return RE::BSEventNotifyControl::kContinue;
+}
+
+RE::BSEventNotifyControl WorldEventListener::ProcessEvent(
+    const RE::TESActivateEvent* event,
+    RE::BSTEventSource<RE::TESActivateEvent>*
+) {
+    if (!event || !event->objectActivated || !event->actionRef) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+    auto* player = RE::PlayerCharacter::GetSingleton();
+    if (!player || event->actionRef.get() != player) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+    auto* target = event->objectActivated.get();
+    if (!target) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+    std::string targetName = target->GetName() ? target->GetName() : "";
+    if (!GameCommandExecutor::GetSingleton()->HandleActorActivatedForBranchingDialogue(target->GetFormID(), targetName)) {
+        GameCommandExecutor::GetSingleton()->HandleActorActivatedForHerding(target->GetFormID(), targetName);
+    }
+    return RE::BSEventNotifyControl::kContinue;
+}
+
+RE::BSEventNotifyControl WorldEventListener::ProcessEvent(
+    const RE::TESTrackedStatsEvent* event,
+    RE::BSTEventSource<RE::TESTrackedStatsEvent>*
+) {
+    if (!event || !event->stat.c_str()) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+    const std::string statName(event->stat.c_str());
+    std::string jailKind;
+    int bountyPaid = 0;
+    int daysJailed = 0;
+    if (statName == "Days Jailed") {
+        jailKind = "served_time";
+        daysJailed = event->value > 0 ? event->value : 1;
+    } else if (statName == "Jail Escapes") {
+        jailKind = "escaped";
+        daysJailed = 1;
+    } else if (statName == "Fines Paid") {
+        jailKind = "fine_paid";
+        bountyPaid = event->value > 0 ? event->value : 1;
+    } else {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+
+    auto* player = RE::PlayerCharacter::GetSingleton();
+    if (!player) {
+        return RE::BSEventNotifyControl::kContinue;
+    }
+    const auto holdId = WitnessResolver::ResolveLocationId(player);
+    const auto witnesses = WitnessResolver::ResolveWitnesses(
+        player,
+        25.0f,
+        18.0f,
+        WitnessChannel::SightOrHearing,
+        0
+    );
+    SKSE::log::info(
+        "WorldEventListener: TESTrackedStatsEvent stat='{}' val={} -> player_jail_event kind='{}' hold='{}'",
+        statName, event->value, jailKind, holdId
+    );
+    SidecarClient::GetSingleton()->SendPlayerJailEvent(
+        jailKind,
+        holdId,
+        bountyPaid,
+        daysJailed,
+        CurrentGameHours(),
+        witnesses
+    );
     return RE::BSEventNotifyControl::kContinue;
 }

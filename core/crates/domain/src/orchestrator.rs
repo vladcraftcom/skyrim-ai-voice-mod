@@ -1,3 +1,4 @@
+use crate::contract::execute_with_contract;
 use crate::dialogue_fsm::{DialoguePhase, DialogueStateMachine};
 use crate::error::{DomainError, DomainResult};
 use crate::memory::{
@@ -9,6 +10,7 @@ use crate::model::{
     NpcProfile, QuestDelivery, RelationshipDelta, RelationshipTier, SceneContext, SubgraphView,
     WorldEvent,
 };
+use crate::npc_session::NpcConversationStore;
 use crate::perception::{LivePerceptionStore, NpcLiveAwareness};
 use crate::ports::{
     DebugCallbackPort, KnowledgeGraphPort, LLMPort, LlmMessage, LlmRequest, LlmResponse,
@@ -32,8 +34,9 @@ use crate::trace::{
 use crate::triggers::format_anomaly_tag;
 use crate::world_pack::WorldPack;
 use crate::worldview::{
-    WorldviewOpinion, WorldviewSynthesisConfig, build_worldview_synthesis_prompt,
-    find_undigested_events, parse_worldview_llm_output, worldview_opinion_to_deltas,
+    RawWorldviewJson, RuleBasedWorldviewSynthesizer, WorldviewOpinion, WorldviewSynthesisConfig,
+    build_worldview_synthesis_prompt, find_undigested_events, is_generic_doom_filler,
+    raw_worldview_to_opinion, worldview_opinion_to_deltas,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -122,6 +125,7 @@ pub struct AgentOrchestrator {
     prompt_engine: Arc<PromptTemplateEngine>,
     dialogue_traces: Arc<DialogueTraceStore>,
     language_tracker: Arc<crate::language::LanguageTracker>,
+    npc_sessions: Arc<NpcConversationStore>,
     prewarm_cache: RwLock<HashMap<EntityId, PrewarmedContext>>,
     summarize_every_turns: u32,
     turn_counters: RwLock<HashMap<EntityId, u32>>,
@@ -156,6 +160,7 @@ impl AgentOrchestrator {
             prompt_engine: Arc::new(PromptTemplateEngine::default()),
             dialogue_traces: Arc::new(DialogueTraceStore::default()),
             language_tracker: Arc::new(crate::language::LanguageTracker::default()),
+            npc_sessions: Arc::new(NpcConversationStore::default()),
             prewarm_cache: RwLock::new(HashMap::new()),
             summarize_every_turns: 4,
             turn_counters: RwLock::new(HashMap::new()),
@@ -165,6 +170,15 @@ impl AgentOrchestrator {
     pub fn with_simulator(mut self, simulator: Arc<dyn SimulationPolicyPort>) -> Self {
         self.simulator = simulator;
         self
+    }
+
+    pub fn with_npc_sessions(mut self, npc_sessions: Arc<NpcConversationStore>) -> Self {
+        self.npc_sessions = npc_sessions;
+        self
+    }
+
+    pub fn npc_sessions(&self) -> Arc<NpcConversationStore> {
+        Arc::clone(&self.npc_sessions)
     }
 
     pub fn with_memory_extractor(mut self, extractor: Arc<dyn MemoryExtractorPort>) -> Self {
@@ -324,6 +338,20 @@ impl AgentOrchestrator {
         for ev in undigested {
             let (sys_dir, user_msg) = build_worldview_synthesis_prompt(&npc, &ev);
             let model = self.llm.active_model();
+            let lang_code = self.language_tracker.effective().effective_code;
+            let lang_dir = self.language_tracker.prompt_directive();
+            let glossary_hint = crate::glossary::prompt_glossary_snippet(&lang_code);
+            let lean_wv_system = if glossary_hint.is_empty() {
+                format!(
+                    "You are forming an internal, subjective personal impression of a world event strictly from {}'s perspective. {}",
+                    npc.name, lang_dir
+                )
+            } else {
+                format!(
+                    "You are forming an internal, subjective personal impression of a world event strictly from {}'s perspective. {} {}",
+                    npc.name, lang_dir, glossary_hint
+                )
+            };
             let req = LlmRequest {
                 npc: npc.clone(),
                 knowledge: knowledge.clone(),
@@ -332,18 +360,87 @@ impl AgentOrchestrator {
                 system_directives: sys_dir.clone(),
                 available_tools: vec![],
                 vision_context: None,
+                history_messages: vec![],
                 turn_messages: vec![],
                 state_augmentation: String::new(),
-                rendered_system_prompt: None,
+                rendered_system_prompt: Some(lean_wv_system),
+                conversation_id: self
+                    .npc_sessions
+                    .get_thread(&npc.id)
+                    .map(|t| t.conversation_id),
             };
-            let llm_resp = self.invoke_llm(req, &npc.id).await?;
-            let (prompt_tokens, completion_tokens, estimated_usd) = llm_resp
-                .usage
-                .as_ref()
-                .map(|u| (u.prompt_tokens, u.completion_tokens, estimate_cost_usd(&model, u)))
-                .unwrap_or((0, 0, 0.0));
-            let opinion =
-                parse_worldview_llm_output(&npc, &ev, &llm_resp.reply_text, current_game_time);
+            let (mut opinion, prompt_tokens, completion_tokens, estimated_usd) =
+                match execute_with_contract::<RawWorldviewJson>(
+                    self.llm.as_ref(),
+                    req,
+                    2,
+                    Some(self.debug_cb.as_ref()),
+                )
+                .await
+                {
+                    Ok(exec) => {
+                        if let Some(ref raw_thought) = exec.value.spoken_thought {
+                            let t = raw_thought.trim();
+                            if !t.is_empty()
+                                && !t.eq_ignore_ascii_case("null")
+                                && is_generic_doom_filler(t)
+                            {
+                                self.debug_cb
+                                    .emit(
+                                        "worldview:filler_suppressed",
+                                        serde_json::json!({
+                                            "npc_id": npc.id,
+                                            "npc_name": npc.name,
+                                            "event_id": ev.id,
+                                            "suppressed_text": t,
+                                        }),
+                                    )
+                                    .await;
+                            }
+                        }
+                        (
+                            raw_worldview_to_opinion(&npc, &ev, exec.value, current_game_time),
+                            0,
+                            0,
+                            0.0,
+                        )
+                    }
+                    Err(_) => (
+                        RuleBasedWorldviewSynthesizer::synthesize(&npc, &ev, current_game_time),
+                        0,
+                        0,
+                        0.0,
+                    ),
+                };
+            // M26-2 (journal#527): Apply canonical Tamriel localization glossary & typo normalizer.
+            let mut glossary_replacements = 0usize;
+            let norm_stance = crate::glossary::normalize_localized_text(&opinion.stance_summary, &lang_code);
+            glossary_replacements += norm_stance.replacements;
+            opinion.stance_summary = norm_stance.text;
+            if let Some(thought) = opinion.spoken_thought.take() {
+                let norm = crate::glossary::normalize_localized_text(&thought, &lang_code);
+                glossary_replacements += norm.replacements;
+                opinion.spoken_thought = Some(norm.text);
+            }
+            if let Some(notice) = opinion.hud_memory_notice.take() {
+                let norm = crate::glossary::normalize_localized_text(&notice, &lang_code);
+                glossary_replacements += norm.replacements;
+                opinion.hud_memory_notice = Some(norm.text);
+            }
+            if glossary_replacements > 0 {
+                self.debug_cb
+                    .emit(
+                        "localization:glossary_applied",
+                        serde_json::json!({
+                            "source": "worldview_synthesizer",
+                            "language": lang_code,
+                            "npc_id": npc.id,
+                            "event_id": opinion.event_id,
+                            "replacements": glossary_replacements,
+                        }),
+                    )
+                    .await;
+            }
             let deltas = worldview_opinion_to_deltas(&opinion);
             head = self
                 .kg
@@ -715,6 +812,11 @@ impl AgentOrchestrator {
             .await;
 
         Ok(ctx)
+    }
+
+    /// Returns the rumor propagation strategy of the wired [`PropagationPolicyPort`] (M32-2).
+    pub fn rumor_propagation_mode(&self) -> crate::RumorPropagationMode {
+        self.propagator.propagation_mode()
     }
 
     /// Advances in-game time and propagates eligible world events across locations & factions.
@@ -1382,9 +1484,14 @@ impl AgentOrchestrator {
                     ),
                     available_tools: vec![],
                     vision_context: None,
+                    history_messages: vec![],
                     turn_messages: vec![],
                     state_augmentation: aug_a,
                     rendered_system_prompt: None,
+                    conversation_id: self
+                        .npc_sessions
+                        .get_thread(&npc_a.id)
+                        .map(|t| t.conversation_id),
                 },
                 &npc_a.id,
             )
@@ -1404,9 +1511,14 @@ impl AgentOrchestrator {
                     ),
                     available_tools: vec![],
                     vision_context: None,
+                    history_messages: vec![],
                     turn_messages: vec![],
                     state_augmentation: aug_b,
                     rendered_system_prompt: None,
+                    conversation_id: self
+                        .npc_sessions
+                        .get_thread(&npc_b.id)
+                        .map(|t| t.conversation_id),
                 },
                 &npc_b.id,
             )
@@ -2064,9 +2176,14 @@ impl AgentOrchestrator {
             system_directives: proactive_directives.into(),
             available_tools: eligible_tools,
             vision_context: None,
+            history_messages: self.npc_sessions.build_history_messages(&npc.id),
             turn_messages: vec![],
             state_augmentation,
             rendered_system_prompt: Some(rendered_prompt.full_text),
+            conversation_id: self
+                .npc_sessions
+                .get_thread(&npc.id)
+                .map(|t| t.conversation_id),
         };
 
         let llm_resp = self.invoke_llm(req, &npc.id).await?;
@@ -2312,6 +2429,26 @@ impl AgentOrchestrator {
                 )
         };
 
+        // M24-2 (journal#466): Durable per-NPC agent session (`npc_id -> conversation_id`).
+        let (npc_thread, session_resumed) =
+            self.npc_sessions
+                .get_or_create_thread(npc_id, commit_id, scene.game_time_hours);
+        let conversation_id = npc_thread.conversation_id.clone();
+        if session_resumed && npc_thread.total_turns_recorded > 0 {
+            self.debug_cb
+                .emit(
+                    "npc_session:resumed",
+                    serde_json::json!({
+                        "npc_id": npc.id,
+                        "conversation_id": conversation_id,
+                        "turn_count": npc_thread.total_turns_recorded,
+                        "compaction_count": npc_thread.compaction_count,
+                    }),
+                )
+                .await;
+        }
+
+        let history_messages: Vec<LlmMessage> = self.npc_sessions.build_history_messages(npc_id);
         let mut turn_messages: Vec<LlmMessage> = Vec::new();
         let mut commands: Vec<GameCommand> = Vec::new();
         let mut directed_relationship_deltas: Vec<GraphDelta> = Vec::new();
@@ -2360,17 +2497,31 @@ impl AgentOrchestrator {
                 )
                 .await;
 
+            // M24-2 (journal#443): In ActionDecision, expose ONLY ToolKind::Action tools in OpenAI
+            // `tools` so the tool array matches `eligible_tools` in the PASM augmentation 100%.
+            let step_tools: Vec<ToolDefinition> = if current_phase == DialoguePhase::ActionDecision {
+                eligible_tools
+                    .iter()
+                    .filter(|t| t.kind == ToolKind::Action)
+                    .cloned()
+                    .collect()
+            } else {
+                eligible_tools.clone()
+            };
+
             let request = LlmRequest {
                 npc: npc.clone(),
                 knowledge: knowledge.clone(),
                 scene: scene.clone(),
                 user_message: user_message.clone(),
                 system_directives: system_directives.clone(),
-                available_tools: eligible_tools.clone(),
+                available_tools: step_tools,
                 vision_context: vision_context.clone(),
+                history_messages: history_messages.clone(),
                 turn_messages: turn_messages.clone(),
                 state_augmentation: state_augmentation.clone(),
                 rendered_system_prompt: Some(rendered_prompt.full_text.clone()),
+                conversation_id: Some(conversation_id.clone()),
             };
 
             let llm_resp = self.invoke_llm(request, &npc.id).await?;
@@ -2840,6 +2991,36 @@ impl AgentOrchestrator {
                 deltas,
             )
             .await?;
+
+        // M24-2 (journal#466): Append this completed dialogue exchange to the NPC's durable session
+        // and snapshot it under `new_commit_id` for save-branch rollback fidelity.
+        if let Some(compaction) = self.npc_sessions.append_turns(
+            npc_id,
+            &new_commit_id,
+            scene.game_time_hours,
+            vec![
+                LlmMessage::User {
+                    content: user_message.clone(),
+                },
+                LlmMessage::Assistant {
+                    content: Some(final_reply_text.clone()),
+                    tool_calls: vec![],
+                },
+            ],
+        ) {
+            self.debug_cb
+                .emit(
+                    "npc_session:compacted",
+                    serde_json::json!({
+                        "npc_id": compaction.npc_id,
+                        "conversation_id": compaction.conversation_id,
+                        "compacted_turns": compaction.compacted_turns,
+                        "remaining_turns": compaction.remaining_turns,
+                        "compaction_count": compaction.compaction_count,
+                    }),
+                )
+                .await;
+        }
 
         self.record_trace(DialogueTraceRecord {
             id: format!("tr_{}", Uuid::new_v4().simple()),

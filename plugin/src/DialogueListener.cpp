@@ -107,7 +107,12 @@ RE::BSEventNotifyControl DialogueListener::ProcessEvent(
     } else if (event->menuName == RE::DialogueMenu::MENU_NAME && !event->opening) {
         inDialogue_.store(false);
         micArmed_.store(false);
-        WriteDebugFile("DialogueListener: DialogueMenu closed (mic disarmed)");
+        double gt = 0.0;
+        if (auto* cal = RE::Calendar::GetSingleton()) {
+            gt = static_cast<double>(cal->GetHoursPassed());
+        }
+        SidecarClient::GetSingleton()->SendDialogueEnded("", gt);
+        WriteDebugFile("DialogueListener: DialogueMenu closed (mic disarmed, dialogue_ended sent)");
         SKSE::log::info("DialogueMenu closed");
     }
     

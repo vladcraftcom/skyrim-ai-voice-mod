@@ -458,6 +458,7 @@ mod tests {
         // 2. Guard skip: player is in combat -> idle_checkin skipped at 0 LLM cost!
         perception.upsert_snapshot(vec![NpcLiveAwareness {
             npc_id: npc.clone(),
+            base_form_id: None,
             npc_name: "Ralof".into(),
             location_id: "whiterun".into(),
             is_interior: false,
@@ -487,6 +488,7 @@ mod tests {
         // 3. Calm & near & idle -> both idle_checkin (recurring) and dusk_meeting (game-time 14.0h) fire!
         perception.upsert_snapshot(vec![NpcLiveAwareness {
             npc_id: npc.clone(),
+            base_form_id: None,
             npc_name: "Ralof".into(),
             location_id: "whiterun".into(),
             is_interior: false,

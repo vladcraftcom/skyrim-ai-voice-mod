@@ -39,6 +39,11 @@ pub struct HeardSignal {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NpcLiveAwareness {
     pub npc_id: EntityId,
+    /// Optional canonical ActorBase (`TESNPC`) FormID (e.g. `"0x0001347C"` for Gerdur),
+    /// sent alongside the runtime Actor RefID (`npc_id`, e.g. `"0x00013489"`).
+    /// Enables exact canonical lore lookup against `world_pack.json` (M26-1, journal#526).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_form_id: Option<EntityId>,
     pub npc_name: String,
     pub location_id: EntityId,
     #[serde(default)]

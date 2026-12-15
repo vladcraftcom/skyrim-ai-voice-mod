@@ -1,6 +1,7 @@
 use adapter_transport_ws::{
     AiLifeLoopConfig, CommandAckRecord, SessionJournalEntry, SidecarRuntime,
 };
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -154,6 +155,7 @@ pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
         .route("/", get(index_handler))
         .route("/api/commits", get(commits_handler))
         .route("/api/graph", get(graph_handler))
+        .route("/api/graph/activity", get(graph_activity_handler))
         .route("/api/quests", get(quests_handler))
         .route("/api/quests/lifecycle", get(quests_lifecycle_list_handler))
         .route("/api/quests/author", post(quests_author_handler))
@@ -163,6 +165,7 @@ pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
         .route("/api/awareness/{npc_id}", get(awareness_one_handler))
         .route("/api/dev/status", get(dev_status_handler))
         .route("/api/dev/command", post(dev_command_handler))
+        .route("/api/dev/set-timescale", post(dev_set_timescale_handler))
         .route("/api/dev/overlay", post(dev_overlay_handler))
         .route(
             "/api/dev/template_quests",
@@ -171,6 +174,27 @@ pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
         .route("/api/journal", get(journal_handler))
         .route("/api/pipeline/status", get(status_handler))
         .route("/api/events/stream", get(sse_handler))
+        .route("/api/tts/status", get(tts_status_handler))
+        .route("/api/tts/register_worker", post(tts_register_worker_handler))
+        .route("/api/tts/upload/{request_id}", post(tts_upload_handler))
+        .route("/api/dialogue/active", get(dialogue_active_handler))
+        .route("/api/dialogue/utterance", post(dialogue_utterance_handler))
+        .route("/api/dialogue/public", post(dialogue_public_handler))
+        .route("/api/dialogue/branching", get(dialogue_branching_list_handler))
+        .route(
+            "/api/dialogue/branching/select",
+            post(dialogue_branching_select_handler),
+        )
+        .route(
+            "/api/director/spawn-branching-npc",
+            post(director_spawn_branching_npc_handler),
+        )
+        .route(
+            "/api/settings/mortality",
+            get(settings_mortality_get_handler).post(settings_mortality_set_handler),
+        )
+        .route("/static/skyrim-map.svg", get(skyrim_map_svg_handler))
+        .route("/api/map/overlay", get(map_overlay_handler))
         .route("/api/sim/utterance", post(sim_utterance_handler))
         .route("/api/sim/advance_time", post(sim_advance_time_handler))
         .route("/api/sim/save", post(sim_save_handler))
@@ -211,9 +235,14 @@ pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
         .route("/api/world-sim/consequences", get(world_sim_consequences_list_handler))
         .route("/api/director/status", get(director_status_handler))
         .route("/api/director/config", post(director_config_handler))
+        .route("/api/director/cycle", post(director_cycle_handler))
         .route("/api/director/scenario", post(director_scenario_handler))
         .route("/api/director/scenarios/pending", get(director_pending_scenarios_handler))
         .route("/api/director/archetypes", get(director_archetypes_handler))
+        .route(
+            "/api/sim/cadence",
+            get(sim_cadence_get_handler).post(sim_cadence_set_handler),
+        )
         .route("/api/audit/sessions", get(audit_sessions_list_handler))
         .route("/api/audit/sessions/{session_id}/events", get(audit_session_events_handler))
         .route("/api/audit/sessions/{session_id}/step/{seq}", get(audit_session_step_handler))
@@ -245,6 +274,48 @@ async fn language_set_handler(
     let payload = serde_json::to_value(&state).unwrap_or_default();
     rt.debug_cb.emit("language:updated", payload).await;
     (StatusCode::OK, Json(state))
+}
+
+/// M24-3 (#459): Returns active WorldSim & Courier cadence preset and live cooldown status.
+async fn sim_cadence_get_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
+    (StatusCode::OK, Json(rt.sim_cadence_status()))
+}
+
+/// M24-3 (#459): Updates WorldSim & Courier cadence (`extreme`, `normal`, or custom seconds).
+async fn sim_cadence_set_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(req): Json<adapter_transport_ws::SimCadenceUpdateRequest>,
+) -> impl IntoResponse {
+    let status = rt.update_sim_cadence(req);
+    (StatusCode::OK, Json(status))
+}
+
+/// M24-3 (#457, #458): Triggers one real cascading orchestrator cycle (replaces hardcoded Forge Consequence).
+async fn director_cycle_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
+    match rt.run_orchestrator_cycle().await {
+        Ok(Some(plan)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "consequence": plan,
+            })),
+        ),
+        Ok(None) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "consequence": serde_json::Value::Null,
+                "note": "no eligible consequence or world event to cascade",
+            })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": err,
+            })),
+        ),
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -1054,6 +1125,184 @@ async fn sim_catalog_event_handler(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct SpawnBranchingNpcRequest {
+    npc_name: String,
+    #[serde(default = "default_traveler_archetype")]
+    archetype_id: String,
+    #[serde(default = "default_traveler_role")]
+    role_label: String,
+    location_id: String,
+    rumor_headline: String,
+    #[serde(default)]
+    kg_knowledge_ids: Vec<String>,
+    #[serde(default)]
+    quest_hook_id: Option<String>,
+    #[serde(default)]
+    out_of_sight_distance_m: Option<f32>,
+}
+
+fn default_traveler_archetype() -> String {
+    "traveler".into()
+}
+
+fn default_traveler_role() -> String {
+    "wandering traveler".into()
+}
+
+#[derive(Debug, Deserialize)]
+struct SelectBranchingChoiceRequest {
+    tree_id: String,
+    node_id: String,
+    choice_id: String,
+}
+
+async fn director_spawn_branching_npc_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(req): Json<SpawnBranchingNpcRequest>,
+) -> impl IntoResponse {
+    match rt
+        .spawn_branching_npc(
+            req.npc_name,
+            req.archetype_id,
+            req.role_label,
+            req.location_id,
+            req.rumor_headline,
+            req.kg_knowledge_ids,
+            req.quest_hook_id,
+            req.out_of_sight_distance_m,
+        )
+        .await
+    {
+        Ok(active) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "npc": active })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn dialogue_branching_list_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+) -> impl IntoResponse {
+    let npcs = rt.list_branching_npcs();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "count": npcs.len(), "npcs": npcs })),
+    )
+        .into_response()
+}
+
+async fn dialogue_branching_select_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(req): Json<SelectBranchingChoiceRequest>,
+) -> impl IntoResponse {
+    match rt
+        .select_branching_choice(&req.tree_id, &req.node_id, &req.choice_id)
+        .await
+    {
+        Ok(result) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "result": result })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct MortalityToggleRequest {
+    enabled: bool,
+}
+
+async fn settings_mortality_get_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+) -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "universal_mortality": rt.universal_mortality(),
+        })),
+    )
+        .into_response()
+}
+
+async fn settings_mortality_set_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(req): Json<MortalityToggleRequest>,
+) -> impl IntoResponse {
+    let (enabled, receivers) = rt.set_universal_mortality(req.enabled).await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "universal_mortality": enabled,
+            "pushed_to_game": receivers > 0,
+        })),
+    )
+        .into_response()
+}
+
+const SKYRIM_MAP_SVG: &str = include_str!("../static/skyrim-map.svg");
+
+async fn skyrim_map_svg_handler() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")],
+        SKYRIM_MAP_SVG,
+    )
+}
+
+async fn map_overlay_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
+    let settlements: Vec<serde_json::Value> = rt
+        .world_pack
+        .locations
+        .iter()
+        .map(|loc| {
+            serde_json::json!({
+                "id": loc.id,
+                "name": loc.name,
+                "tier": loc.tier,
+            })
+        })
+        .collect();
+    let roads_count = rt.world_pack.roads.len();
+    let svg_bytes = SKYRIM_MAP_SVG.len();
+    rt.debug_cb
+        .emit(
+            "dashboard:map_overlay_ready",
+            serde_json::json!({
+                "settlements_count": settlements.len(),
+                "roads_count": roads_count,
+                "backdrop_asset": "/static/skyrim-map.svg",
+                "svg_bytes": svg_bytes,
+            }),
+        )
+        .await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "backdrop_asset": "/static/skyrim-map.svg",
+            "svg_bytes": svg_bytes,
+            "settlements_count": settlements.len(),
+            "roads_count": roads_count,
+            "settlements": settlements,
+        })),
+    )
+        .into_response()
+}
+
 async fn sim_rumor_waves_handler(
     State(rt): State<Arc<SidecarRuntime>>,
     Query(q): Query<RumorWavesQuery>,
@@ -1087,18 +1336,52 @@ async fn sim_rumor_waves_handler(
         }
     };
     let gt = q.game_time.unwrap_or_else(|| rt.current_game_time());
-    let waves = domain::compute_rumor_waves(&rt.world_pack, &events, gt);
+    let mode = rt.rumor_propagation_mode();
+    let waves = domain::compute_rumor_waves_with_mode(&rt.world_pack, &events, gt, mode);
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "commit_id": cid,
             "game_time_hours": gt,
+            "propagation_mode": mode,
             "total_npcs": rt.world_pack.npcs.len(),
             "count": waves.len(),
             "waves": waves,
         })),
     )
         .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct DevSetTimescaleReq {
+    timescale: f32,
+    #[serde(default)]
+    request_id: Option<String>,
+}
+
+async fn dev_set_timescale_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(body): Json<DevSetTimescaleReq>,
+) -> impl IntoResponse {
+    let clamped = body.timescale.clamp(1.0, 10000.0);
+    let request_id = body
+        .request_id
+        .unwrap_or_else(|| format!("req_ts_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+    let receivers = rt
+        .push_game_command(domain::GameCommand::SetTimescale {
+            request_id: request_id.clone(),
+            timescale: clamped,
+        })
+        .await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "request_id": request_id,
+            "timescale": clamped,
+            "receivers": receivers,
+        })),
+    )
 }
 
 async fn sim_world_loop_step_handler(
@@ -1167,16 +1450,21 @@ pub struct DevStatusResponse {
     pub connected_ws_clients: usize,
     pub head_commit_id: Option<String>,
     pub recent_acks: Vec<CommandAckRecord>,
+    pub npc_llm: adapter_transport_ws::LlmEndpointInfo,
+    pub director_llm: adapter_transport_ws::LlmEndpointInfo,
 }
 
 async fn dev_status_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
     let head = rt.kg.head().await.ok().flatten();
+    let (npc_llm, director_llm) = rt.llm_info();
     (
         StatusCode::OK,
         Json(DevStatusResponse {
             connected_ws_clients: rt.connected_ws_clients(),
             head_commit_id: head,
             recent_acks: rt.recent_command_acks(),
+            npc_llm,
+            director_llm,
         }),
     )
         .into_response()
@@ -1431,22 +1719,72 @@ async fn status_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoRespo
     })
 }
 
+async fn graph_activity_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
+    let events = rt.recent_kg_activity();
+    Json(serde_json::json!({
+        "ok": true,
+        "count": events.len(),
+        "events": events,
+    }))
+}
+
 async fn sse_handler(
     State(rt): State<Arc<SidecarRuntime>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let rx = rt.subscribe_events();
-    let stream = stream::unfold(rx, |mut rx| async move {
-        loop {
-            match rx.recv().await {
-                Ok(entry) => {
-                    let data = serde_json::to_string(&entry).unwrap_or_default();
-                    return Some((Ok(Event::default().data(data)), rx));
+    let tts_rx = rt.tts_bridge.subscribe_jobs();
+    let kg_act_rx = rt.subscribe_kg_activity();
+    let debug_cb = Arc::clone(&rt.debug_cb);
+    let stream = stream::unfold(
+        (rx, tts_rx, kg_act_rx, debug_cb),
+        |(mut rx, mut tts_rx, mut kg_act_rx, debug_cb)| async move {
+            loop {
+                tokio::select! {
+                    res = rx.recv() => match res {
+                        Ok(entry) => {
+                            let data = serde_json::to_string(&entry).unwrap_or_default();
+                            return Some((Ok(Event::default().data(data)), (rx, tts_rx, kg_act_rx, debug_cb)));
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                    },
+                    res = tts_rx.recv() => match res {
+                        Ok(job) => {
+                            let data = serde_json::to_string(&job).unwrap_or_default();
+                            return Some((
+                                Ok(Event::default().event("tts_synthesize_request").data(data)),
+                                (rx, tts_rx, kg_act_rx, debug_cb),
+                            ));
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => continue,
+                    },
+                    res = kg_act_rx.recv() => match res {
+                        Ok(act) => {
+                            debug_cb
+                                .emit(
+                                    "dashboard:kg_activity_streamed",
+                                    serde_json::json!({
+                                        "op": act.op.as_str(),
+                                        "node_count": act.node_ids.len(),
+                                        "edge_count": act.edge_pairs.len(),
+                                        "summary": act.summary,
+                                    }),
+                                )
+                                .await;
+                            let data = serde_json::to_string(&act).unwrap_or_default();
+                            return Some((
+                                Ok(Event::default().event("kg_activity").data(data)),
+                                (rx, tts_rx, kg_act_rx, debug_cb),
+                            ));
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => continue,
+                    }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
             }
-        }
-    });
+        },
+    );
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
@@ -1692,6 +2030,251 @@ async fn sim_gossip_tick_handler(
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct TtsRegisterWorkerRequest {
+    pub online: bool,
+    #[serde(default)]
+    pub device_name: Option<String>,
+}
+
+async fn tts_status_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
+    Json(rt.tts_bridge.status())
+}
+
+async fn tts_register_worker_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(req): Json<TtsRegisterWorkerRequest>,
+) -> impl IntoResponse {
+    rt.tts_bridge.register_worker(req.online, req.device_name);
+    Json(rt.tts_bridge.status())
+}
+
+async fn tts_upload_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Path(request_id): Path<String>,
+    body: Bytes,
+) -> impl IntoResponse {
+    match rt.tts_bridge.submit_upload(&request_id, body.to_vec()).await {
+        Ok(path) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "request_id": request_id,
+                "audio_path": path.to_string_lossy().to_string(),
+                "bytes": body.len(),
+            })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": err,
+            })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct MobileDialogueUtteranceRequest {
+    #[serde(default)]
+    pub npc_id: Option<String>,
+    pub text: String,
+    #[serde(default)]
+    pub mode: Option<String>,
+}
+
+async fn dialogue_active_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
+    let session = rt.active_dialogue();
+    let active = session.as_ref().is_some_and(|s| s.active);
+    let public_channel = rt.public_channel_snapshot();
+    Json(serde_json::json!({
+        "active": active,
+        "session": session,
+        "public_channel": public_channel,
+    }))
+}
+
+fn default_mobile_mode() -> String { "text".into() }
+
+#[derive(Debug, Deserialize)]
+struct MobilePublicUtteranceRequest {
+    text: String,
+    #[serde(default = "default_mobile_mode")]
+    mode: String,
+}
+
+async fn dialogue_public_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(req): Json<MobilePublicUtteranceRequest>,
+) -> impl IntoResponse {
+    let trimmed = req.text.trim();
+    if trimmed.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "empty_utterance" })),
+        )
+            .into_response();
+    }
+    match rt.handle_public_crowd_utterance(trimmed, &req.mode).await {
+        Ok((public_channel, replies)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "mode": req.mode,
+                "replies_count": replies.len(),
+                "public_channel": public_channel,
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn dialogue_utterance_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(req): Json<MobileDialogueUtteranceRequest>,
+) -> impl IntoResponse {
+    let trimmed = req.text.trim().to_string();
+    if trimmed.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "empty_utterance" })),
+        )
+            .into_response();
+    }
+
+    let current_session = rt.active_dialogue();
+    let npc_id = match req
+        .npc_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| current_session.as_ref().map(|s| s.npc_id.clone()))
+    {
+        Some(id) => id,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "no_active_dialogue_npc"
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let mode_str = req
+        .mode
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "speech".to_string());
+    let input_mode = if mode_str == "interact" {
+        InputMode::Interact
+    } else {
+        InputMode::Speech
+    };
+
+    let game_time_hours = rt.current_game_time();
+    let location_id = if let Some(sess) = current_session.as_ref().filter(|s| s.npc_id == npc_id) {
+        sess.location_id.clone()
+    } else if let Ok(Some(head)) = rt.kg.head().await {
+        rt.kg
+            .get_npc(&head, &npc_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|n| n.current_location)
+            .unwrap_or_else(|| "whiterun".into())
+    } else {
+        "whiterun".into()
+    };
+
+    let ev = GameEvent::PlayerUtterance {
+        npc_id: npc_id.clone(),
+        text: trimmed.clone(),
+        mode: input_mode,
+        scene: SceneContext {
+            location_id,
+            weather: Some("Clear".into()),
+            game_time_hours,
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec![],
+            nearby_items: vec![],
+        },
+    };
+
+    match rt.process_game_event(ev).await {
+        Ok(cmds) => {
+            let mut reply_text = String::new();
+            let mut audio_path: Option<String> = None;
+            let mut pushed_commands = 0usize;
+            for cmd in cmds {
+                if let domain::GameCommand::NpcSpeak {
+                    text: ref t,
+                    audio_path: ref ap,
+                    ..
+                } = cmd
+                {
+                    reply_text = t.clone();
+                    audio_path = ap.clone();
+                }
+                let _ = rt.push_game_command(cmd).await;
+                pushed_commands += 1;
+            }
+
+            let session = rt.active_dialogue();
+            let npc_name = session
+                .as_ref()
+                .map(|s| s.npc_name.clone())
+                .unwrap_or_else(|| npc_id.clone());
+            let messages_count = session.as_ref().map(|s| s.messages.len()).unwrap_or(0);
+
+            rt.debug_cb
+                .emit(
+                    "dialogue:mobile_utterance_routed",
+                    serde_json::json!({
+                        "npc_id": npc_id,
+                        "npc_name": npc_name,
+                        "mode": mode_str,
+                        "text": trimmed,
+                        "reply_text": reply_text,
+                        "audio_path": audio_path,
+                        "pushed_commands": pushed_commands,
+                        "messages_count": messages_count,
+                    }),
+                )
+                .await;
+
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "npc_id": npc_id,
+                    "npc_name": npc_name,
+                    "mode": mode_str,
+                    "reply_text": reply_text,
+                    "audio_path": audio_path,
+                    "session": session,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
         )
             .into_response(),
     }
@@ -2558,5 +3141,1073 @@ mod tests {
             .unwrap();
         assert_eq!(reset["effective_code"], "en");
         assert_eq!(reset["source"], "startup_fallback");
+    }
+
+    #[tokio::test]
+    async fn m24_3_cadence_presets_cascading_director_cycle_and_sse_dedup() {
+        let wp = Arc::new(load_world_pack());
+        let kg = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone()),
+        );
+        kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let debug_cb: Arc<dyn domain::DebugCallbackPort> =
+            Arc::new(EnvHttpDebugCallback::from_env());
+        let orch = Arc::new(
+            AgentOrchestrator::new(
+                wp.clone(),
+                kg.clone(),
+                Arc::new(GraphDistancePropagator),
+                Arc::new(MockLlmAdapter),
+                Arc::new(ProfileStubTtsAdapter),
+                Arc::new(PortableWorldMcpAdapter::new(wp.supported_tools.clone())),
+            )
+            .with_debug_callback(debug_cb.clone()),
+        );
+        let rt = Arc::new(SidecarRuntime::new(wp, kg, orch, debug_cb));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = dashboard_router(rt.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+
+        // 1. Switch to Normal preset (15s world tick, 300s / 5-min courier cooldown).
+        let normal: serde_json::Value = client
+            .post(format!("http://{addr}/api/sim/cadence"))
+            .json(&serde_json::json!({ "preset": "normal" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(normal["preset"], "normal");
+        assert_eq!(normal["world_tick_interval_secs"], 15);
+        assert_eq!(normal["courier_cooldown_secs"], 300);
+
+        // 2. Trigger one stateful WorldSim tick -> must emit ONE canonical journal entry (no duplicate!)
+        //    and fire `world_sim:state_transition`.
+        let tick_resp = client
+            .post(format!("http://{addr}/api/world-sim/tick"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tick_resp.status(), StatusCode::OK);
+        let journal_entries: Vec<serde_json::Value> = client
+            .get(format!("http://{addr}/api/journal"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let world_entries: Vec<&serde_json::Value> = journal_entries
+            .iter()
+            .filter(|e| {
+                e["kind"] == "world_sim"
+                    || e["kind"] == "overlay_world"
+                    || (e["kind"] == "overlay_event" && e["payload"]["category"] == "world")
+            })
+            .collect();
+        assert_eq!(
+            world_entries.len(),
+            1,
+            "Expected exactly ONE canonical WorldSim SSE/journal entry per tick, got: {world_entries:?}"
+        );
+
+        // 3. First POST /api/director/cycle -> produces root consequence (sends 1st courier immediately).
+        let c1: serde_json::Value = client
+            .post(format!("http://{addr}/api/director/cycle"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(c1["ok"], true);
+        let parent_id = c1["consequence"]["consequence_id"]
+            .as_str()
+            .expect("c1 consequence_id")
+            .to_string();
+        let parent_depth = c1["consequence"]["cascade_depth"].as_u64().unwrap_or(0);
+
+        // 4. Second POST /api/director/cycle -> cascades into child consequence (depth = parent_depth + 1, linked to parent)
+        //    AND defers the 2nd courier under the 300s Normal cooldown (`courier:cooldown_deferred`)!
+        let c2: serde_json::Value = client
+            .post(format!("http://{addr}/api/director/cycle"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(c2["ok"], true);
+        assert_eq!(c2["consequence"]["parent_consequence_id"], parent_id);
+        let c2_depth = c2["consequence"]["cascade_depth"].as_u64().unwrap_or(0);
+        assert_eq!(c2_depth, parent_depth + 1);
+
+        let cadence_after: serde_json::Value = client
+            .get(format!("http://{addr}/api/sim/cadence"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            cadence_after["pending_courier_count"].as_u64().unwrap_or(0) >= 1,
+            "Expected 2nd courier to be queued under 300s Normal cooldown, got: {cadence_after}"
+        );
+
+        // 5. Autonomous timeout resolution when game time passes deadline -> fires `director:ignored_resolved`.
+        let resolved = rt
+            .consequence_director
+            .run_cascade_cycle(100.0, false)
+            .await
+            .unwrap()
+            .expect("expected ignored consequence autonomous resolution");
+        assert_eq!(resolved.cascade_depth as u64, c2_depth + 1);
+
+        // 6. Switch back to Extreme preset (5s world tick, 40s courier cooldown).
+        let extreme: serde_json::Value = client
+            .post(format!("http://{addr}/api/sim/cadence"))
+            .json(&serde_json::json!({ "preset": "extreme" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(extreme["preset"], "extreme");
+        assert_eq!(extreme["world_tick_interval_secs"], 5);
+        assert_eq!(extreme["courier_cooldown_secs"], 40);
+    }
+
+    #[tokio::test]
+    async fn m25_1_dual_role_llm_routes_npc_and_director_independently_and_reports_status() {
+        use adapter_llm::OllamaClient;
+        use adapter_transport_ws::{EnvHttpDebugCallback, LlmEndpointInfo};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Mock Ollama server for `llm:ollama_health_checked`
+        let ol_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ol_addr = ol_listener.local_addr().unwrap();
+        let ol_srv = tokio::spawn(async move {
+            let (mut sock, _) = ol_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"models":[{"name":"qwen2.5:7b","size":4683087332}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let debug_cb: Arc<dyn domain::DebugCallbackPort> =
+            Arc::new(EnvHttpDebugCallback::from_env());
+        let oc = OllamaClient::new(format!("http://{ol_addr}"));
+        assert!(oc.health_check(Some(debug_cb.as_ref())).await);
+        ol_srv.await.unwrap();
+
+        // 2. Two independent HTTP mock servers wired via real OpenAiCompatibleLlm: one for NPC, one for Director
+        let npc_hits = Arc::new(AtomicUsize::new(0));
+        let dir_hits = Arc::new(AtomicUsize::new(0));
+        let npc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let npc_addr = npc_listener.local_addr().unwrap();
+        let npc_hits_srv = npc_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = npc_listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                npc_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let body = r#"{"choices":[{"message":{"content":"Привет из Ollama NPC!"}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir_addr = dir_listener.local_addr().unwrap();
+        let dir_hits_srv = dir_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = dir_listener.accept().await {
+                let mut buf = vec![0u8; 16384];
+                let _ = sock.read(&mut buf).await;
+                dir_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let draft = r#"{"aftermath_summary":"Local Ollama Director aftermath.","local_actor_memory":"Heard the tremor.","contract_sender":"Eorlund","contract_title":"Skyforge Note","contract_body":"James, meet me at the Skyforge.","reward_currency":400,"custom_item_name":null,"custom_item_lore":null,"base_archetype_id":"0x0009F25D","power_multiplier":1.5,"agent_reaction_prompt":"Ask about the forge.","authored_quest":null,"skip_sequel_reason":null}"#;
+                let body = serde_json::json!({
+                    "choices": [{ "message": { "content": draft } }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let npc_llm: Arc<dyn domain::LLMPort> = Arc::new(adapter_llm::OpenAiCompatibleLlm::ollama(
+            format!("http://{npc_addr}"),
+            "qwen2.5:7b",
+        ));
+        let dir_llm: Arc<dyn domain::LLMPort> = Arc::new(adapter_llm::OpenAiCompatibleLlm::ollama(
+            format!("http://{dir_addr}"),
+            "qwen2.5:14b",
+        ));
+
+        let wp_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../worlds/skyrim/world_pack.json");
+        let wp: WorldPack =
+            serde_json::from_str(&std::fs::read_to_string(wp_path).unwrap()).unwrap();
+        let wp = Arc::new(wp);
+        let kg = Arc::new(SqliteKnowledgeGraph::in_memory().unwrap());
+        let _ = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let orch = Arc::new(
+            AgentOrchestrator::new(
+                wp.clone(),
+                kg.clone(),
+                Arc::new(GraphDistancePropagator),
+                npc_llm,
+                Arc::new(ProfileStubTtsAdapter),
+                Arc::new(PortableWorldMcpAdapter::new(wp.supported_tools.clone())),
+            )
+            .with_debug_callback(debug_cb.clone()),
+        );
+        let rt = Arc::new(SidecarRuntime::new_with_audit_and_director_llm(
+            wp,
+            kg,
+            orch,
+            debug_cb,
+            Arc::new(domain::NoopSessionAuditPort),
+            Some(dir_llm),
+        ));
+        rt.set_llm_info(
+            LlmEndpointInfo {
+                provider: "ollama".into(),
+                model: "qwen2.5:7b".into(),
+                base_url: Some(format!("http://{npc_addr}/v1")),
+            },
+            LlmEndpointInfo {
+                provider: "ollama".into(),
+                model: "qwen2.5:14b".into(),
+                base_url: Some(format!("http://{dir_addr}/v1")),
+            },
+        )
+        .await;
+
+        // 3. Trigger Director cycle -> hits dir_llm (NOT npc_llm!)
+        let _ = rt.run_orchestrator_cycle().await.unwrap();
+        assert!(dir_hits.load(Ordering::SeqCst) >= 1, "Director must use its dedicated LLM");
+        assert_eq!(npc_hits.load(Ordering::SeqCst), 0, "NPC LLM must not be called by Director");
+
+        // 4. Verify /api/dev/status reports both active endpoints
+        let app = dashboard_router(rt);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let status: serde_json::Value = reqwest::Client::new()
+            .get(format!("http://{addr}/api/dev/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status["npc_llm"]["provider"], "ollama");
+        assert_eq!(status["npc_llm"]["model"], "qwen2.5:7b");
+        assert_eq!(status["director_llm"]["provider"], "ollama");
+        assert_eq!(status["director_llm"]["model"], "qwen2.5:14b");
+    }
+
+    #[tokio::test]
+    async fn m28_1_android_tts_upload_bridge_and_fallback_e2e() {
+        use adapter_tts::{AndroidTtsBridge, CompositeTtsAdapter};
+        use adapter_transport_ws::EnvHttpDebugCallback;
+        use domain::{DebugCallbackPort, TTSPort};
+
+        let wp_raw = include_str!("../../../../worlds/skyrim/world_pack.json");
+        let wp: Arc<domain::WorldPack> = Arc::new(serde_json::from_str(wp_raw).unwrap());
+        let debug_cb: Arc<dyn DebugCallbackPort> = Arc::new(EnvHttpDebugCallback::from_env());
+        let kg: Arc<dyn domain::KnowledgeGraphPort> =
+            Arc::new(adapter_kg_sqlite::SqliteKnowledgeGraph::in_memory().unwrap());
+        let _ = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+
+        let out_dir = std::env::temp_dir().join(format!("skyrim_m28_1_http_{}", Uuid::new_v4().simple()));
+        let bridge = Arc::new(AndroidTtsBridge::new(out_dir.clone(), debug_cb.clone()));
+        let composite = Arc::new(CompositeTtsAdapter::from_bridge(
+            bridge.clone(),
+            debug_cb.clone(),
+        ));
+
+        let orch = Arc::new(
+            domain::AgentOrchestrator::new(
+                wp.clone(),
+                kg.clone(),
+                Arc::new(domain::GraphDistancePropagator),
+                Arc::new(adapter_llm::MockLlmAdapter::default()),
+                composite.clone(),
+                Arc::new(adapter_mcp_world::PortableWorldMcpAdapter::new(
+                    wp.supported_tools.clone(),
+                )),
+            )
+            .with_debug_callback(debug_cb.clone()),
+        );
+        let rt = Arc::new(
+            SidecarRuntime::new_with_audit_and_director_llm(
+                wp.clone(),
+                kg,
+                orch,
+                debug_cb,
+                Arc::new(domain::NoopSessionAuditPort),
+                None,
+            )
+            .with_tts_bridge(bridge.clone()),
+        );
+
+        let app = dashboard_router(rt);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        // 1. Register Android Companion TTS worker online
+        let reg: serde_json::Value = client
+            .post(format!("http://{addr}/api/tts/register_worker"))
+            .json(&serde_json::json!({
+                "online": true,
+                "device_name": "Samsung S26 Ultra"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reg["worker_online"], true);
+        assert_eq!(reg["device_name"], "Samsung S26 Ultra");
+
+        // 2. Spawn mock Android client that receives job and POSTs real RIFF/WAVE bytes to /api/tts/upload/{id}
+        let mut rx = bridge.subscribe_jobs();
+        let upload_url_base = format!("http://{addr}/api/tts/upload");
+        let mock_android = tokio::spawn(async move {
+            let job = rx.recv().await.expect("expected TtsSynthesisJob");
+            let mut wav = Vec::with_capacity(44 + 22050);
+            let data_len: u32 = 22050;
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+            wav.extend_from_slice(b"WAVE");
+            wav.extend_from_slice(b"fmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&22050u32.to_le_bytes());
+            wav.extend_from_slice(&44100u32.to_le_bytes());
+            wav.extend_from_slice(&2u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_len.to_le_bytes());
+            wav.resize(44 + data_len as usize, 0u8);
+
+            let resp = reqwest::Client::new()
+                .post(format!("{upload_url_base}/{}", job.request_id))
+                .body(wav)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        });
+
+        let npc = wp.npcs.first().unwrap();
+        let profile = composite.resolve_voice_profile(npc);
+        let res = composite
+            .synthesize("Добро пожаловать в Скайрим!", &profile)
+            .await
+            .unwrap();
+        mock_android.await.unwrap();
+        let path_str = res.audio_path.expect("expected Android uploaded WAV path");
+        assert!(path_str.contains("android_tts_"));
+        assert_eq!(res.duration_ms, 500);
+
+        // 3. Mark worker offline -> falls back to LocalProcessTtsAdapter (Windows SAPI5)
+        let _ = client
+            .post(format!("http://{addr}/api/tts/register_worker"))
+            .json(&serde_json::json!({ "online": false }))
+            .send()
+            .await
+            .unwrap();
+        let local_res = composite
+            .synthesize("Hail, companion.", &profile)
+            .await
+            .unwrap();
+        let local_path = local_res.audio_path.expect("expected local SAPI5 WAV path");
+        assert!(local_path.contains("local_"));
+
+        let _ = tokio::fs::remove_dir_all(&out_dir).await;
+    }
+
+    #[tokio::test]
+    async fn m28_2_active_dialogue_and_mobile_utterance_e2e() {
+        use adapter_tts::{AndroidTtsBridge, CompositeTtsAdapter};
+        use adapter_transport_ws::EnvHttpDebugCallback;
+        use domain::{DebugCallbackPort, GameCommand};
+
+        let wp_raw = include_str!("../../../../worlds/skyrim/world_pack.json");
+        let wp: Arc<domain::WorldPack> = Arc::new(serde_json::from_str(wp_raw).unwrap());
+        let debug_cb: Arc<dyn DebugCallbackPort> = Arc::new(EnvHttpDebugCallback::from_env());
+        let kg: Arc<dyn domain::KnowledgeGraphPort> =
+            Arc::new(adapter_kg_sqlite::SqliteKnowledgeGraph::in_memory().unwrap());
+        let _ = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+
+        let out_dir = std::env::temp_dir().join(format!("skyrim_m28_2_{}", Uuid::new_v4().simple()));
+        let bridge = Arc::new(AndroidTtsBridge::new(out_dir.clone(), debug_cb.clone()));
+        let composite = Arc::new(CompositeTtsAdapter::from_bridge(
+            bridge.clone(),
+            debug_cb.clone(),
+        ));
+
+        let orch = Arc::new(
+            domain::AgentOrchestrator::new(
+                wp.clone(),
+                kg.clone(),
+                Arc::new(domain::GraphDistancePropagator),
+                Arc::new(adapter_llm::MockLlmAdapter::default()),
+                composite,
+                Arc::new(adapter_mcp_world::PortableWorldMcpAdapter::new(
+                    wp.supported_tools.clone(),
+                )),
+            )
+            .with_debug_callback(debug_cb.clone()),
+        );
+        let rt = Arc::new(
+            SidecarRuntime::new_with_audit_and_director_llm(
+                wp.clone(),
+                kg,
+                orch,
+                debug_cb,
+                Arc::new(domain::NoopSessionAuditPort),
+                None,
+            )
+            .with_tts_bridge(bridge),
+        );
+
+        let mut cmd_rx = rt.subscribe_outbound_commands();
+        let npc = wp.npcs.first().unwrap();
+
+        let app = dashboard_router(rt.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        // 1. Simulate pressing E in Skyrim -> GameEvent::DialogueStarted
+        rt.process_game_event(GameEvent::DialogueStarted {
+            npc_id: npc.id.clone(),
+            npc_name: npc.name.clone(),
+            scene: SceneContext {
+                location_id: npc.current_location.clone(),
+                weather: Some("Clear".into()),
+                game_time_hours: 12.5,
+                player_activity: None,
+                npc_activity: None,
+                nearby_npcs: vec![],
+                nearby_items: vec![],
+            },
+        })
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let active_resp: serde_json::Value = client
+            .get(format!("http://{addr}/api/dialogue/active"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(active_resp["active"], true);
+        assert_eq!(active_resp["session"]["npc_id"], npc.id);
+        assert_eq!(active_resp["session"]["npc_name"], npc.name);
+
+        // 2. Mobile Companion POSTs utterance -> invokes LLM + TTSPort + pushes GameCommand::NpcSpeak
+        let utt_resp: serde_json::Value = client
+            .post(format!("http://{addr}/api/dialogue/utterance"))
+            .json(&serde_json::json!({
+                "text": "Any news from the hold?",
+                "mode": "speech"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(utt_resp["ok"], true);
+        assert!(!utt_resp["reply_text"].as_str().unwrap_or("").is_empty());
+        assert!(
+            utt_resp["audio_path"].as_str().is_some(),
+            "expected synthesized WAV audio_path on mobile utterance response"
+        );
+        let msgs = utt_resp["session"]["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["sender"], "player");
+        assert_eq!(msgs[0]["text"], "Any news from the hold?");
+        assert_eq!(msgs[1]["sender"], "npc");
+
+        // 3. Verify GameCommand::NpcSpeak with audio_path was pushed to Skyrim WS channel
+        let mut saw_npc_speak = false;
+        while let Ok(env) = cmd_rx.try_recv() {
+            if let GameCommand::NpcSpeak { audio_path, .. } = env.body {
+                assert!(audio_path.is_some());
+                saw_npc_speak = true;
+            }
+        }
+        assert!(saw_npc_speak, "expected GameCommand::NpcSpeak pushed to Skyrim WS");
+
+        // 4. Close dialogue -> active=false, transcript preserved
+        rt.process_game_event(GameEvent::DialogueEnded {
+            npc_id: Some(npc.id.clone()),
+            game_time_hours: 12.6,
+        })
+        .await
+        .unwrap();
+        let closed_resp: serde_json::Value = client
+            .get(format!("http://{addr}/api/dialogue/active"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(closed_resp["active"], false);
+        assert_eq!(closed_resp["session"]["messages"].as_array().unwrap().len(), 2);
+
+        let _ = tokio::fs::remove_dir_all(&out_dir).await;
+    }
+
+    #[tokio::test]
+    async fn m29_1_branching_npc_spawn_and_choice_step_e2e() {
+        use adapter_transport_ws::EnvHttpDebugCallback;
+        use domain::DebugCallbackPort;
+
+        let wp = Arc::new(load_world_pack());
+        let kg: Arc<dyn domain::KnowledgeGraphPort> =
+            Arc::new(SqliteKnowledgeGraph::in_memory().unwrap());
+        let _ = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let debug_cb: Arc<dyn DebugCallbackPort> = Arc::new(EnvHttpDebugCallback::from_env());
+        let orch = Arc::new(
+            domain::AgentOrchestrator::new(
+                wp.clone(),
+                kg.clone(),
+                Arc::new(domain::GraphDistancePropagator),
+                Arc::new(adapter_llm::MockLlmAdapter::default()),
+                Arc::new(adapter_tts::ProfileStubTtsAdapter),
+                Arc::new(adapter_mcp_world::PortableWorldMcpAdapter::new(
+                    wp.supported_tools.clone(),
+                )),
+            )
+            .with_debug_callback(debug_cb.clone()),
+        );
+        let rt = Arc::new(SidecarRuntime::new(wp, kg, orch, debug_cb));
+        let mut cmd_rx = rt.subscribe_outbound_commands();
+
+        let app = dashboard_router(Arc::clone(&rt));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        // 1. Spawn a road NPC out-of-sight with a 3-level branching dialogue tree & KG knowledge
+        let spawn_resp: serde_json::Value = client
+            .post(format!("http://{addr}/api/director/spawn-branching-npc"))
+            .json(&serde_json::json!({
+                "npc_name": "Torvald the Pilgrim",
+                "archetype_id": "nord_traveler",
+                "role_label": "pilgrim",
+                "location_id": "whiterun",
+                "rumor_headline": "Bandits raided the northern watchtower near Whiterun.",
+                "kg_knowledge_ids": ["evt_watchtower_raid_01"],
+                "quest_hook_id": "quest_watchtower_revenge",
+                "out_of_sight_distance_m": 34.0
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(spawn_resp["ok"], true);
+        let tree_id = spawn_resp["npc"]["tree_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            spawn_resp["npc"]["dialogue_tree"]["nodes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(spawn_resp["npc"]["out_of_sight_distance_m"], 34.0);
+
+        // Verify GameCommand::SpawnBranchingNpc pushed to Skyrim WS
+        let env = cmd_rx.try_recv().expect("expected SpawnBranchingNpc command");
+        assert!(matches!(
+            env.body,
+            domain::GameCommand::SpawnBranchingNpc {
+                ref npc_name,
+                out_of_sight_distance_m,
+                ..
+            } if npc_name == "Torvald the Pilgrim" && (out_of_sight_distance_m - 34.0).abs() < 0.01
+        ));
+
+        // 2. Step through root -> details -> hook
+        let step1: serde_json::Value = client
+            .post(format!("http://{addr}/api/dialogue/branching/select"))
+            .json(&serde_json::json!({
+                "tree_id": tree_id,
+                "node_id": "root",
+                "choice_id": "ask_details"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(step1["ok"], true);
+        assert_eq!(step1["result"]["next_node_id"], "details");
+        assert_eq!(step1["result"]["finished"], false);
+
+        let step2: serde_json::Value = client
+            .post(format!("http://{addr}/api/dialogue/branching/select"))
+            .json(&serde_json::json!({
+                "tree_id": tree_id,
+                "node_id": "details",
+                "choice_id": "offer_help"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(step2["ok"], true);
+        assert_eq!(step2["result"]["next_node_id"], "hook");
+        assert_eq!(step2["result"]["quest_hook_id"], "quest_watchtower_revenge");
+    }
+
+    #[tokio::test]
+    async fn m29_2_universal_mortality_toggle_and_essential_death_e2e() {
+        use adapter_transport_ws::EnvHttpDebugCallback;
+        use domain::DebugCallbackPort;
+
+        let wp = Arc::new(load_world_pack());
+        let kg: Arc<dyn domain::KnowledgeGraphPort> =
+            Arc::new(SqliteKnowledgeGraph::in_memory().unwrap());
+        let _ = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let debug_cb: Arc<dyn DebugCallbackPort> = Arc::new(EnvHttpDebugCallback::from_env());
+        let orch = Arc::new(
+            domain::AgentOrchestrator::new(
+                wp.clone(),
+                kg.clone(),
+                Arc::new(domain::GraphDistancePropagator),
+                Arc::new(adapter_llm::MockLlmAdapter::default()),
+                Arc::new(adapter_tts::ProfileStubTtsAdapter),
+                Arc::new(adapter_mcp_world::PortableWorldMcpAdapter::new(
+                    wp.supported_tools.clone(),
+                )),
+            )
+            .with_debug_callback(debug_cb.clone()),
+        );
+        let rt = Arc::new(SidecarRuntime::new(wp.clone(), kg, orch, debug_cb));
+        let mut cmd_rx = rt.subscribe_outbound_commands();
+
+        let app = dashboard_router(Arc::clone(&rt));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        // 1. Toggle Universal NPC Mortality ON via HTTP API
+        let toggle_resp: serde_json::Value = client
+            .post(format!("http://{addr}/api/settings/mortality"))
+            .json(&serde_json::json!({ "enabled": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(toggle_resp["ok"], true);
+        assert_eq!(toggle_resp["universal_mortality"], true);
+        assert_eq!(toggle_resp["pushed_to_game"], true);
+
+        let env = cmd_rx
+            .try_recv()
+            .expect("expected SetUniversalMortality command");
+        assert!(matches!(
+            env.body,
+            domain::GameCommand::SetUniversalMortality { enabled: true, .. }
+        ));
+
+        // 2. Kill Jarl Balgruuf the Greater -> triggers SeveredProphecy + ConsequenceDirector + Decisions
+        let jarl = wp
+            .npcs
+            .iter()
+            .find(|n| n.name.contains("Balgruuf"))
+            .expect("Jarl Balgruuf in world_pack");
+        rt.process_game_event(GameEvent::ActorDeath {
+            killer_id: "player".into(),
+            victim_id: jarl.id.clone(),
+            victim_name: jarl.name.clone(),
+            location_id: "whiterun".into(),
+            game_time_hours: 15.0,
+            witnesses: vec![],
+        })
+        .await
+        .unwrap();
+
+        let mut saw_prophecy_toast = false;
+        while let Ok(ev) = cmd_rx.try_recv() {
+            if let domain::GameCommand::ShowNotification { text } = ev.body {
+                if text.contains("thread of prophecy is severed") {
+                    saw_prophecy_toast = true;
+                }
+            }
+        }
+        assert!(
+            saw_prophecy_toast,
+            "expected Morrowind-style severed prophecy notification after killing essential leader"
+        );
+    }
+
+    #[tokio::test]
+    async fn m29_3_skyrim_map_backdrop_and_overlay_api_e2e() {
+        use adapter_transport_ws::EnvHttpDebugCallback;
+        use domain::DebugCallbackPort;
+
+        let wp = Arc::new(load_world_pack());
+        let kg: Arc<dyn domain::KnowledgeGraphPort> =
+            Arc::new(SqliteKnowledgeGraph::in_memory().unwrap());
+        let _ = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let debug_cb: Arc<dyn DebugCallbackPort> = Arc::new(EnvHttpDebugCallback::from_env());
+        let orch = Arc::new(
+            domain::AgentOrchestrator::new(
+                wp.clone(),
+                kg.clone(),
+                Arc::new(domain::GraphDistancePropagator),
+                Arc::new(adapter_llm::MockLlmAdapter::default()),
+                Arc::new(adapter_tts::ProfileStubTtsAdapter),
+                Arc::new(adapter_mcp_world::PortableWorldMcpAdapter::new(
+                    wp.supported_tools.clone(),
+                )),
+            )
+            .with_debug_callback(debug_cb.clone()),
+        );
+        let rt = Arc::new(SidecarRuntime::new(wp, kg, orch, debug_cb));
+
+        let app = dashboard_router(Arc::clone(&rt));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        // 1. Verify /static/skyrim-map.svg returns 200 OK with valid SVG markup
+        let svg_resp = client
+            .get(format!("http://{addr}/static/skyrim-map.svg"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(svg_resp.status(), reqwest::StatusCode::OK);
+        let svg_text = svg_resp.text().await.unwrap();
+        assert!(svg_text.contains("<svg") && svg_text.contains("WHITERUN HOLD") && svg_text.contains("SOLSTHEIM"));
+
+        // 2. Verify /api/map/overlay returns 32 settlements + roads and emits dashboard:map_overlay_ready
+        let overlay: serde_json::Value = client
+            .get(format!("http://{addr}/api/map/overlay"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(overlay["ok"], true);
+        assert_eq!(overlay["backdrop_asset"], "/static/skyrim-map.svg");
+        assert!(overlay["settlements_count"].as_u64().unwrap() >= 32);
+        assert!(overlay["roads_count"].as_u64().unwrap() > 0);
+        assert!(overlay["svg_bytes"].as_u64().unwrap() > 1000);
+    }
+
+    #[tokio::test]
+    async fn m31_2_live_kg_activity_api_and_sse_e2e() {
+        use adapter_transport_ws::{EnvHttpDebugCallback, KgActivityBus};
+        use domain::DebugCallbackPort;
+
+        let wp = Arc::new(load_world_pack());
+        let raw_kg: Arc<dyn domain::KnowledgeGraphPort> = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone()),
+        );
+        let bus = Arc::new(KgActivityBus::new());
+        let debug_cb: Arc<dyn DebugCallbackPort> = Arc::new(EnvHttpDebugCallback::from_env());
+        let kg: Arc<dyn domain::KnowledgeGraphPort> = Arc::new(
+            domain::ObservingKnowledgeGraph::new(raw_kg, bus.clone())
+                .with_debug_callback(debug_cb.clone()),
+        );
+        let root = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+
+        let orch = Arc::new(
+            domain::AgentOrchestrator::new(
+                wp.clone(),
+                kg.clone(),
+                Arc::new(domain::GraphDistancePropagator),
+                Arc::new(adapter_llm::MockLlmAdapter::default()),
+                Arc::new(adapter_tts::ProfileStubTtsAdapter),
+                Arc::new(adapter_mcp_world::PortableWorldMcpAdapter::new(
+                    wp.supported_tools.clone(),
+                )),
+            )
+            .with_debug_callback(debug_cb.clone()),
+        );
+        let rt = Arc::new(
+            SidecarRuntime::new(wp, kg.clone(), orch, debug_cb).with_kg_activity_bus(bus),
+        );
+
+        let app = dashboard_router(Arc::clone(&rt));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        // Open SSE stream before triggering KG Create/Write/Read
+        let mut sse_resp = client
+            .get(format!("http://{addr}/api/events/stream"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+
+        // Trigger Create + Write + Read via ObservingKnowledgeGraph
+        let c1 = kg
+            .append_commit(
+                &root,
+                12.0,
+                "M31-2 SSE WorldEvent + Rumor".into(),
+                None,
+                vec![
+                    domain::GraphDelta::RecordWorldEvent(domain::WorldEvent {
+                        id: "ev_m31_2_raid".into(),
+                        event_kind: "bandit_raid".into(),
+                        actor_id: "player".into(),
+                        location_id: "whiterun".into(),
+                        game_time: 12.0,
+                        summary: "Bandits raided Whiterun outskirts".into(),
+                        significance: 0.9,
+                        witnesses: vec!["0x0001A677".into()],
+                        involved_factions: vec![],
+                        propagation_radius: domain::PropagationRadius::Unbounded,
+                        perception_channel: domain::PerceptionChannel::Sight,
+                        perception_radius_meters: 40.0,
+                        reputation_delta: -15.0,
+                    }),
+                    domain::GraphDelta::GrantAcl(domain::AclGrant {
+                        node_id: "ev_m31_2_raid".into(),
+                        scope: domain::AclScope::Location("riverwood".into()),
+                        known_since_game_time: 13.0,
+                        certainty: 0.88,
+                        distortion_note: None,
+                        provenance: Some(domain::EpistemicProvenance::RumorViaRoad {
+                            hops: 1,
+                            origin_location: "whiterun".into(),
+                            from_location: None,
+                        }),
+                    }),
+                ],
+            )
+            .await
+            .unwrap();
+        let _ = kg
+            .query_for_npc(&c1, &"0x0002BF9E".into(), 14.0)
+            .await
+            .unwrap();
+
+        // Read SSE chunks until we observe all 3 ops (`create`, `write`, `read`)
+        let mut buf = String::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if buf.contains("\"op\":\"create\"")
+                && buf.contains("\"op\":\"write\"")
+                && buf.contains("\"op\":\"read\"")
+            {
+                break;
+            }
+            if let Ok(Ok(Some(chunk))) =
+                tokio::time::timeout(std::time::Duration::from_millis(500), sse_resp.chunk()).await
+            {
+                buf.push_str(&String::from_utf8_lossy(&chunk));
+            }
+        }
+        assert!(
+            buf.contains("event: kg_activity"),
+            "expected SSE event: kg_activity frame, got: {buf}"
+        );
+        assert!(buf.contains("\"op\":\"create\""), "missing create in SSE: {buf}");
+        assert!(buf.contains("\"op\":\"write\""), "missing write in SSE: {buf}");
+        assert!(buf.contains("\"op\":\"read\""), "missing read in SSE: {buf}");
+
+        // Verify GET /api/graph/activity returns all 3 events
+        let act_json: serde_json::Value = client
+            .get(format!("http://{addr}/api/graph/activity"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(act_json["ok"], true);
+        assert_eq!(act_json["count"], 3);
+    }
+
+    #[tokio::test]
+    async fn m35_3_public_crowd_channel_broadcasts_to_nearby_npcs_and_streams_replies() {
+        let wp = Arc::new(load_world_pack());
+        let cb: Arc<dyn domain::DebugCallbackPort> = Arc::new(EnvHttpDebugCallback::from_env());
+        let kg = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone()),
+        );
+        let mcp = Arc::new(PortableWorldMcpAdapter::new(wp.supported_tools.clone()));
+        let orch = Arc::new(
+            domain::AgentOrchestrator::new(
+                wp.clone(),
+                kg.clone(),
+                Arc::new(domain::DailyHopPropagator),
+                Arc::new(MockLlmAdapter),
+                Arc::new(adapter_tts::ProfileStubTtsAdapter),
+                mcp,
+            )
+            .with_debug_callback(cb.clone()),
+        );
+        let rt = Arc::new(SidecarRuntime::new(wp, kg, orch, cb));
+        let mut cmd_rx = rt.subscribe_outbound_commands();
+
+        // Feed nearby living NPCs in Whiterun into LivePerceptionStore (no 1-on-1 dialogue open).
+        rt.process_game_event(domain::GameEvent::PerceptionSnapshot {
+            game_time_hours: 14.0,
+            location_id: "whiterun".into(),
+            is_interior: false,
+            observations: vec![
+                domain::NpcLiveAwareness {
+                    npc_id: "0x00013BA1".into(),
+                    base_form_id: Some("0x00013BA1".into()),
+                    npc_name: "Belethor".into(),
+                    location_id: "whiterun".into(),
+                    is_interior: false,
+                    can_see_player: true,
+                    can_hear_player: true,
+                    detection_level: 80,
+                    distance_to_player_meters: 4.5,
+                    player_is_sneaking: false,
+                    player_weapon_drawn: false,
+                    player_in_combat: false,
+                    npc_in_combat: false,
+                    npc_weapon_drawn: false,
+                    npc_health_pct: 1.0,
+                    npc_activity: None,
+                    seen_entities: vec![],
+                    heard_signals: vec![],
+                    nearby_living_npcs: vec![],
+                    nearby_dead_npcs: vec![],
+                    updated_game_time: 14.0,
+                    updated_wall_ms: 0,
+                },
+                domain::NpcLiveAwareness {
+                    npc_id: "0x00013BAB".into(),
+                    base_form_id: Some("0x00013BAB".into()),
+                    npc_name: "Ysolda".into(),
+                    location_id: "whiterun".into(),
+                    is_interior: false,
+                    can_see_player: true,
+                    can_hear_player: true,
+                    detection_level: 70,
+                    distance_to_player_meters: 7.0,
+                    player_is_sneaking: false,
+                    player_weapon_drawn: false,
+                    player_in_combat: false,
+                    npc_in_combat: false,
+                    npc_weapon_drawn: false,
+                    npc_health_pct: 1.0,
+                    npc_activity: None,
+                    seen_entities: vec![],
+                    heard_signals: vec![],
+                    nearby_living_npcs: vec![],
+                    nearby_dead_npcs: vec![],
+                    updated_game_time: 14.0,
+                    updated_wall_ms: 0,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+
+        let app = dashboard_router(rt.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("http://{addr}/api/dialogue/public"))
+            .json(&serde_json::json!({
+                "text": "Эй, народ! Кто-нибудь слышал новости про дракона?",
+                "mode": "speech",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let json: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(json["ok"], true);
+        assert!(json["replies_count"].as_u64().unwrap() >= 1);
+        let msgs = json["public_channel"]["messages"].as_array().unwrap();
+        assert!(msgs.len() >= 2, "expected player shout + >=1 NPC reply in public_channel");
+
+        // Verify NpcSpeakAmbient command pushed for 3D serialized playback!
+        let mut ambient_count = 0usize;
+        while let Ok(env) = cmd_rx.try_recv() {
+            if matches!(env.body, domain::GameCommand::NpcSpeakAmbient { spatial_3d: true, .. }) {
+                ambient_count += 1;
+            }
+        }
+        assert!(ambient_count >= 1, "expected at least 1 NpcSpeakAmbient command");
     }
 }

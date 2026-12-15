@@ -290,6 +290,7 @@ mod tests {
     fn calm_obs(npc_id: &str, name: &str) -> NpcLiveAwareness {
         NpcLiveAwareness {
             npc_id: npc_id.into(),
+            base_form_id: None,
             npc_name: name.into(),
             location_id: "whiterun".into(),
             is_interior: false,

@@ -7,21 +7,26 @@ pub mod catalogs;
 pub mod engine;
 pub mod model;
 pub mod ports;
+pub mod theme_randomizer;
 
 pub use catalogs::{
     catalog_for_game, skyrim_director_catalog, stalker2_director_catalog, ConsequenceCatalog,
     ConsequenceTemplate,
 };
 pub use engine::ConsequenceDirector;
+pub use theme_randomizer::{QuestThemeCategory, QuestThemeRandomizer};
 pub use model::{
-    ActorRef, ConsequencePlan, ConsequencePolicy, DirectorStatus, EngineError, EngineResult,
+    build_branching_encounter_npc, ActorDecision, ActorRef, ActorScope, BranchingChoiceSpec,
+    BranchingDialogueTreeSpec, BranchingNodeSpec, ConsequencePlan, ConsequencePolicy,
+    DecisionActionKind, DecisionCandidate, DirectorStatus, EngineError, EngineResult,
     EvaluationOutcome, GameDirective, InboundWorldSignal, KnowledgeSnapshot, KnowledgeWriteIntent,
-    LlmConsequenceDraft, QuestActivationTrigger, QuestBlueprint, QuestFailureRule,
-    QuestObjectiveRule, QuestOutcomeSpec, QuestStageSpec, ScenarioDirectiveRequest,
+    LlmConsequenceDraft, MAX_CASCADE_DEPTH, QuestActivationTrigger, QuestBlueprint,
+    QuestBranchEdge, QuestFailureRule, QuestObjectiveRule, QuestOutcomeSpec, QuestStageSpec,
+    ScenarioDirectiveRequest,
 };
 pub use ports::{
-    DirectorLlmPort, DirectorTelemetryPort, GameStreamAdapterPort, KnowledgeAdapterPort,
-    NoopDirectorLlm, NoopDirectorTelemetry,
+    DecisionMakerPort, DirectorLlmPort, DirectorTelemetryPort, GameStreamAdapterPort,
+    HeuristicDecisionMaker, KnowledgeAdapterPort, NoopDirectorLlm, NoopDirectorTelemetry,
 };
 
 #[cfg(test)]
@@ -161,6 +166,7 @@ mod tests {
                 use_llm: false,
                 min_significance: 0.6,
                 cooldown_secs: 60,
+                per_arc_cooldown_secs: 0,
                 max_per_session: 10,
                 experimental_quest_sequels: true,
             },
@@ -197,15 +203,18 @@ mod tests {
 
         assert_eq!(plan.game_id, "stalker2");
         assert!(!plan.generated_by_llm);
-        assert_eq!(dispatched_count, 4);
+        // M24-1 (#448): Auto world-event consequences emit 3 directives (DeliverContract,
+        // NotifyPlayer, AgentReactionDirective) — no unsolicited SpawnCustomArtifact into player inventory.
+        assert_eq!(dispatched_count, 3);
         assert_eq!(kg.committed.lock().unwrap().len(), 1);
-        assert_eq!(stream.dispatched.lock().unwrap().len(), 4);
+        assert_eq!(stream.dispatched.lock().unwrap().len(), 3);
 
         let events = telemetry.events.lock().unwrap().clone();
         assert_eq!(
             events,
             vec![
                 "director:signal_evaluated",
+                "director:theme_selected",
                 "director:consequence_committed",
                 "director:directives_dispatched"
             ]
@@ -267,6 +276,7 @@ mod tests {
                 use_llm: true,
                 min_significance: 0.7,
                 cooldown_secs: 120,
+                per_arc_cooldown_secs: 0,
                 max_per_session: 5,
                 experimental_quest_sequels: true,
             },
@@ -402,6 +412,10 @@ mod tests {
                     body: "Orc hunters are fighting frost trolls outside Riverwood! Come quickly!".into(),
                     target_location_id: "riverwood".into(),
                     reward_currency: 500,
+
+                    arc_id: None,
+
+                    part_number: 1,
                 },
                 GameDirective::SpawnSkirmish {
                     encounter_id: "enc_orcs_trolls".into(),
@@ -494,6 +508,10 @@ mod tests {
                 body: "Open this letter to begin the investigation.".into(),
                 target_location_id: "riverwood".into(),
                 reward_currency: 500,
+
+                arc_id: None,
+
+                part_number: 1,
             }],
             stages: vec![
                 QuestStageSpec {
@@ -511,6 +529,8 @@ mod tests {
                         hostile_to_player: true,
                         faction_tag: Some("necromancer".into()),
                     }],
+                    branches: vec![],
+                    is_terminal: false,
                 },
                 QuestStageSpec {
                     stage_id: "stage_2_slay".into(),
@@ -520,6 +540,8 @@ mod tests {
                         target_name: "Coven Adept".into(),
                     },
                     on_enter_spawns: vec![],
+                    branches: vec![],
+                    is_terminal: true,
                 },
             ],
             failure_rules: vec![
@@ -539,12 +561,14 @@ mod tests {
                 reward_item_tag: Some("item_coven_blade".into()),
                 reputation_delta: 20.0,
                 aftermath_summary: "The splinter coven near Riverwood has been crushed.".into(),
+                reward_directives: vec![],
             },
             on_failure: QuestOutcomeSpec {
                 reward_currency: 0,
                 reward_item_tag: None,
                 reputation_delta: -15.0,
                 aftermath_summary: "The coven escaped into the hills.".into(),
+                reward_directives: vec![],
             },
             source_quest_id: Some("MQ103".into()),
         };
@@ -556,5 +580,202 @@ mod tests {
         assert!(json.contains("\"kind\":\"author_quest\""));
         let decoded: GameDirective = serde_json::from_str(&json).expect("deserialize AuthorQuest");
         assert_eq!(decoded, directive);
+    }
+
+    #[tokio::test]
+    async fn m24_3_cascade_depth_cap_and_autonomous_timeout_resolution() {
+        let kg = Arc::new(MockKnowledgeAdapter {
+            snapshot: KnowledgeSnapshot {
+                location_id: "whiterun".into(),
+                location_name: "Whiterun".into(),
+                ..Default::default()
+            },
+            committed: Mutex::new(Vec::new()),
+        });
+        let stream = Arc::new(MockGameStreamAdapter {
+            dispatched: Mutex::new(Vec::new()),
+        });
+        let telemetry = Arc::new(RecordingTelemetry::new());
+        let dir = ConsequenceDirector::new(
+            skyrim_director_catalog(),
+            kg,
+            stream,
+            Arc::new(NoopDirectorLlm),
+            telemetry.clone(),
+            ConsequencePolicy {
+                enabled: true,
+                use_llm: false,
+                min_significance: 0.5,
+                cooldown_secs: 0,
+                per_arc_cooldown_secs: 0,
+                max_per_session: 50,
+                experimental_quest_sequels: true,
+            },
+        );
+
+        // 1. Seed root consequence at game_time = 10.0 (deadline = 34.0)
+        let root_sig = InboundWorldSignal {
+            signal_id: "sig_root_m24_3".into(),
+            game_id: "skyrim".into(),
+            event_kind: "caravan_ambush".into(),
+            category: "trade".into(),
+            location_id: "whiterun".into(),
+            location_name: "Whiterun".into(),
+            summary: "Bandits ambushed a Khajiit caravan outside Whiterun.".into(),
+            primary_actor_id: None,
+            primary_actor_name: None,
+            secondary_actor_id: None,
+            secondary_actor_name: None,
+            significance: 0.85,
+            game_time_hours: 10.0,
+            metadata: HashMap::new(),
+        };
+        let root_plan = match dir.evaluate_signal(&root_sig, None, None, true).await.unwrap() {
+            EvaluationOutcome::Triggered { plan, .. } => *plan,
+            _ => panic!("expected root consequence"),
+        };
+        assert_eq!(root_plan.cascade_depth, 0);
+
+        // 2. Advance past deadline (40.0 > 34.0) -> autonomous timeout resolution!
+        let child1 = dir
+            .run_cascade_cycle(40.0, false)
+            .await
+            .unwrap()
+            .expect("expired consequence must resolve autonomously");
+        assert_eq!(child1.parent_consequence_id.as_deref(), Some(root_plan.consequence_id.as_str()));
+        assert_eq!(child1.cascade_depth, 1);
+
+        // 3. Forced cascades up to MAX_CASCADE_DEPTH (3), then depth 4 must be rejected!
+        let child2 = dir.run_cascade_cycle(41.0, true).await.unwrap().expect("depth 2");
+        assert_eq!(child2.cascade_depth, 2);
+        let child3 = dir.run_cascade_cycle(42.0, true).await.unwrap().expect("depth 3");
+        assert_eq!(child3.cascade_depth, 3);
+        let depth4 = dir.run_cascade_cycle(43.0, true).await.unwrap();
+        assert!(depth4.is_none(), "cascade depth cap ({MAX_CASCADE_DEPTH}) must stop depth 4");
+
+        // Verify direct depth-4 signal is also skipped.
+        let deep_sig = root_sig.with_cascade(child3.consequence_id.clone(), MAX_CASCADE_DEPTH + 1);
+        assert!(matches!(
+            dir.evaluate_signal(&deep_sig, None, None, true).await.unwrap(),
+            EvaluationOutcome::Skipped { .. }
+        ));
+
+        let evs = telemetry.events.lock().unwrap();
+        assert!(evs.iter().any(|n| n == "director:ignored_resolved"));
+        assert!(evs.iter().any(|n| n == "director:cascade_triggered"));
+    }
+
+    #[tokio::test]
+    async fn m27_2_agentic_decisions_for_in_skyrim_npc_macro_ruler_and_inaction() {
+        let knowledge = Arc::new(MockKnowledgeAdapter {
+            snapshot: KnowledgeSnapshot {
+                location_id: "whiterun".into(),
+                location_name: "Whiterun".into(),
+                local_actors: vec![],
+                recent_facts: vec![],
+                player_standing: 0.0,
+                player_name: Some("James".into()),
+                player_quests: vec![],
+            },
+            committed: Mutex::new(Vec::new()),
+        });
+        let stream = Arc::new(MockGameStreamAdapter {
+            dispatched: Mutex::new(Vec::new()),
+        });
+        let telemetry = Arc::new(RecordingTelemetry::new());
+        let dir = ConsequenceDirector::new(
+            skyrim_director_catalog(),
+            knowledge.clone(),
+            stream.clone(),
+            Arc::new(NoopDirectorLlm),
+            telemetry.clone(),
+            ConsequencePolicy {
+                enabled: true,
+                use_llm: false,
+                min_significance: 0.5,
+                cooldown_secs: 0,
+                per_arc_cooldown_secs: 0,
+                max_per_session: 50,
+                experimental_quest_sequels: true,
+            },
+        );
+
+        let sig = InboundWorldSignal {
+            signal_id: "sig_m27_2_raid".into(),
+            game_id: "skyrim".into(),
+            event_kind: "caravan_ambush".into(),
+            category: "crime".into(),
+            location_id: "whiterun".into(),
+            location_name: "Whiterun".into(),
+            summary: "Bandits ambushed an East Empire caravan outside Whiterun.".into(),
+            primary_actor_id: None,
+            primary_actor_name: Some("Adrianne Avenicci".into()),
+            secondary_actor_id: None,
+            secondary_actor_name: None,
+            significance: 0.85,
+            game_time_hours: 14.0,
+            metadata: HashMap::new(),
+        };
+        let plan = match dir.evaluate_signal(&sig, None, None, true).await.unwrap() {
+            EvaluationOutcome::Triggered { plan, .. } => plan,
+            other => panic!("expected triggered plan, got {other:?}"),
+        };
+
+        let candidates = vec![
+            DecisionCandidate {
+                actor_id: "0x00013BA3".into(),
+                actor_name: "Jarl Balgruuf the Greater".into(),
+                actor_scope: ActorScope::InSkyrimNpc,
+                location_id: "whiterun".into(),
+                role: Some("Jarl".into()),
+                mood_score: 45,
+                motivations: vec!["Protect Whiterun trade roads".into()],
+            },
+            DecisionCandidate {
+                actor_id: "macro_house_redoran".into(),
+                actor_name: "Great House Redoran".into(),
+                actor_scope: ActorScope::MacroRuler,
+                location_id: "windhelm".into(),
+                role: Some("Trade Council".into()),
+                mood_score: 40,
+                motivations: vec!["Defend eastern ebony exports".into()],
+            },
+            DecisionCandidate {
+                actor_id: "0x00013B9D".into(),
+                actor_name: "Belethor".into(),
+                actor_scope: ActorScope::InSkyrimNpc,
+                location_id: "whiterun".into(),
+                role: Some("Cautious Merchant".into()),
+                mood_score: 50,
+                motivations: vec!["Avoid conflict and keep shop open".into()],
+            },
+        ];
+
+        let before_dispatched = stream.dispatched.lock().unwrap().len();
+        let decisions = dir
+            .evaluate_blast_radius_decisions(&plan, &candidates)
+            .await
+            .unwrap();
+        assert_eq!(decisions.len(), 3);
+        assert_eq!(decisions[0].action_kind, DecisionActionKind::DispatchPatrol);
+        assert_eq!(decisions[1].action_kind, DecisionActionKind::ShiftTariffs);
+        assert_eq!(decisions[2].action_kind, DecisionActionKind::Inaction);
+        assert!(decisions[2].spawned_directives.is_empty());
+        assert!(decisions.iter().all(|d| d.commit_ref.is_some()));
+
+        let after_dispatched = stream.dispatched.lock().unwrap().len();
+        assert_eq!(
+            after_dispatched - before_dispatched,
+            2,
+            "Jarl patrol + Redoran decree must dispatch 2 directives; Belethor inaction must dispatch 0"
+        );
+        assert_eq!(dir.recent_decisions().len(), 3);
+
+        let evs = telemetry.events.lock().unwrap();
+        let dec_callbacks = evs
+            .iter()
+            .filter(|n| n.as_str() == "director:actor_decision_committed")
+            .count();
+        assert_eq!(dec_callbacks, 3);
     }
 }

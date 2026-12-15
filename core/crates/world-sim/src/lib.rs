@@ -7,11 +7,16 @@
 
 pub mod catalogs;
 pub mod consequence;
+pub mod geopolitics;
 
 pub use consequence::{
     skyrim_consequence_catalog, stalker2_consequence_catalog, CourierContractSpec,
     CustomItemSpawnSpec, WorldConsequenceCatalog, WorldConsequenceOrchestrator,
     WorldConsequencePlan, WorldConsequenceTemplate,
+};
+pub use geopolitics::{
+    commit_geopolitical_output, default_tamriel_geopolitics_catalog, MacroGeopoliticalOutput,
+    MacroGeopoliticalPattern, ProvinceRelationState, TamrielGeopoliticsEngine, TAMRIEL_PROVINCES,
 };
 
 /// Returns the default `WorldConsequenceCatalog` matching `game_id` (`"skyrim"` or `"stalker2"`).
@@ -31,6 +36,7 @@ use domain::model::{
 use domain::ports::KnowledgeGraphPort;
 use domain::world_pack::WorldPack;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -55,6 +61,34 @@ pub struct RelationshipImpact {
     pub reason_template: String,
 }
 
+/// Dual-layer living-world event visibility (M27-1, journal#520).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventVisibility {
+    /// Physically embodied in-Skyrim encounter staged for arrival-aware cueing.
+    Visible,
+    /// Off-stage narrative / shadow arc (no direct 3D spawn required).
+    #[default]
+    Invisible,
+}
+
+/// Optional physical SKSE staging hint attached to `EventVisibility::Visible` templates (M27-1/M27-4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum VisibleStagingHint {
+    SpawnActors {
+        archetype_id: String,
+        count: u32,
+        hostile_to_player: bool,
+    },
+    SpawnSkirmish {
+        side_a_archetype: String,
+        side_a_count: u32,
+        side_b_archetype: String,
+        side_b_count: u32,
+    },
+}
+
 /// A single reusable world event template inside a `WorldSimCatalog`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorldSimEventTemplate {
@@ -67,6 +101,15 @@ pub struct WorldSimEventTemplate {
     pub propagation_radius: PropagationRadius,
     #[serde(default)]
     pub relationship_impact: Option<RelationshipImpact>,
+    /// M27-1 (#520): Dual-layer visibility (`Visible` embodied vs `Invisible` shadow/narrative).
+    #[serde(default)]
+    pub visibility: EventVisibility,
+    /// M27-1 (#510): Optional preferred settlement IDs (empty = any settlement).
+    #[serde(default)]
+    pub settlement_affinity: Vec<String>,
+    /// M27-1/M27-4 (#507, #520): Optional physical staging hint for `Visible` events.
+    #[serde(default)]
+    pub visible_staging: Option<VisibleStagingHint>,
 }
 
 /// Game-specific collection of world simulation templates.
@@ -85,7 +128,56 @@ pub struct DirectedRelationshipAdjustment {
     pub reason: String,
 }
 
-/// Output of a single `WorldSimEngine::step_mock` execution.
+/// Per-settlement causal simulation state tracked across all 32 Skyrim settlements (M24-3, #455).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettlementSimState {
+    pub location_id: String,
+    pub prosperity: f32,
+    pub security: f32,
+    pub unrest: f32,
+    pub food_supply: f32,
+    pub arcane_anomaly: f32,
+    pub recent_raids: u32,
+    pub last_event_tick: u64,
+    #[serde(default)]
+    pub faction_influence: HashMap<String, f32>,
+}
+
+impl SettlementSimState {
+    pub fn default_for(location_id: &str) -> Self {
+        let mut factions = HashMap::new();
+        factions.insert("imperial_legion".into(), 0.50);
+        factions.insert("stormcloaks".into(), 0.50);
+        Self {
+            location_id: location_id.to_string(),
+            prosperity: 0.65,
+            security: 0.65,
+            unrest: 0.20,
+            food_supply: 0.70,
+            arcane_anomaly: 0.15,
+            recent_raids: 0,
+            last_event_tick: 0,
+            faction_influence: factions,
+        }
+    }
+}
+
+/// Captures a causal state transition produced by a `WorldSimEngine::step` tick (M24-3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettlementStateTransition {
+    pub location_id: String,
+    pub trigger_reason: String,
+    pub prosperity_before: f32,
+    pub prosperity_after: f32,
+    pub security_before: f32,
+    pub security_after: f32,
+    pub unrest_before: f32,
+    pub unrest_after: f32,
+    pub food_before: f32,
+    pub food_after: f32,
+}
+
+/// Output of a single `WorldSimEngine::step` execution.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorldSimOutput {
     pub event: WorldEvent,
@@ -98,17 +190,83 @@ pub struct WorldSimOutput {
     pub secondary_npc_name: Option<String>,
     #[serde(default)]
     pub relationship_adjustments: Vec<DirectedRelationshipAdjustment>,
+    #[serde(default)]
+    pub state_transition: Option<SettlementStateTransition>,
+    /// M27-1 (#520): Dual-layer visibility of this simulated event.
+    #[serde(default)]
+    pub visibility: EventVisibility,
+    /// M27-1/M27-4 (#507, #520): Physical staging hint if `visibility == EventVisibility::Visible`.
+    #[serde(default)]
+    pub visible_staging: Option<VisibleStagingHint>,
 }
 
-/// Standalone, game-agnostic autonomous world simulation engine.
+/// Standalone, game-agnostic stateful autonomous world simulation engine (M24-3, #455).
 ///
-/// Uses a deterministic xorshift64* PRNG so tests are 100% reproducible while
-/// live runs can seed from the system wall clock via `with_wall_clock_seed`.
+/// Tracks per-settlement prosperity, security, unrest, food supply, arcane anomaly, and
+/// theme anti-repetition so events form causal chains rather than disconnected random rolls.
 #[derive(Debug, Clone)]
 pub struct WorldSimEngine {
     catalog: WorldSimCatalog,
     rng_state: u64,
     ticks_emitted: u64,
+    settlement_states: HashMap<String, SettlementSimState>,
+    recent_categories: VecDeque<String>,
+    recent_event_kinds: VecDeque<String>,
+}
+
+/// Returns true if an NPC profile is a genuine living adult named resident suitable for
+/// WorldSim stories (filters out test dummies, furniture markers, Daedric voices, Sovngarde
+/// spirits, generic unnamed placeholders, and children, M24-1 #443/#456).
+pub fn is_valid_world_sim_npc(npc: &NpcProfile) -> bool {
+    if npc.is_dead {
+        return false;
+    }
+    let name = npc.name.trim();
+    if name.is_empty() || name.len() < 2 {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    const BLOCKED_SUBSTRINGS: &[&str] = &[
+        "test",
+        "do not delete",
+        "fish hatchery",
+        "hatchery",
+        "planter",
+        "marker",
+        "trigger",
+        "dummy",
+        "activator",
+        "voice of ",
+        "ghost of ",
+        "affable gent",
+        "desperate gambler",
+        "unemployed laborer",
+        "sickly farmer",
+        "enthralled wizard",
+        "headsman",
+    ];
+    if BLOCKED_SUBSTRINGS.iter().any(|b| lower.contains(b)) {
+        return false;
+    }
+    const BLOCKED_EXACT: &[&str] = &[
+        "urchin",
+        "haming",
+        "dorthe",
+        "braith",
+        "frodnar",
+        "mephala",
+        "nocturnal",
+        "tsun",
+        "farmer",
+        "thief",
+        "bandit",
+        "courier",
+        "guard",
+    ];
+    if BLOCKED_EXACT.iter().any(|b| lower == *b) {
+        return false;
+    }
+    true
 }
 
 impl WorldSimEngine {
@@ -123,6 +281,60 @@ impl WorldSimEngine {
             catalog,
             rng_state: safe_seed,
             ticks_emitted: 0,
+            settlement_states: HashMap::new(),
+            recent_categories: VecDeque::new(),
+            recent_event_kinds: VecDeque::new(),
+        }
+    }
+
+    /// Returns a snapshot of the tracked state for `location_id` (if initialized).
+    pub fn settlement_state(&self, location_id: &str) -> Option<&SettlementSimState> {
+        self.settlement_states.get(location_id)
+    }
+
+    /// Returns all tracked settlement states (for dashboard/debug inspection).
+    pub fn all_settlement_states(&self) -> Vec<SettlementSimState> {
+        let mut out: Vec<SettlementSimState> = self.settlement_states.values().cloned().collect();
+        out.sort_by(|a, b| a.location_id.cmp(&b.location_id));
+        out
+    }
+
+    /// Applies an external world/player event impact directly to a settlement's live simulation state.
+    pub fn record_external_impact(&mut self, location_id: &str, event_kind: &str) {
+        let st = self
+            .settlement_states
+            .entry(location_id.to_string())
+            .or_insert_with(|| SettlementSimState::default_for(location_id));
+        let lower = event_kind.to_ascii_lowercase();
+        if lower.contains("raid") || lower.contains("ambush") || lower.contains("murder") || lower.contains("assault") {
+            st.security = (st.security - 0.14).clamp(0.0, 1.0);
+            st.prosperity = (st.prosperity - 0.10).clamp(0.0, 1.0);
+            st.unrest = (st.unrest + 0.12).clamp(0.0, 1.0);
+            st.recent_raids = st.recent_raids.saturating_add(1);
+        } else if lower.contains("theft") || lower.contains("robbery") || lower.contains("heist") {
+            st.security = (st.security - 0.08).clamp(0.0, 1.0);
+            st.prosperity = (st.prosperity - 0.07).clamp(0.0, 1.0);
+            st.unrest = (st.unrest + 0.06).clamp(0.0, 1.0);
+        } else if lower.contains("harvest") || lower.contains("caravan") || lower.contains("trade") {
+            st.prosperity = (st.prosperity + 0.10).clamp(0.0, 1.0);
+            st.food_supply = (st.food_supply + 0.10).clamp(0.0, 1.0);
+            st.unrest = (st.unrest - 0.08).clamp(0.0, 1.0);
+        } else if lower.contains("livestock") || lower.contains("wolf") || lower.contains("beast") {
+            st.food_supply = (st.food_supply - 0.12).clamp(0.0, 1.0);
+            st.security = (st.security - 0.06).clamp(0.0, 1.0);
+        } else if lower.contains("unrest") || lower.contains("dispute") || lower.contains("skirmish") {
+            st.unrest = (st.unrest + 0.10).clamp(0.0, 1.0);
+            st.security = (st.security - 0.05).clamp(0.0, 1.0);
+        } else if lower.contains("arcane") || lower.contains("dwemer") || lower.contains("resurrection") {
+            st.arcane_anomaly = (st.arcane_anomaly + 0.12).clamp(0.0, 1.0);
+        } else if lower.contains("quest_completed") || lower.contains("bounty") {
+            st.security = (st.security + 0.12).clamp(0.0, 1.0);
+            st.unrest = (st.unrest - 0.12).clamp(0.0, 1.0);
+            st.prosperity = (st.prosperity + 0.06).clamp(0.0, 1.0);
+        }
+        // Causal cross-metric coupling: severe economic decline fuels unrest.
+        if st.prosperity < 0.35 {
+            st.unrest = (st.unrest + 0.08).clamp(0.0, 1.0);
         }
     }
 
@@ -160,11 +372,23 @@ impl WorldSimEngine {
         }
     }
 
-    /// Generates one rich, named-NPC offline world event from `world_pack` using the
-    /// configured `WorldSimCatalog` (zero LLM calls).
-    ///
-    /// Returns `None` only if the catalog has no templates or `world_pack.locations` is empty.
+    /// Backward-compatible alias for [`WorldSimEngine::step`].
     pub fn step_mock(
+        &mut self,
+        world_pack: &WorldPack,
+        game_time_hours: f64,
+    ) -> Option<WorldSimOutput> {
+        self.step(world_pack, game_time_hours)
+    }
+
+    /// Advances the stateful full-world offline simulation by one causal tick (M24-3, #455):
+    /// - Lazily initializes state for every settlement in `world_pack.locations`.
+    /// - Picks a settlement prioritizing acute causal pressure (low security / low prosperity / high unrest)
+    ///   or least-recently-simulated settlements.
+    /// - Selects a lore-diverse template matching the settlement's causal state while enforcing
+    ///   theme/category anti-repetition (`#463`).
+    /// - Mutates settlement prosperity/security/unrest/food_supply and records `SettlementStateTransition`.
+    pub fn step(
         &mut self,
         world_pack: &WorldPack,
         game_time_hours: f64,
@@ -173,44 +397,179 @@ impl WorldSimEngine {
             return None;
         }
 
-        // Collect all living named NPCs.
+        // Ensure all settlements in world_pack have initialized state.
+        for loc in &world_pack.locations {
+            self.settlement_states
+                .entry(loc.id.clone())
+                .or_insert_with(|| SettlementSimState::default_for(&loc.id));
+        }
+
+        // M24-1 (#443, #456): Collect only valid living adult named NPCs.
         let living_npcs: Vec<&NpcProfile> = world_pack
             .npcs
             .iter()
-            .filter(|n| !n.is_dead && !n.name.trim().is_empty())
+            .filter(|n| is_valid_world_sim_npc(n))
             .collect();
 
-        // Pick a template.
-        let tmpl_idx = self.pick_index(self.catalog.templates.len());
-        let tmpl = self.catalog.templates[tmpl_idx].clone();
-
-        // Pick a settlement, preferring settlements that have enough living NPCs for the role.
-        let needed_npcs = match tmpl.role {
-            SimActorRole::NpcPair => 2,
-            SimActorRole::SingleNpc => 1,
-            SimActorRole::SettlementOnly => 0,
-        };
-
-        let candidate_locations: Vec<usize> = world_pack
+        // 1. Choose settlement with STARVATION-FREE oldest-tick-first coverage (M27-1, #510):
+        //    Always select from the least-recently-simulated settlements (minimum `last_event_tick`)
+        //    so all 15+ Skyrim holds & towns visibly evolve without 3-city bias. Tie-break by
+        //    acute causal crisis pressure first, then deterministic PRNG.
+        let populated: Vec<usize> = world_pack
             .locations
             .iter()
             .enumerate()
-            .filter(|(_, loc)| {
-                let count = living_npcs
-                    .iter()
-                    .filter(|n| n.current_location == loc.id)
-                    .count();
-                count >= needed_npcs
+            .filter(|(_, loc)| living_npcs.iter().any(|n| n.current_location == loc.id))
+            .map(|(i, _)| i)
+            .collect();
+        let eligible_pool: Vec<usize> = if !populated.is_empty() {
+            populated
+        } else {
+            (0..world_pack.locations.len()).collect()
+        };
+
+        let min_tick = eligible_pool
+            .iter()
+            .map(|&i| {
+                self.settlement_states
+                    .get(&world_pack.locations[i].id)
+                    .map(|s| s.last_event_tick)
+                    .unwrap_or(0)
             })
-            .map(|(idx, _)| idx)
+            .min()
+            .unwrap_or(0);
+
+        let least_recent: Vec<usize> = eligible_pool
+            .iter()
+            .copied()
+            .filter(|&i| {
+                self.settlement_states
+                    .get(&world_pack.locations[i].id)
+                    .map(|s| s.last_event_tick)
+                    .unwrap_or(0)
+                    == min_tick
+            })
             .collect();
 
-        let loc_idx = if !candidate_locations.is_empty() {
-            candidate_locations[self.pick_index(candidate_locations.len())]
+        let crisis_in_tier: Vec<usize> = least_recent
+            .iter()
+            .copied()
+            .filter(|&i| {
+                self.settlement_states
+                    .get(&world_pack.locations[i].id)
+                    .map(|s| {
+                        s.unrest >= 0.65
+                            || s.prosperity <= 0.35
+                            || s.security <= 0.35
+                            || s.food_supply <= 0.35
+                    })
+                    .unwrap_or(false)
+            })
+            .collect();
+
+        let loc_idx = if !crisis_in_tier.is_empty() {
+            crisis_in_tier[self.pick_index(crisis_in_tier.len())]
         } else {
-            self.pick_index(world_pack.locations.len())
+            least_recent[self.pick_index(least_recent.len())]
         };
         let location = &world_pack.locations[loc_idx];
+        let loc_state_before = self
+            .settlement_states
+            .get(&location.id)
+            .cloned()
+            .unwrap_or_else(|| SettlementSimState::default_for(&location.id));
+
+        // 2. Choose causal theme & template with anti-repetition (#463).
+        let (preferred_categories, trigger_reason): (Vec<&str>, String) =
+            if loc_state_before.unrest >= 0.65 || loc_state_before.prosperity <= 0.35 {
+                (
+                    vec!["unrest", "politics", "culture", "crime"],
+                    "low_prosperity_unrest_escalation".to_string(),
+                )
+            } else if loc_state_before.security <= 0.35 {
+                (
+                    vec!["threat", "crime", "wildlife", "politics"],
+                    "low_security_bandit_pressure".to_string(),
+                )
+            } else if loc_state_before.food_supply <= 0.40 {
+                (
+                    vec!["rural", "trade", "wildlife"],
+                    "food_and_livestock_strain".to_string(),
+                )
+            } else {
+                (vec![], "autonomous_living_world_pulse".to_string())
+            };
+
+        let mut candidate_tmpls: Vec<usize> = self
+            .catalog
+            .templates
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                let not_recent_kind = !self.recent_event_kinds.contains(&t.event_kind);
+                let not_recent_cat = !self.recent_categories.contains(&t.category);
+                let matches_causal = preferred_categories.is_empty()
+                    || preferred_categories.iter().any(|c| t.category == *c);
+                let matches_affinity = t.settlement_affinity.is_empty()
+                    || t.settlement_affinity
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&location.id));
+                not_recent_kind && not_recent_cat && matches_causal && matches_affinity
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        if candidate_tmpls.is_empty() {
+            // Relax category anti-repetition while still avoiding exact same event_kind.
+            candidate_tmpls = self
+                .catalog
+                .templates
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| !self.recent_event_kinds.contains(&t.event_kind))
+                .map(|(i, _)| i)
+                .collect();
+        }
+        if candidate_tmpls.is_empty() {
+            candidate_tmpls = (0..self.catalog.templates.len()).collect();
+        }
+
+        let tmpl_idx = candidate_tmpls[self.pick_index(candidate_tmpls.len())];
+        let tmpl = self.catalog.templates[tmpl_idx].clone();
+
+        // Update anti-repetition ring buffers.
+        self.recent_categories.push_back(tmpl.category.clone());
+        while self.recent_categories.len() > 4 {
+            self.recent_categories.pop_front();
+        }
+        self.recent_event_kinds.push_back(tmpl.event_kind.clone());
+        while self.recent_event_kinds.len() > 5 {
+            self.recent_event_kinds.pop_front();
+        }
+
+        // Apply causal state transition to the chosen settlement.
+        self.record_external_impact(&location.id, &tmpl.event_kind);
+        if let Some(st) = self.settlement_states.get_mut(&location.id) {
+            st.last_event_tick = self.ticks_emitted + 1;
+        }
+        let loc_state_after = self
+            .settlement_states
+            .get(&location.id)
+            .cloned()
+            .unwrap_or_else(|| loc_state_before.clone());
+
+        let state_transition = Some(SettlementStateTransition {
+            location_id: location.id.clone(),
+            trigger_reason,
+            prosperity_before: loc_state_before.prosperity,
+            prosperity_after: loc_state_after.prosperity,
+            security_before: loc_state_before.security,
+            security_after: loc_state_after.security,
+            unrest_before: loc_state_before.unrest,
+            unrest_after: loc_state_after.unrest,
+            food_before: loc_state_before.food_supply,
+            food_after: loc_state_after.food_supply,
+        });
 
         let local_npcs: Vec<&NpcProfile> = living_npcs
             .iter()
@@ -368,6 +727,9 @@ impl WorldSimEngine {
             secondary_npc_id: npc_b.map(|n| n.id.clone()),
             secondary_npc_name: npc_b.map(|n| n.name.clone()),
             relationship_adjustments,
+            state_transition,
+            visibility: tmpl.visibility,
+            visible_staging: tmpl.visible_staging,
         })
     }
 
@@ -503,6 +865,7 @@ mod tests {
                     quest_archetypes: vec![],
                     is_dead: false,
                     birthsign: None,
+                    mood_score: 50,
                 },
                 NpcProfile {
                     id: "stalker_lens".into(),
@@ -525,6 +888,7 @@ mod tests {
                     quest_archetypes: vec![],
                     is_dead: false,
                     birthsign: None,
+                    mood_score: 50,
                 },
                 NpcProfile {
                     id: "stalker_diode".into(),
@@ -547,6 +911,7 @@ mod tests {
                     quest_archetypes: vec![],
                     is_dead: false,
                     birthsign: None,
+                    mood_score: 50,
                 },
                 NpcProfile {
                     id: "stalker_huron".into(),
@@ -569,6 +934,7 @@ mod tests {
                     quest_archetypes: vec![],
                     is_dead: false,
                     birthsign: None,
+                    mood_score: 50,
                 },
             ],
             global_lore: vec![],
@@ -581,7 +947,7 @@ mod tests {
     async fn skyrim_catalog_generates_named_npc_events_and_updates_kg_relationships() {
         let pack = load_skyrim_world_pack();
         let catalog = skyrim_living_world_catalog();
-        assert_eq!(catalog.templates.len(), 16);
+        assert!(catalog.templates.len() >= 24);
 
         let kg = SqliteKnowledgeGraph::in_memory().expect("in-memory sqlite kg");
         let mut head = kg
@@ -742,5 +1108,160 @@ mod tests {
         }
         assert!(plan.courier_contract.as_ref().unwrap().sender.contains("PDA"));
         assert!(plan.custom_item.as_ref().unwrap().custom_name.contains("Soul-Shard"));
+    }
+
+    #[test]
+    fn m24_1_world_sim_npc_filter_blocks_test_child_and_furniture_actors() {
+        let base = load_skyrim_world_pack().npcs[0].clone();
+        let make = |name: &str, dead: bool| {
+            let mut n = base.clone();
+            n.id = format!("id_{name}");
+            n.name = name.into();
+            n.is_dead = dead;
+            n
+        };
+        assert!(!is_valid_world_sim_npc(&make("Fish Hatchery", false)));
+        assert!(!is_valid_world_sim_npc(&make("TestCarryFirewood", false)));
+        assert!(!is_valid_world_sim_npc(&make("Do Not Delete Me - needed for export", false)));
+        assert!(!is_valid_world_sim_npc(&make("Haming", false)));
+        assert!(!is_valid_world_sim_npc(&make("Urchin", false)));
+        assert!(!is_valid_world_sim_npc(&make("Nocturnal", false)));
+        assert!(!is_valid_world_sim_npc(&make("Alvor", true)));
+        assert!(is_valid_world_sim_npc(&make("Alvor", false)));
+        assert!(is_valid_world_sim_npc(&make("Belethor", false)));
+    }
+
+    #[test]
+    fn m24_3_stateful_world_sim_causal_transitions_and_diversity() {
+        let pack = load_skyrim_world_pack();
+        let mut engine = WorldSimEngine::new(catalogs::skyrim_living_world_catalog(), 42);
+
+        // 1. Causal pressure: repeated caravan raids lower prosperity & security and raise unrest.
+        engine.record_external_impact("whiterun", "caravan_ambush");
+        engine.record_external_impact("whiterun", "caravan_ambush");
+        engine.record_external_impact("whiterun", "caravan_ambush");
+        let st = engine.settlement_state("whiterun").expect("whiterun state");
+        assert!(st.prosperity < 0.40, "raids must lower prosperity: {}", st.prosperity);
+        assert!(st.security < 0.30, "raids must lower security: {}", st.security);
+        assert!(st.unrest > 0.50, "raids must raise unrest: {}", st.unrest);
+
+        // 2. Theme anti-repetition & Tamriel diversity across 50 ticks.
+        let mut categories = std::collections::HashSet::new();
+        let mut last_kind = String::new();
+        let mut saw_transition = false;
+        for i in 0..50 {
+            let out = engine.step(&pack, 10.0 + i as f64 * 0.5).expect("step output");
+            assert_ne!(out.event.event_kind, last_kind, "consecutive event_kinds must not repeat");
+            last_kind = out.event.event_kind.clone();
+            categories.insert(out.category.clone());
+            if out.state_transition.is_some() {
+                saw_transition = true;
+            }
+        }
+        assert!(saw_transition, "expected causal SettlementStateTransition");
+        assert!(
+            categories.len() >= 6,
+            "expected >= 6 diverse Tamriel categories over 50 ticks, got: {categories:?}"
+        );
+    }
+
+    #[test]
+    fn m27_1_starvation_free_15_settlement_coverage_and_dual_layer_visibility() {
+        let pack = load_skyrim_world_pack();
+        let catalog = skyrim_living_world_catalog();
+        assert!(
+            catalog.templates.len() >= 50,
+            "expected expanded M27-1 catalog (>= 50 templates), got {}",
+            catalog.templates.len()
+        );
+        let mut engine = WorldSimEngine::new(catalog, 27_001);
+
+        let mut visited_settlements = std::collections::HashSet::new();
+        let mut saw_visible = false;
+        let mut saw_invisible = false;
+        let mut saw_civic_or_econ = false;
+        for i in 0..15 {
+            let out = engine
+                .step(&pack, 10.0 + i as f64 * 0.5)
+                .expect("step output");
+            visited_settlements.insert(out.event.location_id.clone());
+            match out.visibility {
+                EventVisibility::Visible => {
+                    saw_visible = true;
+                    assert!(
+                        out.visible_staging.is_some(),
+                        "Visible event {} must carry VisibleStagingHint",
+                        out.event.event_kind
+                    );
+                }
+                EventVisibility::Invisible => saw_invisible = true,
+            }
+            if matches!(
+                out.category.as_str(),
+                "civic" | "economy" | "culture" | "infrastructure" | "trade" | "craft"
+            ) {
+                saw_civic_or_econ = true;
+            }
+        }
+        assert_eq!(
+            visited_settlements.len(),
+            15,
+            "15 consecutive ticks must cover 15 distinct Skyrim settlements without starvation, got: {visited_settlements:?}"
+        );
+        assert!(saw_visible, "expected at least one Visible embodied event");
+        assert!(saw_invisible, "expected at least one Invisible narrative event");
+        assert!(
+            saw_civic_or_econ,
+            "expected civic/economic/cultural/infrastructure events alongside conflict"
+        );
+    }
+
+    #[tokio::test]
+    async fn m27_1_tamriel_geopolitics_relations_and_border_hold_zero_hivemind() {
+        let pack = load_skyrim_world_pack();
+        let kg = SqliteKnowledgeGraph::in_memory().unwrap();
+        let root = kg.init_from_world_pack(&pack, 0.0).await.unwrap();
+
+        let mut geo = TamrielGeopoliticsEngine::new(0);
+        let before = geo.relation("morrowind", "skyrim");
+        let out = geo.step(14.0).expect("geopolitics step");
+        assert_eq!(out.event.event_kind, "ebony_ash_yam_trade_scandal");
+        let after = geo.relation("morrowind", "skyrim");
+        assert!(
+            after.trade < before.trade && after.tension > before.tension,
+            "trade scandal must lower trade and raise tension: before={before:?} after={after:?}"
+        );
+
+        let new_commit = commit_geopolitical_output(&kg, &root, &out).await.unwrap();
+
+        // Border hold (Windhelm) receives [RUMOR] knowledge immediately; inland Whiterun does NOT (INV-1).
+        let windhelm_npc = pack
+            .npcs
+            .iter()
+            .find(|n| n.current_location == "windhelm")
+            .expect("windhelm npc");
+        let whiterun_npc = pack
+            .npcs
+            .iter()
+            .find(|n| n.current_location == "whiterun")
+            .expect("whiterun npc");
+
+        let windhelm_view = kg
+            .query_for_npc(&new_commit, &windhelm_npc.id, 14.0)
+            .await
+            .unwrap();
+        let whiterun_view = kg
+            .query_for_npc(&new_commit, &whiterun_npc.id, 14.0)
+            .await
+            .unwrap();
+
+        assert!(
+            windhelm_view.nodes.iter().any(|n| n.id == out.event.id),
+            "border hold Windhelm must receive Morrowind geopolitical rumor"
+        );
+        assert!(
+            !whiterun_view.nodes.iter().any(|n| n.id == out.event.id),
+            "inland hold Whiterun must NOT know Morrowind border news before rumor propagation (INV-1)"
+        );
     }
 }

@@ -1,9 +1,105 @@
 use async_trait::async_trait;
 use domain::{
-    DomainError, DomainResult, LLMPort, LlmMessage, LlmRequest, LlmResponse, LlmUsage, ToolCall,
+    DebugCallbackPort, DomainError, DomainResult, LLMPort, LlmMessage, LlmRequest, LlmResponse,
+    LlmUsage, ToolCall,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::RwLock;
+use std::time::Duration;
+
+/// Default HTTP request timeout (120s) so local Ollama cold-starts never time out prematurely (M25-1).
+pub const DEFAULT_LLM_TIMEOUT_SECS: u64 = 120;
+
+/// Metadata for a locally installed Ollama model returned by `GET /api/tags` (M25-1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OllamaModelInfo {
+    pub name: String,
+    #[serde(default)]
+    pub size: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaTagsResponse {
+    #[serde(default)]
+    models: Vec<OllamaModelInfo>,
+}
+
+/// Lightweight client for local Ollama server discovery & health checks (M25-1, journal#491).
+#[derive(Clone)]
+pub struct OllamaClient {
+    client: reqwest::Client,
+    host: String,
+}
+
+impl OllamaClient {
+    pub fn new(host: impl Into<String>) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            client,
+            host: host.into().trim_end_matches('/').to_string(),
+        }
+    }
+
+    /// Returns the OpenAI-compatible `/v1` base URL for this Ollama host (e.g. `http://127.0.0.1:11434/v1`).
+    pub fn openai_base_url(&self) -> String {
+        if self.host.ends_with("/v1") {
+            self.host.clone()
+        } else {
+            format!("{}/v1", self.host)
+        }
+    }
+
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// Queries `GET {host}/api/tags` and returns all installed local Ollama models.
+    pub async fn list_models(&self) -> DomainResult<Vec<OllamaModelInfo>> {
+        let base = self.host.trim_end_matches("/v1");
+        let url = format!("{base}/api/tags");
+        let resp = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| DomainError::LlmError(format!("Ollama unreachable at {url}: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(DomainError::LlmError(format!(
+                "Ollama /api/tags HTTP {}",
+                resp.status()
+            )));
+        }
+        let parsed: OllamaTagsResponse = resp
+            .json()
+            .await
+            .map_err(|e| DomainError::LlmError(format!("Ollama /api/tags parse error: {e}")))?;
+        Ok(parsed.models)
+    }
+
+    /// Checks whether Ollama is alive and optionally emits `llm:ollama_health_checked` callback.
+    pub async fn health_check(&self, debug_cb: Option<&dyn DebugCallbackPort>) -> bool {
+        let result = self.list_models().await;
+        let (ok, count) = match &result {
+            Ok(models) => (true, models.len()),
+            Err(_) => (false, 0),
+        };
+        if let Some(cb) = debug_cb {
+            cb.emit(
+                "llm:ollama_health_checked",
+                serde_json::json!({
+                    "host": self.host,
+                    "reachable": ok,
+                    "model_count": count,
+                }),
+            )
+            .await;
+        }
+        ok
+    }
+}
 
 /// OpenAI-compatible HTTP adapter (works with local llama.cpp server, Ollama, LM Studio, OpenRouter, OpenAI).
 pub struct OpenAiCompatibleLlm {
@@ -15,12 +111,48 @@ pub struct OpenAiCompatibleLlm {
 
 impl OpenAiCompatibleLlm {
     pub fn new(base_url: impl Into<String>, model: impl Into<String>, api_key: Option<String>) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(DEFAULT_LLM_TIMEOUT_SECS))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            client: reqwest::Client::new(),
+            client,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             api_key,
             model: RwLock::new(model.into()),
         }
+    }
+
+    /// Convenience constructor for a local Ollama server (`host` e.g. `http://127.0.0.1:11434`).
+    /// M34-1 (journal#644): Uses no read timeout by default (unless `LLM_TIMEOUT_SECS` is set > 0)
+    /// because local Ollama on consumer GPUs can legitimately exceed 60-120s under long context.
+    pub fn ollama(host: impl Into<String>, model: impl Into<String>) -> Self {
+        let oc = OllamaClient::new(host);
+        let timeout_secs = std::env::var("LLM_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let base = Self::new(oc.openai_base_url(), model, None);
+        if timeout_secs == 0 {
+            base.without_timeout()
+        } else {
+            base.with_timeout(Duration::from_secs(timeout_secs))
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        if let Ok(c) = reqwest::Client::builder().timeout(timeout).build() {
+            self.client = c;
+        }
+        self
+    }
+
+    /// Removes the HTTP read timeout (for local Ollama inference, M34-1 / journal#644).
+    pub fn without_timeout(mut self) -> Self {
+        if let Ok(c) = reqwest::Client::builder().build() {
+            self.client = c;
+        }
+        self
     }
 
     fn build_system_prompt(req: &LlmRequest) -> String {
@@ -28,6 +160,11 @@ impl OpenAiCompatibleLlm {
             && !rendered.trim().is_empty()
         {
             return rendered.clone();
+        }
+        // M24-2 (journal#443): System agents (Memory Scribe, Consequence Director, etc.) must NOT
+        // be wrapped in a fake RPG NPC persona ("You are ... (System Unknown)\nLocation: ...").
+        if req.npc.race.eq_ignore_ascii_case("System") {
+            return format!("System Agent: {}\n{}", req.npc.name, req.system_directives);
         }
         let facts: Vec<String> = req
             .knowledge
@@ -58,6 +195,8 @@ struct ChatCompletionRequest {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<OpenAiTool>,
     temperature: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -159,80 +298,87 @@ impl LLMPort for OpenAiCompatibleLlm {
             })
             .collect();
 
-        let mut messages = vec![
-            ChatMessage {
+        let mut messages = vec![ChatMessage {
+            role: "system".into(),
+            content: Some(system_prompt),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }];
+
+        // M24-2 (journal#466): Durable per-NPC prior conversation history goes chronologically
+        // BEFORE the current user turn.
+        let push_llm_msg = |messages: &mut Vec<ChatMessage>, msg: &LlmMessage| match msg {
+            LlmMessage::System { content } => messages.push(ChatMessage {
                 role: "system".into(),
-                content: Some(system_prompt),
+                content: Some(content.clone()),
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,
-            },
-            ChatMessage {
+            }),
+            LlmMessage::User { content } => messages.push(ChatMessage {
                 role: "user".into(),
-                content: Some(request.user_message.clone()),
+                content: Some(content.clone()),
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,
-            },
-        ];
+            }),
+            LlmMessage::Assistant {
+                content,
+                tool_calls: assistant_tcs,
+            } => {
+                let outbound_tcs = if assistant_tcs.is_empty() {
+                    None
+                } else {
+                    Some(
+                        assistant_tcs
+                            .iter()
+                            .map(|tc| OutboundToolCall {
+                                id: tc.id.clone(),
+                                kind: "function".into(),
+                                function: OutboundToolCallFunction {
+                                    name: tc.name.clone(),
+                                    arguments: tc.arguments.to_string(),
+                                },
+                            })
+                            .collect(),
+                    )
+                };
+                messages.push(ChatMessage {
+                    role: "assistant".into(),
+                    content: content.clone(),
+                    tool_calls: outbound_tcs,
+                    tool_call_id: None,
+                    name: None,
+                });
+            }
+            LlmMessage::Tool {
+                tool_call_id,
+                name,
+                content,
+            } => messages.push(ChatMessage {
+                role: "tool".into(),
+                content: Some(content.clone()),
+                tool_calls: None,
+                tool_call_id: Some(tool_call_id.clone()),
+                name: Some(name.clone()),
+            }),
+        };
+
+        for msg in &request.history_messages {
+            push_llm_msg(&mut messages, msg);
+        }
+
+        messages.push(ChatMessage {
+            role: "user".into(),
+            content: Some(request.user_message.clone()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        });
 
         for msg in &request.turn_messages {
-            match msg {
-                LlmMessage::System { content } => messages.push(ChatMessage {
-                    role: "system".into(),
-                    content: Some(content.clone()),
-                    tool_calls: None,
-                    tool_call_id: None,
-                    name: None,
-                }),
-                LlmMessage::User { content } => messages.push(ChatMessage {
-                    role: "user".into(),
-                    content: Some(content.clone()),
-                    tool_calls: None,
-                    tool_call_id: None,
-                    name: None,
-                }),
-                LlmMessage::Assistant {
-                    content,
-                    tool_calls: assistant_tcs,
-                } => {
-                    let outbound_tcs = if assistant_tcs.is_empty() {
-                        None
-                    } else {
-                        Some(
-                            assistant_tcs
-                                .iter()
-                                .map(|tc| OutboundToolCall {
-                                    id: tc.id.clone(),
-                                    kind: "function".into(),
-                                    function: OutboundToolCallFunction {
-                                        name: tc.name.clone(),
-                                        arguments: tc.arguments.to_string(),
-                                    },
-                                })
-                                .collect(),
-                        )
-                    };
-                    messages.push(ChatMessage {
-                        role: "assistant".into(),
-                        content: content.clone(),
-                        tool_calls: outbound_tcs,
-                        tool_call_id: None,
-                        name: None,
-                    });
-                }
-                LlmMessage::Tool {
-                    tool_call_id,
-                    name,
-                    content,
-                } => messages.push(ChatMessage {
-                    role: "tool".into(),
-                    content: Some(content.clone()),
-                    tool_calls: None,
-                    tool_call_id: Some(tool_call_id.clone()),
-                    name: Some(name.clone()),
-                }),
-            }
+            push_llm_msg(&mut messages, msg);
         }
 
         // PASM State-Based Prompt Augmentation (journal#146, journal#150):
@@ -253,10 +399,14 @@ impl LLMPort for OpenAiCompatibleLlm {
             messages,
             tools,
             temperature: 0.7,
+            user: request.conversation_id.clone(),
         };
 
         let url = format!("{}/chat/completions", self.base_url);
         let mut req_builder = self.client.post(&url).json(&body);
+        if let Some(conv_id) = &request.conversation_id {
+            req_builder = req_builder.header("X-Conversation-Id", conv_id);
+        }
         if let Some(key) = &self.api_key {
             req_builder = req_builder.bearer_auth(key);
         }
@@ -471,6 +621,7 @@ mod tests {
                 quest_archetypes: vec![],
                 is_dead: false,
                 birthsign: None,
+                mood_score: 50,
             },
             knowledge: SubgraphView {
                 commit_id: "c1".into(),
@@ -497,6 +648,8 @@ mod tests {
             turn_messages: vec![],
             state_augmentation: String::new(),
             rendered_system_prompt: None,
+            history_messages: vec![],
+            conversation_id: None,
         };
 
         let out = llm.generate(req).await.unwrap();
@@ -573,6 +726,7 @@ mod tests {
                 quest_archetypes: vec![],
                 is_dead: false,
                 birthsign: None,
+                mood_score: 50,
             },
             knowledge: SubgraphView {
                 commit_id: "c1".into(),
@@ -613,6 +767,8 @@ mod tests {
             ],
             state_augmentation: "[PASM PHASE: AWAITING_TOOL_OBSERVATION | turn=1]".into(),
             rendered_system_prompt: None,
+            history_messages: vec![],
+            conversation_id: None,
         };
 
         let out = llm.generate(req).await.unwrap();
@@ -681,6 +837,7 @@ mod tests {
                 quest_archetypes: vec![],
                 is_dead: false,
                 birthsign: None,
+                mood_score: 50,
             },
             knowledge: domain::SubgraphView {
                 commit_id: "c1".into(),
@@ -707,6 +864,8 @@ mod tests {
             turn_messages: vec![],
             state_augmentation: String::new(),
             rendered_system_prompt: None,
+            history_messages: vec![],
+            conversation_id: None,
         };
 
         let out = llm.generate(req).await.unwrap();
@@ -715,6 +874,100 @@ mod tests {
         assert_eq!(usage.prompt_tokens, 420);
         assert_eq!(usage.completion_tokens, 35);
         assert_eq!(usage.total_tokens, 455);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn m25_1_ollama_client_health_list_models_and_chat_roundtrip() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let body = if req_str.starts_with("GET /api/tags") {
+                    r#"{"models":[{"name":"qwen2.5:7b","size":4683087332},{"name":"llama3.1:8b","size":4920753328}]}"#
+                } else {
+                    r#"{"choices":[{"message":{"content":"Привет из локальной Ollama!"}}],"usage":{"prompt_tokens":42,"completion_tokens":12,"total_tokens":54}}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let host = format!("http://{addr}");
+        let oc = OllamaClient::new(&host);
+        assert_eq!(oc.openai_base_url(), format!("http://{addr}/v1"));
+        assert!(oc.health_check(None).await);
+        let models = oc.list_models().await.unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].name, "qwen2.5:7b");
+
+        let llm = OpenAiCompatibleLlm::ollama(&host, "qwen2.5:7b");
+        let req = LlmRequest {
+            npc: domain::NpcProfile {
+                id: "0x0001A66A".into(),
+                name: "Amren".into(),
+                race: "Redguard".into(),
+                gender: "Male".into(),
+                current_location: "whiterun".into(),
+                factions: vec![],
+                traits: vec![],
+                base_lore: String::new(),
+                player_relationship: 0.0,
+                capabilities: vec![],
+                voice_profile: None,
+                backstory: String::new(),
+                motivations: vec![],
+                values_and_taboos: vec![],
+                speech_style: String::new(),
+                social_links: vec![],
+                knowledge_boundaries: vec![],
+                quest_archetypes: vec![],
+                is_dead: false,
+                birthsign: None,
+                mood_score: 50,
+            },
+            knowledge: domain::SubgraphView {
+                commit_id: "c1".into(),
+                viewed_as_npc: Some("0x0001A66A".into()),
+                npc_profile: None,
+                nodes: vec![],
+                edges: vec![],
+                grants: vec![],
+                reputation: None,
+            },
+            scene: domain::SceneContext {
+                location_id: "whiterun".into(),
+                weather: None,
+                game_time_hours: 12.0,
+                player_activity: None,
+                npc_activity: None,
+                nearby_npcs: vec![],
+                nearby_items: vec![],
+            },
+            user_message: "Привет!".into(),
+            system_directives: "Stay in character".into(),
+            available_tools: vec![],
+            vision_context: None,
+            turn_messages: vec![],
+            state_augmentation: String::new(),
+            rendered_system_prompt: None,
+            history_messages: vec![],
+            conversation_id: None,
+        };
+        let out = llm.generate(req).await.unwrap();
+        assert_eq!(out.reply_text, "Привет из локальной Ollama!");
         server.await.unwrap();
     }
 }

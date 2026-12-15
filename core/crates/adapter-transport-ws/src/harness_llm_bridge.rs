@@ -67,6 +67,8 @@ pub struct ClassifiedLlmRequest {
     pub message_count: usize,
     pub tool_count: usize,
     pub user_preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
 }
 
 fn truncate_utf8(s: &str, max_chars: usize) -> String {
@@ -158,18 +160,30 @@ pub fn classify_openai_request(raw: &serde_json::Value) -> ClassifiedLlmRequest 
         }
     }
 
-    let (role, npc_name) = if all_system.contains("You are World Consequence Director (System") {
+    let (role, npc_name) = if all_system.contains("World Consequence Director")
+        || all_system.contains("Skyrim Global AI Consequence Director")
+        || all_system.contains("consequence_director_draft")
+    {
         (
             "consequence_director".to_string(),
             Some("World Consequence Director".to_string()),
         )
     } else if all_user
         .contains("Extract memories, relationship shift, and optional custom hud_memory_notice.")
+        || all_system.contains("Memory Scribe")
+        || all_system.contains("memory_scribe")
     {
         (
             "memory_scribe".to_string(),
             extract_npc_name_from_scribe_user(&all_user)
                 .or_else(|| extract_npc_name_from_system(&first_system)),
+        )
+    } else if all_system.contains("worldview_opinion")
+        || all_system.contains("subjective personal impression of a world event")
+    {
+        (
+            "worldview_synthesizer".to_string(),
+            extract_npc_name_from_system(&first_system),
         )
     } else {
         (
@@ -178,6 +192,13 @@ pub fn classify_openai_request(raw: &serde_json::Value) -> ClassifiedLlmRequest 
         )
     };
 
+    let conversation_id = raw
+        .get("user")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
     ClassifiedLlmRequest {
         role,
         npc_name,
@@ -185,6 +206,7 @@ pub fn classify_openai_request(raw: &serde_json::Value) -> ClassifiedLlmRequest 
         message_count: messages.len(),
         tool_count,
         user_preview: truncate_utf8(last_user.trim(), 200),
+        conversation_id,
     }
 }
 
@@ -224,6 +246,8 @@ pub struct PendingRequestSummary {
     pub request_file: String,
     pub respond_url: String,
     pub user_preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
 }
 
 /// Completed or timed-out request entry kept in the bridge ring buffer.
@@ -242,6 +266,8 @@ pub struct HarnessLlmHistoryEntry {
     pub request_file: String,
     pub response_file: Option<String>,
     pub debug_notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -530,6 +556,14 @@ async fn handle_chat_completions(
         .unwrap_or_else(|| "http://127.0.0.1:17421/harness-llm".to_string());
     let respond_url = format!("{}/respond/{request_id}", base_url.trim_end_matches('/'));
 
+    let conversation_id = headers
+        .get("x-conversation-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| classified.conversation_id.clone());
+
     let summary = PendingRequestSummary {
         request_id: request_id.clone(),
         created_at: created_at.clone(),
@@ -541,6 +575,7 @@ async fn handle_chat_completions(
         request_file: request_file.clone(),
         respond_url: respond_url.clone(),
         user_preview: classified.user_preview.clone(),
+        conversation_id: conversation_id.clone(),
     };
 
     let (tx, rx) = oneshot::channel::<HarnessLlmResponseInput>();
@@ -578,6 +613,7 @@ async fn handle_chat_completions(
                 "request_file": request_file,
                 "respond_url": respond_url,
                 "user_preview": classified.user_preview,
+                "conversation_id": conversation_id,
             }),
         )
         .await;
@@ -604,6 +640,7 @@ async fn handle_chat_completions(
                 request_file,
                 response_file,
                 debug_notes: input.debug_notes.clone(),
+                conversation_id: conversation_id.clone(),
             });
 
             bridge
@@ -646,6 +683,7 @@ async fn handle_chat_completions(
                     "Timed out after {}s waiting for Harness agent response",
                     bridge.config.timeout_secs
                 )),
+                conversation_id,
             });
 
             bridge
@@ -824,6 +862,7 @@ mod tests {
             quest_archetypes: vec![],
             is_dead: false,
             birthsign: None,
+            mood_score: 50,
         }
     }
 
@@ -852,9 +891,11 @@ mod tests {
             system_directives: "Stay in character.".into(),
             available_tools: tools,
             vision_context: None,
+            history_messages: vec![],
             turn_messages: vec![],
             state_augmentation: String::new(),
             rendered_system_prompt: None,
+            conversation_id: None,
         }
     }
 

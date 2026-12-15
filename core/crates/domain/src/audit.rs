@@ -288,12 +288,14 @@ impl LLMPort for AuditingLlmWrapper {
         };
         let game_time = request.scene.game_time_hours;
         let npc_name = request.npc.name.clone();
+        let conversation_id = request.conversation_id.clone();
         let user_preview: String = request.user_message.chars().take(120).collect();
 
         let req_raw = serde_json::json!({
             "model": model,
             "npc_id": request.npc.id,
             "npc_name": request.npc.name,
+            "conversation_id": conversation_id,
             "request": &request,
         })
         .to_string();
@@ -320,6 +322,7 @@ impl LLMPort for AuditingLlmWrapper {
                 let reply_preview: String = resp.reply_text.chars().take(120).collect();
                 let resp_raw = serde_json::json!({
                     "model": model,
+                    "conversation_id": conversation_id,
                     "latency_ms": latency_ms,
                     "response": resp,
                 })

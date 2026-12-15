@@ -18,7 +18,7 @@ New-Item -ItemType Directory -Force -Path $OutDir, "$WorkDir\res", "$WorkDir\gen
 
 $ResDir = "$Root\app\src\main\res"
 $Manifest = "$Root\app\src\main\AndroidManifest.xml"
-$JavaSrc = "$Root\app\src\main\java\com\skyrimai\companion\MainActivity.java"
+$JavaDir = "$Root\app\src\main\java"
 
 Write-Host "[1/6] Compiling resources with aapt2..."
 & "$BuildTools\aapt2.exe" compile --dir $ResDir -o "$WorkDir\res\resources.zip"
@@ -35,8 +35,9 @@ $UnsignedApk = "$WorkDir\app-unsigned.apk"
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 
 Write-Host "[3/6] Compiling Java sources with JDK 21..."
+$AppJavaFiles = Get-ChildItem -Path $JavaDir -Recurse -Filter "*.java" | Select-Object -ExpandProperty FullName
 $GenFiles = Get-ChildItem -Path "$WorkDir\gen" -Recurse -Filter "*.java" | Select-Object -ExpandProperty FullName
-$CompileArgs = @("--release", "11", "-classpath", $AndroidJar, "-d", "$WorkDir\classes", $JavaSrc) + $GenFiles
+$CompileArgs = @("--release", "11", "-classpath", $AndroidJar, "-d", "$WorkDir\classes") + $AppJavaFiles + $GenFiles
 & $Javac @CompileArgs
 if ($LASTEXITCODE -ne 0) { throw "javac failed" }
 

@@ -16,9 +16,9 @@ use consequence_engine::{
     KnowledgeWriteIntent, LlmConsequenceDraft,
 };
 use domain::{
-    AclGrant, AclScope, AuditStreamKind, DebugCallbackPort, Envelope, GameCommand, GraphDelta,
-    GraphNode, KnowledgeGraphPort, LLMPort, LlmRequest, NewAuditRecord, NodeKind, NpcProfile,
-    SceneContext, SessionAuditPort, SubgraphView, WorldPack,
+    AclGrant, AclScope, AuditStreamKind, ContractSpec, DebugCallbackPort, Envelope, GameCommand,
+    GraphDelta, GraphNode, KnowledgeGraphPort, LLMPort, LlmRequest, NewAuditRecord, NodeKind,
+    NpcProfile, SceneContext, SessionAuditPort, SubgraphView, WorldPack, execute_with_contract,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -238,6 +238,61 @@ impl KnowledgeAdapterPort for SkyrimKgConsequenceAdapter {
     }
 }
 
+/// Rate-limits, batches (2-3 distinct-arc letters per visit), and queues outbound courier
+/// deliveries (`Extreme` ~60s vs `Normal` 180-300s, M24-3 #459, M26-3 #528, #506).
+#[derive(Debug)]
+pub struct CourierGateState {
+    pub cooldown_secs: u64,
+    pub batch_size: usize,
+    pub last_sent_at: Option<std::time::Instant>,
+    /// Queued `(game_time, arc_key, GameCommand::SpawnCourierNote)` items.
+    pub queued: Vec<(f64, String, GameCommand)>,
+}
+
+impl Default for CourierGateState {
+    fn default() -> Self {
+        Self {
+            cooldown_secs: 0,
+            batch_size: 3,
+            last_sent_at: None,
+            queued: Vec::new(),
+        }
+    }
+}
+
+/// Formats a courier letter title with a localized chronological part suffix (`ч.1`/`ч.2` in RU,
+/// `P.1`/`P.2` in EN) so all letters in the same arc sort chronologically in Skyrim's inventory (M26-3, #533).
+pub fn format_arc_letter_title(base_title: &str, part_number: u8, lang_code: &str) -> String {
+    let trimmed = base_title.trim();
+    if part_number == 0 || trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    let suffix = if lang_code.trim().to_ascii_lowercase().starts_with("ru") {
+        format!(" ч.{part_number}")
+    } else {
+        format!(" P.{part_number}")
+    };
+    if trimmed.ends_with(&suffix) {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}{suffix}")
+    }
+}
+
+impl CourierGateState {
+    pub fn seconds_until_next(&self) -> u64 {
+        if self.cooldown_secs == 0 {
+            return 0;
+        }
+        match self.last_sent_at {
+            Some(last) => std::time::Duration::from_secs(self.cooldown_secs)
+                .saturating_sub(last.elapsed())
+                .as_secs(),
+            None => 0,
+        }
+    }
+}
+
 /// Adapter 2: Bridges `consequence_engine::GameStreamAdapterPort` to Skyrim WS commands + SSE/Journal,
 /// with verified `SkyrimArchetypeRegistry` resolution and location-aware `PendingScenarioQueue` (M17-2).
 pub struct SkyrimGameStreamAdapter {
@@ -249,9 +304,63 @@ pub struct SkyrimGameStreamAdapter {
     pub pending_scenarios: Arc<PendingScenarioQueue>,
     pub quest_lifecycle: Arc<Mutex<domain::QuestLifecycleEngine>>,
     pub session_audit: Arc<dyn SessionAuditPort>,
+    pub courier_gate: Arc<Mutex<CourierGateState>>,
+    pub language_tracker: Arc<domain::LanguageTracker>,
 }
 
 impl SkyrimGameStreamAdapter {
+    /// Flushes up to `batch_size` queued courier letters from DISTINCT arcs in a single courier
+    /// visit once the configured courier cooldown has elapsed (M24-3 #459, M26-3 #528, #506).
+    pub async fn flush_due_couriers(&self) -> usize {
+        let (due, remaining_queued, batch_size, arc_ids): (
+            Vec<(f64, GameCommand)>,
+            usize,
+            usize,
+            Vec<String>,
+        ) = {
+            let mut gate = self.courier_gate.lock().unwrap();
+            if gate.queued.is_empty() || gate.seconds_until_next() > 0 {
+                return 0;
+            }
+            let max_batch = gate.batch_size.clamp(1, 5);
+            let mut selected = Vec::new();
+            let mut selected_arcs = Vec::new();
+            let mut leftover = Vec::new();
+            let mut seen_arcs = std::collections::HashSet::new();
+            for (gt, arc_key, cmd) in std::mem::take(&mut gate.queued) {
+                if selected.len() < max_batch && seen_arcs.insert(arc_key.clone()) {
+                    selected_arcs.push(arc_key);
+                    selected.push((gt, cmd));
+                } else {
+                    leftover.push((gt, arc_key, cmd));
+                }
+            }
+            gate.queued = leftover;
+            if !selected.is_empty() {
+                gate.last_sent_at = Some(std::time::Instant::now());
+            }
+            (selected, gate.queued.len(), max_batch, selected_arcs)
+        };
+        let count = due.len();
+        for (gt, cmd) in due {
+            self.push_cmd(cmd, gt).await;
+        }
+        if count > 0 {
+            self.debug_cb
+                .emit(
+                    "courier:batch_dispatched",
+                    serde_json::json!({
+                        "dispatched_count": count,
+                        "remaining_queued": remaining_queued,
+                        "batch_size": batch_size,
+                        "arc_ids": arc_ids,
+                    }),
+                )
+                .await;
+        }
+        count
+    }
+
     async fn push_cmd(&self, cmd: GameCommand, game_time_hours: f64) -> usize {
         let cmd_json = serde_json::to_value(&cmd).unwrap_or_default();
         let corr_id = cmd_json
@@ -299,19 +408,141 @@ impl SkyrimGameStreamAdapter {
                 title,
                 body,
                 target_location_id,
+                arc_id,
+                part_number,
                 ..
             } => {
+                let lang_code = self.language_tracker.effective().effective_code;
+                let norm_sender = domain::glossary::normalize_localized_text(sender, &lang_code);
+                let norm_title = domain::glossary::normalize_localized_text(title, &lang_code);
+                let norm_body = domain::glossary::normalize_localized_text(body, &lang_code);
+                let total_glossary =
+                    norm_sender.replacements + norm_title.replacements + norm_body.replacements;
+                if total_glossary > 0 {
+                    self.debug_cb
+                        .emit(
+                            "localization:glossary_applied",
+                            serde_json::json!({
+                                "source": "courier_letter",
+                                "language": lang_code,
+                                "quest_id": quest_id,
+                                "replacements": total_glossary,
+                            }),
+                        )
+                        .await;
+                }
+                let letter_title = format_arc_letter_title(&norm_title.text, *part_number, &lang_code);
+                let arc_key = arc_id
+                    .clone()
+                    .unwrap_or_else(|| quest_id.clone());
+
+                // M26-3 (journal#528, #518): Auto-register every ConsequenceDirector quest contract
+                // (`arc_id.is_some()`) into QuestLifecycleEngine & push BindNativeQuestSlot so it
+                // appears in Skyrim's native Menu -> Quests journal automatically without duplicating
+                // standalone `AuthorQuest` opening letters (`arc_id: None`).
+                let auto_bound_slot: Option<u8> = if arc_id.is_some() {
+                    let mut engine = self.quest_lifecycle.lock().unwrap();
+                    if engine.get_quest(quest_id).is_none() {
+                        let bp = consequence_engine::QuestBlueprint {
+                            quest_id: quest_id.clone(),
+                            title: norm_title.text.clone(),
+                            summary: norm_body.text.clone(),
+                            issuer_npc_id: None,
+                            issuer_name: norm_sender.text.clone(),
+                            location_id: target_location_id.clone(),
+                            activation: consequence_engine::QuestActivationTrigger::Immediate,
+                            opening_directives: vec![],
+                            stages: vec![consequence_engine::QuestStageSpec {
+                                stage_id: "stage_1".into(),
+                                summary: norm_body.text.clone(),
+                                objective: consequence_engine::QuestObjectiveRule::VisitLocation {
+                                    location_id: target_location_id.clone(),
+                                },
+                                on_enter_spawns: vec![],
+                                branches: vec![],
+                                is_terminal: true,
+                            }],
+                            failure_rules: vec![],
+                            on_success: consequence_engine::QuestOutcomeSpec::default(),
+                            on_failure: consequence_engine::QuestOutcomeSpec::default(),
+                            source_quest_id: None,
+                        };
+                        let _ = engine.register_quest(bp, game_time_hours);
+                        engine.get_quest(quest_id).and_then(|q| q.native_slot)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(slot_index) = auto_bound_slot {
+                    let bind_cmd = GameCommand::BindNativeQuestSlot {
+                        request_id: format!(
+                            "req_qauto_{}",
+                            &Uuid::new_v4().simple().to_string()[..8]
+                        ),
+                        quest_id: quest_id.clone(),
+                        slot_index,
+                        title: norm_title.text.clone(),
+                        summary: norm_body.text.clone(),
+                        objective_text: norm_body.text.clone(),
+                        target_location_id: target_location_id.clone(),
+                    };
+                    self.push_cmd(bind_cmd, game_time_hours).await;
+                    self.debug_cb
+                        .emit(
+                            "quest:native_auto_registered",
+                            serde_json::json!({
+                                "quest_id": quest_id,
+                                "arc_id": arc_key,
+                                "slot_index": slot_index,
+                                "title": norm_title.text,
+                                "target_location_id": target_location_id,
+                            }),
+                        )
+                        .await;
+                }
+
                 let cmd = GameCommand::SpawnCourierNote {
                     request_id: Some(format!(
                         "req_courier_{}",
                         &Uuid::new_v4().simple().to_string()[..8]
                     )),
                     quest_id: quest_id.clone(),
-                    sender: sender.clone(),
-                    title: title.clone(),
-                    body: body.clone(),
+                    sender: norm_sender.text,
+                    title: letter_title.clone(),
+                    body: norm_body.text,
                     target_location_id: target_location_id.clone(),
                 };
+                // M24-3 (#459) + M26-3 (#528, #506): Enforce configurable courier cooldown & queue
+                // pending letters for distinct-arc batch delivery.
+                let deferred: Option<(u64, u64, usize)> = {
+                    let mut gate = self.courier_gate.lock().unwrap();
+                    let rem = gate.seconds_until_next();
+                    if gate.cooldown_secs > 0 && rem > 0 {
+                        gate.queued.push((game_time_hours, arc_key.clone(), cmd.clone()));
+                        Some((gate.cooldown_secs, rem, gate.queued.len()))
+                    } else {
+                        gate.last_sent_at = Some(std::time::Instant::now());
+                        None
+                    }
+                };
+                if let Some((cooldown_secs, seconds_remaining, queued_count)) = deferred {
+                    self.debug_cb
+                        .emit(
+                            "courier:cooldown_deferred",
+                            serde_json::json!({
+                                "quest_id": quest_id,
+                                "arc_id": arc_key,
+                                "title": letter_title,
+                                "cooldown_secs": cooldown_secs,
+                                "seconds_remaining": seconds_remaining,
+                                "queued_count": queued_count,
+                            }),
+                        )
+                        .await;
+                    return 0;
+                }
                 self.push_cmd(cmd, game_time_hours).await;
                 1
             }
@@ -587,6 +818,234 @@ impl SkyrimGameStreamAdapter {
                 }
                 total
             }
+            GameDirective::GrantSpell { spell_key, reason } => {
+                let (spell_form_id, spell_name) = self.archetypes.resolve_spell(spell_key);
+                let cmd = GameCommand::GrantSpell {
+                    request_id: format!("req_spell_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                    spell_form_id: spell_form_id.clone(),
+                    spell_name: spell_name.clone(),
+                    reason: reason.clone(),
+                };
+                self.push_cmd(cmd, game_time_hours).await;
+                self.debug_cb
+                    .emit(
+                        "quest_dag:reward_granted",
+                        serde_json::json!({
+                            "kind": "grant_spell",
+                            "spell_key": spell_key,
+                            "spell_form_id": spell_form_id,
+                            "spell_name": spell_name,
+                            "reason": reason,
+                        }),
+                    )
+                    .await;
+                1
+            }
+            GameDirective::GrantShout {
+                shout_key,
+                unlock_words,
+                reason,
+            } => {
+                let (shout_form_id, shout_name) = self.archetypes.resolve_shout(shout_key);
+                let cmd = GameCommand::GrantShout {
+                    request_id: format!("req_shout_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                    shout_form_id: shout_form_id.clone(),
+                    shout_name: shout_name.clone(),
+                    unlock_words: (*unlock_words).clamp(1, 3),
+                    reason: reason.clone(),
+                };
+                self.push_cmd(cmd, game_time_hours).await;
+                self.debug_cb
+                    .emit(
+                        "quest_dag:reward_granted",
+                        serde_json::json!({
+                            "kind": "grant_shout",
+                            "shout_key": shout_key,
+                            "shout_form_id": shout_form_id,
+                            "shout_name": shout_name,
+                            "unlock_words": unlock_words,
+                            "reason": reason,
+                        }),
+                    )
+                    .await;
+                1
+            }
+            GameDirective::GrantSkillXp {
+                skill_name,
+                xp_amount,
+                reason,
+            } => {
+                let normalized = SkyrimArchetypeRegistry::normalize_skill(skill_name);
+                let cmd = GameCommand::GrantSkillXp {
+                    request_id: format!("req_xp_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                    skill_name: normalized.to_string(),
+                    xp_amount: xp_amount.clamp(10.0, 5000.0),
+                    reason: reason.clone(),
+                };
+                self.push_cmd(cmd, game_time_hours).await;
+                self.debug_cb
+                    .emit(
+                        "quest_dag:reward_granted",
+                        serde_json::json!({
+                            "kind": "grant_skill_xp",
+                            "skill_name": normalized,
+                            "xp_amount": xp_amount,
+                            "reason": reason,
+                        }),
+                    )
+                    .await;
+                1
+            }
+            GameDirective::GrantPerkPoints { count, reason } => {
+                let cmd = GameCommand::GrantPerkPoints {
+                    request_id: format!("req_perk_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                    count: (*count).clamp(1, 5),
+                    reason: reason.clone(),
+                };
+                self.push_cmd(cmd, game_time_hours).await;
+                self.debug_cb
+                    .emit(
+                        "quest_dag:reward_granted",
+                        serde_json::json!({
+                            "kind": "grant_perk_points",
+                            "count": count,
+                            "reason": reason,
+                        }),
+                    )
+                    .await;
+                1
+            }
+            GameDirective::SetFollowPlayer {
+                actor_tag,
+                actor_name,
+                enable,
+                destination_location_id,
+                activate_to_follow,
+            } => {
+                let cmd = GameCommand::SetFollowPlayer {
+                    request_id: format!("req_follow_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                    actor_id: actor_tag.clone(),
+                    actor_name: actor_name.clone(),
+                    enable: *enable,
+                    destination_location_id: destination_location_id.clone(),
+                    activate_to_follow: *activate_to_follow,
+                };
+                self.push_cmd(cmd, game_time_hours).await;
+                1
+            }
+            GameDirective::AdvanceQuest {
+                quest_id,
+                stage_index,
+                objective_summary,
+            } => {
+                let lang_code = self.language_tracker.effective().effective_code;
+                let norm_obj =
+                    domain::glossary::normalize_localized_text(objective_summary, &lang_code).text;
+                let slot_index = self
+                    .quest_lifecycle
+                    .lock()
+                    .ok()
+                    .and_then(|e| e.get_quest(quest_id).and_then(|q| q.native_slot))
+                    .unwrap_or(0);
+                let cmd = GameCommand::AdvanceNativeQuestSlot {
+                    request_id: format!("req_qadv_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                    quest_id: quest_id.clone(),
+                    slot_index,
+                    stage_index: (*stage_index).min(u16::MAX as u32) as u16,
+                    objective_text: norm_obj,
+                };
+                self.push_cmd(cmd, game_time_hours).await;
+                1
+            }
+            GameDirective::CompleteQuest {
+                quest_id,
+                outcome: _,
+                summary,
+            } => {
+                let lang_code = self.language_tracker.effective().effective_code;
+                let norm_sum = domain::glossary::normalize_localized_text(summary, &lang_code).text;
+                let slot_index = self
+                    .quest_lifecycle
+                    .lock()
+                    .ok()
+                    .and_then(|e| e.get_quest(quest_id).and_then(|q| q.native_slot))
+                    .unwrap_or(0);
+                let cmd = GameCommand::CompleteNativeQuestSlot {
+                    request_id: format!("req_qcomp_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                    quest_id: quest_id.clone(),
+                    slot_index,
+                    summary: norm_sum,
+                };
+                self.push_cmd(cmd, game_time_hours).await;
+                1
+            }
+            GameDirective::SpawnBranchingNpc {
+                encounter_id: _,
+                npc_name,
+                archetype_id,
+                role_label,
+                location_id,
+                out_of_sight_distance_m,
+                dialogue_tree,
+                kg_knowledge_ids,
+            } => {
+                let resolved_form = self.archetypes.resolve_actor(archetype_id);
+                let domain_tree = domain::BranchingDialogueTree {
+                    tree_id: dialogue_tree.tree_id.clone(),
+                    greeting: dialogue_tree.greeting.clone(),
+                    root_node_id: dialogue_tree.root_node_id.clone(),
+                    nodes: dialogue_tree
+                        .nodes
+                        .iter()
+                        .map(|n| domain::DialogueBranchNode {
+                            node_id: n.node_id.clone(),
+                            speaker_text: n.speaker_text.clone(),
+                            choices: n
+                                .choices
+                                .iter()
+                                .map(|c| domain::DialogueBranchChoice {
+                                    choice_id: c.choice_id.clone(),
+                                    player_label: c.player_label.clone(),
+                                    next_node_id: c.next_node_id.clone(),
+                                    quest_hook_id: c.quest_hook_id.clone(),
+                                    mood_delta: c.mood_delta,
+                                    rumor_node_id: c.rumor_node_id.clone(),
+                                })
+                                .collect(),
+                        })
+                        .collect(),
+                };
+                let nodes_count = domain_tree.nodes.len();
+                let cmd = GameCommand::SpawnBranchingNpc {
+                    request_id: format!(
+                        "req_bnpc_{}",
+                        &Uuid::new_v4().simple().to_string()[..8]
+                    ),
+                    npc_name: npc_name.clone(),
+                    base_form_id: resolved_form,
+                    archetype_id: archetype_id.clone(),
+                    role_label: role_label.clone(),
+                    location_id: location_id.clone(),
+                    out_of_sight_distance_m: (*out_of_sight_distance_m).clamp(24.0, 50.0),
+                    dialogue_tree: domain_tree,
+                    kg_knowledge_ids: kg_knowledge_ids.clone(),
+                };
+                self.push_cmd(cmd, game_time_hours).await;
+                self.debug_cb
+                    .emit(
+                        "dialogue:branching_npc_spawned",
+                        serde_json::json!({
+                            "npc_name": npc_name,
+                            "archetype_id": archetype_id,
+                            "location_id": location_id,
+                            "nodes_count": nodes_count,
+                            "kg_knowledge_count": kg_knowledge_ids.len(),
+                            "out_of_sight_distance_m": (*out_of_sight_distance_m).clamp(24.0, 50.0),
+                        }),
+                    )
+                    .await;
+                1
+            }
         }
     }
 }
@@ -607,6 +1066,11 @@ impl GameStreamAdapterPort for SkyrimGameStreamAdapter {
                     Some(location_id.as_str())
                 }
                 GameDirective::SpawnSkirmish { location_id, .. }
+                    if !self.pending_scenarios.should_materialize_now(location_id) =>
+                {
+                    Some(location_id.as_str())
+                }
+                GameDirective::SpawnBranchingNpc { location_id, .. }
                     if !self.pending_scenarios.should_materialize_now(location_id) =>
                 {
                     Some(location_id.as_str())
@@ -647,11 +1111,48 @@ impl GameStreamAdapterPort for SkyrimGameStreamAdapter {
     }
 }
 
-/// Adapter 3: Bridges `consequence_engine::DirectorLlmPort` to `domain::LLMPort`.
+/// Adapter 3: Bridges `consequence_engine::DirectorLlmPort` to `domain::LLMPort`
+/// with mandatory M24-2 PASM typed contract enforcement + self-healing repair loop.
 pub struct SkyrimLlmDirectorAdapter {
     pub llm: Arc<dyn LLMPort>,
     pub archetypes: Arc<SkyrimArchetypeRegistry>,
     pub language_tracker: Arc<domain::LanguageTracker>,
+    pub debug_cb: Arc<dyn DebugCallbackPort>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(transparent)]
+struct ConsequenceDraftContract(LlmConsequenceDraft);
+
+impl ContractSpec for ConsequenceDraftContract {
+    fn contract_name() -> &'static str {
+        "consequence_director_draft"
+    }
+
+    fn schema_description() -> &'static str {
+        r#"{"aftermath_summary":"<1-2 sentences>","local_actor_memory":"<1 sentence>","contract_sender":"<NPC/patron name>","contract_title":"<short courier letter title>","contract_body":"<1-2 concise sentences, max 175 chars, addressed to player by name>","reward_currency":650,"custom_item_name":"<optional unique item name>","custom_item_lore":"<1 sentence>","base_archetype_id":"<hex FormID>","power_multiplier":1.65,"agent_reaction_prompt":"<1 sentence>","authored_quest":null,"skip_sequel_reason":null}"#
+    }
+
+    fn json_example() -> &'static str {
+        r#"{"aftermath_summary":"Word spread through Whiterun that stray wolves chased farmers off Pelagia Farm.","local_actor_memory":"Heard wolves drove farmhands back toward the Whiterun gates.","contract_sender":"Severio Pelagia","contract_title":"Help Needed at Pelagia Farm","contract_body":"Traveler, wolves scattered my herd outside Whiterun. Meet me at the gate before nightfall — 400 septims for your help.","reward_currency":400,"custom_item_name":null,"custom_item_lore":null,"base_archetype_id":"0x00013989","power_multiplier":1.0,"agent_reaction_prompt":"Whiterun locals talk nervously about the wolves near the farms.","authored_quest":null,"skip_sequel_reason":null}"#
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.0.aftermath_summary.trim().is_empty() {
+            return Err("aftermath_summary must not be empty".into());
+        }
+        if let Some(ref title) = self.0.contract_title
+            && title.trim().is_empty()
+        {
+            return Err("contract_title must not be empty when present".into());
+        }
+        if let Some(ref body) = self.0.contract_body
+            && body.trim().is_empty()
+        {
+            return Err("contract_body must not be empty when present".into());
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -662,34 +1163,18 @@ impl DirectorLlmPort for SkyrimLlmDirectorAdapter {
         snapshot: &KnowledgeSnapshot,
         fallback_archetype_id: &str,
     ) -> EngineResult<Option<LlmConsequenceDraft>> {
-        let recipient_name = snapshot
-            .player_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Traveler");
-
+        let lang_code = self.language_tracker.effective().effective_code;
         let lang_directive = self.language_tracker.prompt_directive();
-        let system_directives = format!(
-            concat!(
-                "You are the Skyrim Global AI Consequence Director. Given a world event, player deed, or completed player quest, ",
-                "invent a vivid, lore-friendly cascading RPG consequence (aftermath, courier letter, custom item, or multi-stage quest). ",
-                "You NEVER use raw engine plumbing — use high-level semantic handles only. ",
-                "Respond ONLY with compact JSON matching: ",
-                "{{\"aftermath_summary\":\"<1-2 sentences>\",\"local_actor_memory\":\"<1 sentence>\",",
-                "\"contract_sender\":\"<NPC or patron name>\",\"contract_title\":\"<short courier letter title>\",",
-                "\"contract_body\":\"<1-2 concise sentences, max 175 characters, addressed directly to the recipient by their character name; NEVER call them 'Dragonborn' unless their name is Dragonborn>\",\"reward_currency\":650,",
-                "\"custom_item_name\":\"<unique legendary Skyrim weapon/item name>\",\"custom_item_lore\":\"<1 sentence>\",",
-                "\"base_archetype_id\":\"<keep provided hex FormID>\",\"power_multiplier\":1.65,",
-                "\"agent_reaction_prompt\":\"<1 sentence directing local NPCs how to react>\",",
-                "\"authored_quest\":null,\"skip_sequel_reason\":null}}. ",
-                "[EXPERIMENTAL QUEST SEQUELS]: When event_kind is 'player_quest_completed', examine the player's quest history and decide whether a narrative sequel makes sense. ",
-                "If the quest is already neatly concluded and needs no sequel, set \"skip_sequel_reason\" to a short explanation and leave \"authored_quest\":null. ",
-                "If a compelling sequel fits, you may populate \"authored_quest\" with a declarative QuestBlueprint (quest_id, title, summary, issuer_name, location_id, activation: {{\"trigger\":\"on_read_letter\",\"letter_id\":\"...\"}} or {{\"trigger\":\"on_talk_to_npc\",\"npc_id\":\"...\"}}, opening_directives, stages, failure_rules, on_success, on_failure). ",
-                "{} ",
-                "No markdown fences."
-            ),
-            lang_directive
+        let glossary_snippet = domain::glossary::prompt_glossary_snippet(&lang_code);
+        let lean_system_prompt = format!(
+            "You are the Skyrim Global AI Consequence Director (System). Given a world event, player deed, or completed player quest, \
+             synthesize a lore-friendly cascading RPG consequence using high-level semantic handles only. \
+             Write courier letters as IMPERSONAL PUBLIC NOTICES / BROADSHEETS distributed to all travelers, mercenaries, and citizens (e.g., 'Всем путникам и наёмникам...', 'Объявление стражи...', 'Public Notice:'). \
+             NEVER address the player by personal name and NEVER use 'Dragonborn' — pure informational world bulletin, max 175 chars. \
+             For autonomous world developments ('ignored_contract_fallout', 'cascading_aftermath'), NEVER mention player inaction or blame the player ('because of your inaction', 'из-за вашего бездействия'); simply report how events unfolded on their own. Mention the player's actions ONLY when the player actively participated. \
+             When prior arc history is provided, DO NOT repeat earlier stages; advance the storyline to the NEXT concrete development. \
+             When event_kind is 'player_quest_completed', either populate authored_quest with a QuestBlueprint sequel or explain why in skip_sequel_reason. \
+             {lang_directive} {glossary_snippet}"
         );
 
         let local_names: Vec<String> = snapshot
@@ -720,6 +1205,7 @@ impl DirectorLlmPort for SkyrimLlmDirectorAdapter {
             quest_archetypes: vec![],
             is_dead: false,
             birthsign: None,
+            mood_score: 50,
         };
 
         let req = LlmRequest {
@@ -742,44 +1228,98 @@ impl DirectorLlmPort for SkyrimLlmDirectorAdapter {
                 nearby_npcs: local_names.clone(),
                 nearby_items: vec![],
             },
-            user_message: format!(
-                "Recipient (player character name): {}\nAddress the courier letter directly to {} by name (do NOT use 'Dragonborn').\nEvent: [{}] {} in {} ({})\nActor: {}\nLocal residents: {}\nRecent local history: {}\nPlayer quest history (vanilla + AI): {}\nBase item FormID to use: {}\nAvailable semantic archetypes for optional extra_directives: {}",
-                recipient_name,
-                recipient_name,
-                signal.event_kind,
-                signal.summary,
-                snapshot.location_name,
-                signal.category,
-                signal.primary_actor_name.as_deref().unwrap_or("Local figure"),
-                if local_names.is_empty() { "none".into() } else { local_names.join(", ") },
-                if snapshot.recent_facts.is_empty() { "none".into() } else { snapshot.recent_facts.join("; ") },
-                if snapshot.player_quests.is_empty() { "none".into() } else { snapshot.player_quests.join("; ") },
-                fallback_archetype_id,
-                self.archetypes.prompt_menu(),
-            ),
-            system_directives,
+            user_message: {
+                let arc_history_str = signal
+                    .metadata
+                    .get("arc_history")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" -> ")
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "none (this is Part 1 of a new storyline)".into());
+                let theme_lens = signal
+                    .metadata
+                    .get("quest_theme_lens")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("THEME LENS [Local Adventure]: Focus on a vivid, grounded Skyrim story.");
+                format!(
+                    "Letter format: Impersonal public bulletin / broadsheet for all travelers and mercenaries (do NOT address any individual player by name; do NOT use 'Dragonborn').\n{theme_lens}\nEvent: [{}] {} in {} ({})\nPrior arc chronology (DO NOT repeat earlier parts; advance forward): {}\nActor: {}\nLocal residents: {}\nRecent local history: {}\nPlayer quest history (vanilla + AI): {}\nBase item FormID to use: {}\nAvailable semantic archetypes for optional extra_directives: {}",
+                    signal.event_kind,
+                    signal.summary,
+                    snapshot.location_name,
+                    signal.category,
+                    arc_history_str,
+                    signal.primary_actor_name.as_deref().unwrap_or("Local figure"),
+                    if local_names.is_empty() { "none".into() } else { local_names.join(", ") },
+                    if snapshot.recent_facts.is_empty() { "none".into() } else { snapshot.recent_facts.join("; ") },
+                    if snapshot.player_quests.is_empty() { "none".into() } else { snapshot.player_quests.join("; ") },
+                    fallback_archetype_id,
+                    self.archetypes.prompt_menu(),
+                )
+            },
+            system_directives: lean_system_prompt.clone(),
             available_tools: vec![],
             vision_context: None,
+            history_messages: vec![],
             turn_messages: vec![],
             state_augmentation: String::new(),
-            rendered_system_prompt: None,
+            rendered_system_prompt: Some(lean_system_prompt),
+            conversation_id: None,
         };
 
-        let Ok(resp) = self.llm.generate(req).await else {
+        let Ok(exec) = execute_with_contract::<ConsequenceDraftContract>(
+            self.llm.as_ref(),
+            req,
+            2,
+            Some(self.debug_cb.as_ref()),
+        )
+        .await
+        else {
             return Ok(None);
         };
-        let trimmed = resp
-            .reply_text
-            .trim()
-            .trim_start_matches("```json")
-            .trim_start_matches("```")
-            .trim_end_matches("```")
-            .trim();
-        let Ok(mut draft) = serde_json::from_str::<LlmConsequenceDraft>(trimmed) else {
-            return Ok(None);
-        };
-        if draft.aftermath_summary.trim().is_empty() {
-            return Ok(None);
+        let mut draft = exec.value.0;
+        // M26-2 (journal#527): Apply canonical Tamriel glossary normalizer to ConsequenceDirector LLM output.
+        let mut glossary_replacements = 0usize;
+        let norm_aftermath =
+            domain::glossary::normalize_localized_text(&draft.aftermath_summary, &lang_code);
+        glossary_replacements += norm_aftermath.replacements;
+        draft.aftermath_summary = norm_aftermath.text;
+        if let Some(mem) = draft.local_actor_memory.take() {
+            let n = domain::glossary::normalize_localized_text(&mem, &lang_code);
+            glossary_replacements += n.replacements;
+            draft.local_actor_memory = Some(n.text);
+        }
+        if let Some(title) = draft.contract_title.take() {
+            let n = domain::glossary::normalize_localized_text(&title, &lang_code);
+            glossary_replacements += n.replacements;
+            draft.contract_title = Some(n.text);
+        }
+        if let Some(body) = draft.contract_body.take() {
+            let n = domain::glossary::normalize_localized_text(&body, &lang_code);
+            glossary_replacements += n.replacements;
+            draft.contract_body = Some(n.text);
+        }
+        if let Some(rp) = draft.agent_reaction_prompt.take() {
+            let n = domain::glossary::normalize_localized_text(&rp, &lang_code);
+            glossary_replacements += n.replacements;
+            draft.agent_reaction_prompt = Some(n.text);
+        }
+        if glossary_replacements > 0 {
+            self.debug_cb
+                .emit(
+                    "localization:glossary_applied",
+                    serde_json::json!({
+                        "source": "consequence_director",
+                        "language": lang_code,
+                        "signal_id": signal.signal_id,
+                        "replacements": glossary_replacements,
+                    }),
+                )
+                .await;
         }
         // Always enforce valid Skyrim hex FormID for base_archetype_id.
         let valid_hex = draft

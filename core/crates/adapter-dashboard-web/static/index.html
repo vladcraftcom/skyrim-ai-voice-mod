@@ -136,6 +136,22 @@
   .launcher-box { padding: 8px; border-radius: 7px; border: 1px solid rgba(56,189,248,0.4); background: rgba(56,189,248,0.06); margin-bottom: 8px; }
   .launcher-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 6px; }
   .empty-hint { color: var(--muted); font-size: 12px; padding: 14px 8px; text-align: center; }
+  .live-activity-ticker {
+    position: absolute; left: 12px; bottom: 12px; z-index: 6;
+    display: flex; align-items: center; gap: 8px; max-width: 560px;
+    padding: 6px 11px; border-radius: 999px;
+    background: rgba(15,23,42,0.88); border: 1px solid rgba(56,189,248,0.4);
+    backdrop-filter: blur(6px); font-size: 11.5px; color: #e2e8f0;
+    box-shadow: 0 4px 16px rgba(0,0,0,0.45); pointer-events: none;
+  }
+  .live-op-pill {
+    font-size: 10px; font-weight: 700; letter-spacing: 0.6px;
+    padding: 2px 7px; border-radius: 999px; text-transform: uppercase;
+  }
+  .live-op-read { background: rgba(56,189,248,0.22); color: #7dd3fc; border: 1px solid #38bdf8; }
+  .live-op-write { background: rgba(245,158,11,0.22); color: #fcd34d; border: 1px solid #f59e0b; }
+  .live-op-create { background: rgba(244,63,94,0.24); color: #fda4af; border: 1px solid #f43f5e; }
+  .live-op-idle { background: rgba(148,163,184,0.16); color: #94a3b8; border: 1px solid rgba(148,163,184,0.3); }
   .sim-bar {
     padding: 7px 12px; border-top: 1px solid var(--border); background: var(--panel);
     display: flex; gap: 7px; align-items: center; flex-wrap: wrap;
@@ -191,7 +207,23 @@
     }
     .inspector { bottom: 104px; left: 8px; right: 8px; max-height: 150px; }
     .launcher-grid { grid-template-columns: 1fr; }
-    .sim-bar { padding: 6px 8px; gap: 5px; }
+    .live-activity-ticker {
+    position: absolute; left: 12px; bottom: 12px; z-index: 6;
+    display: flex; align-items: center; gap: 8px; max-width: 560px;
+    padding: 6px 11px; border-radius: 999px;
+    background: rgba(15,23,42,0.88); border: 1px solid rgba(56,189,248,0.4);
+    backdrop-filter: blur(6px); font-size: 11.5px; color: #e2e8f0;
+    box-shadow: 0 4px 16px rgba(0,0,0,0.45); pointer-events: none;
+  }
+  .live-op-pill {
+    font-size: 10px; font-weight: 700; letter-spacing: 0.6px;
+    padding: 2px 7px; border-radius: 999px; text-transform: uppercase;
+  }
+  .live-op-read { background: rgba(56,189,248,0.22); color: #7dd3fc; border: 1px solid #38bdf8; }
+  .live-op-write { background: rgba(245,158,11,0.22); color: #fcd34d; border: 1px solid #f59e0b; }
+  .live-op-create { background: rgba(244,63,94,0.24); color: #fda4af; border: 1px solid #f43f5e; }
+  .live-op-idle { background: rgba(148,163,184,0.16); color: #94a3b8; border: 1px solid rgba(148,163,184,0.3); }
+  .sim-bar { padding: 6px 8px; gap: 5px; }
     .sim-bar select, .sim-bar input { flex: 1 1 120px; min-width: 0; }
   }
 </style>
@@ -245,6 +277,9 @@
       <span><i class="dot" style="background:var(--worldview)"></i>Worldview</span>
       <span style="color:#f43f5e">━ blast_radius</span>
       <span style="color:var(--active-glow)">◎ Highlighted / Reached</span>
+      <span style="color:#38bdf8">◉ READ</span>
+      <span style="color:#f59e0b">◉ WRITE</span>
+      <span style="color:#fb7185">◉ NEW NODE</span>
     </div>
     <div class="top-right-hud">
       <div class="rep-bar" id="repBar"></div>
@@ -256,12 +291,20 @@
         <label style="font-size:11px;display:flex;align-items:center;gap:4px;cursor:pointer">
           <input type="checkbox" id="chkShowAllNpcs" checked /> Show All NPCs
         </label>
+        <label style="font-size:11px;display:flex;align-items:center;gap:4px;cursor:pointer">
+          <input type="checkbox" id="chkLivePulses" checked /> Live Pulses
+        </label>
         <button id="btnZoomIn" class="btn-sm">+</button>
         <button id="btnZoomOut" class="btn-sm">−</button>
+        <button id="btnToggleMapTheme" class="btn-sm">Map: Parchment</button>
         <button id="btnResetView" class="btn-sm">Reset Map</button>
       </div>
     </div>
     <canvas id="graphCanvas"></canvas>
+    <div class="live-activity-ticker" id="liveActivityTicker">
+      <span class="live-op-pill live-op-idle" id="liveOpPill">LIVE KG</span>
+      <span id="liveActivityText">Watching Skyrim Knowledge Graph...</span>
+    </div>
     <div class="inspector" id="inspector"></div>
   </section>
 
@@ -483,6 +526,12 @@ let state = {
   simSeed: 1,
   lastAftermathLoc: 'riverwood',
   showAllNpcs: true,
+  livePulsesEnabled: true,
+  livePulses: new Map(),
+  liveEdgePulses: [],
+  liveActivityCount: { read: 0, write: 0, create: 0 },
+  pulseRafId: null,
+  mapTheme: 'parchment',
   cam: { x: 0, y: 0, zoom: 1.0 },
   dragging: false,
   dragStart: { x: 0, y: 0 },
@@ -491,6 +540,22 @@ let state = {
 
 const canvas = document.getElementById('graphCanvas');
 const ctx = canvas.getContext('2d');
+
+// M29-3 (journal#486): Preload real parchment/topographic Skyrim + Solstheim vector map backdrop
+const skyrimMapImg = new Image();
+let skyrimMapLoaded = false;
+skyrimMapImg.onload = () => {
+  skyrimMapLoaded = true;
+  drawGraph();
+};
+skyrimMapImg.src = '/static/skyrim-map.svg';
+
+window.toggleSkyrimMapTheme = function toggleSkyrimMapTheme() {
+  state.mapTheme = state.mapTheme === 'parchment' ? 'dark' : 'parchment';
+  const btn = document.getElementById('btnToggleMapTheme');
+  if (btn) btn.textContent = state.mapTheme === 'parchment' ? 'Map: Parchment' : 'Map: Dark';
+  drawGraph();
+};
 
 function esc(str) {
   return String(str ?? '')
@@ -642,8 +707,97 @@ document.querySelectorAll('.mobile-nav-btn').forEach(btn => {
 
 document.getElementById('btnZoomIn').onclick = () => { state.cam.zoom = Math.min(5.0, state.cam.zoom * 1.25); drawGraph(); };
 document.getElementById('btnZoomOut').onclick = () => { state.cam.zoom = Math.max(0.45, state.cam.zoom * 0.8); drawGraph(); };
+document.getElementById('btnToggleMapTheme').onclick = () => window.toggleSkyrimMapTheme();
 document.getElementById('btnResetView').onclick = () => { state.cam = { x: 0, y: 0, zoom: 1.0 }; drawGraph(); };
 document.getElementById('chkShowAllNpcs').onchange = e => { state.showAllNpcs = e.target.checked; drawGraph(); };
+document.getElementById('chkLivePulses').onchange = e => {
+  state.livePulsesEnabled = e.target.checked;
+  if (!state.livePulsesEnabled) {
+    state.livePulses.clear();
+    state.liveEdgePulses = [];
+  }
+  drawGraph();
+};
+
+const PULSE_STYLE = {
+  read:   { color: '#38bdf8', rgb: '56,189,248',  label: 'READ',  pillClass: 'live-op-read' },
+  write:  { color: '#f59e0b', rgb: '245,158,11',  label: 'WRITE', pillClass: 'live-op-write' },
+  create: { color: '#f43f5e', rgb: '244,63,94',   label: 'NEW',   pillClass: 'live-op-create' }
+};
+const PULSE_DURATION_MS = 3800;
+let createReloadTimer = null;
+
+function startPulseLoop() {
+  if (state.pulseRafId !== null) return;
+  const step = () => {
+    const now = performance.now();
+    for (const [id, p] of state.livePulses.entries()) {
+      if (now - p.startedAt >= p.durationMs) state.livePulses.delete(id);
+    }
+    state.liveEdgePulses = state.liveEdgePulses.filter(ep => now - ep.startedAt < ep.durationMs);
+    drawGraph();
+    if (state.livePulses.size > 0 || state.liveEdgePulses.length > 0) {
+      state.pulseRafId = requestAnimationFrame(step);
+    } else {
+      state.pulseRafId = null;
+    }
+  };
+  state.pulseRafId = requestAnimationFrame(step);
+}
+
+function handleKgActivity(ev) {
+  if (!ev || !ev.op) return;
+  const op = String(ev.op).toLowerCase();
+  const st = PULSE_STYLE[op] || PULSE_STYLE.write;
+  if (state.liveActivityCount[op] !== undefined) state.liveActivityCount[op]++;
+
+  const pill = document.getElementById('liveOpPill');
+  const txt = document.getElementById('liveActivityText');
+  if (pill && txt) {
+    pill.className = 'live-op-pill ' + st.pillClass;
+    pill.textContent = st.label;
+    const nCount = (ev.node_ids || []).length;
+    txt.textContent = `${ev.summary || op} (${nCount} node${nCount === 1 ? '' : 's'})`;
+  }
+
+  if (!state.livePulsesEnabled) return;
+  const now = performance.now();
+  const ids = ev.node_ids || [];
+  ids.forEach((id, idx) => {
+    if (!id) return;
+    state.livePulses.set(id, {
+      op,
+      startedAt: now,
+      durationMs: PULSE_DURATION_MS,
+      primary: idx === 0,
+      summary: ev.summary || ''
+    });
+  });
+  (ev.edge_pairs || []).forEach(pair => {
+    if (Array.isArray(pair) && pair.length >= 2) {
+      state.liveEdgePulses.push({
+        from: pair[0],
+        to: pair[1],
+        op,
+        startedAt: now,
+        durationMs: PULSE_DURATION_MS
+      });
+    }
+  });
+  if (state.liveEdgePulses.length > 80) {
+    state.liveEdgePulses = state.liveEdgePulses.slice(-80);
+  }
+  startPulseLoop();
+
+  if (op === 'create' && !createReloadTimer) {
+    createReloadTimer = setTimeout(() => {
+      createReloadTimer = null;
+      state.selectedCommit = null;
+      loadAll();
+    }, 350);
+  }
+}
+window.handleKgActivity = handleKgActivity;
 
 async function loadEventCatalog() {
   if (state.eventCatalog.length) return;
@@ -1215,10 +1369,16 @@ function drawGraph() {
   const npcCount = state.graph.nodes.filter(n => n.kind === 'npc').length;
   const denseMode = npcCount > 60;
 
-  // 0. Draw subtle Solstheim Island inset frame (NE Sea) when Solstheim settlements are present
+  // 0. Draw real parchment/topographic Skyrim + Solstheim map backdrop aligned to SKYRIM_GEO (M29-3, #486)
   const padX = 72, padY = 68;
   const usableW = Math.max(200, w - padX * 2);
   const usableH = Math.max(200, h - padY * 2);
+  if (state.mapTheme === 'parchment' && skyrimMapLoaded) {
+    ctx.save();
+    ctx.globalAlpha = 0.86;
+    ctx.drawImage(skyrimMapImg, padX, padY, usableW, usableH);
+    ctx.restore();
+  }
   if (state.positions.raven_rock || state.positions.skaal_village) {
     ctx.save();
     const sx = padX + 0.78 * usableW;
@@ -1353,6 +1513,74 @@ function drawGraph() {
     ctx.textAlign = 'center';
     ctx.fillText(label, p.x, p.y + radius + 12);
   });
+
+  // 4. M31-2 (#615): Draw real-time live KG Read / Write / Create animated pulses over the Skyrim map
+  if (state.livePulsesEnabled && (state.livePulses.size > 0 || state.liveEdgePulses.length > 0)) {
+    const now = performance.now();
+    // 4a. Animated glowing edges + travelling energy packet
+    state.liveEdgePulses.forEach(ep => {
+      const a = state.positions[ep.from], b = state.positions[ep.to];
+      if (!a || !b) return;
+      const t = Math.min(1, (now - ep.startedAt) / ep.durationMs);
+      const alpha = Math.max(0, 1 - t);
+      const st = PULSE_STYLE[ep.op] || PULSE_STYLE.write;
+      ctx.save();
+      ctx.strokeStyle = `rgba(${st.rgb},${(0.85 * alpha).toFixed(3)})`;
+      ctx.lineWidth = (2.8 / Math.sqrt(state.cam.zoom));
+      ctx.shadowColor = st.color;
+      ctx.shadowBlur = 10;
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.stroke();
+
+      const prog = (t * 2.2) % 1;
+      const px = a.x + (b.x - a.x) * prog;
+      const py = a.y + (b.y - a.y) * prog;
+      ctx.fillStyle = `rgba(${st.rgb},${alpha.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(px, py, 4.2 / Math.sqrt(state.cam.zoom), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    // 4b. Expanding concentric node ripples + bright halo
+    state.livePulses.forEach((pulse, nodeId) => {
+      const p = state.positions[nodeId];
+      if (!p) return;
+      const t = Math.min(1, (now - pulse.startedAt) / pulse.durationMs);
+      const alpha = Math.max(0, 1 - t);
+      const st = PULSE_STYLE[pulse.op] || PULSE_STYLE.write;
+      const baseR = pulse.primary ? 13 : 8;
+      const rippleR = baseR + t * (pulse.primary ? 34 : 20);
+
+      ctx.save();
+      // Soft filled glow
+      ctx.fillStyle = `rgba(${st.rgb},${(0.32 * alpha).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, baseR + 5 * (1 - t), 0, Math.PI * 2);
+      ctx.fill();
+
+      // Expanding outer shockwave ring
+      ctx.strokeStyle = `rgba(${st.rgb},${(0.95 * alpha).toFixed(3)})`;
+      ctx.lineWidth = (pulse.primary ? 2.6 : 1.8) / Math.sqrt(state.cam.zoom);
+      ctx.shadowColor = st.color;
+      ctx.shadowBlur = 12;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, rippleR, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Floating op badge on primary node
+      if (pulse.primary && alpha > 0.15) {
+        ctx.shadowBlur = 0;
+        ctx.font = `bold ${Math.max(9, 10.5 / Math.sqrt(state.cam.zoom))}px system-ui`;
+        ctx.textAlign = 'center';
+        ctx.fillStyle = `rgba(${st.rgb},${alpha.toFixed(3)})`;
+        ctx.fillText(st.label, p.x, p.y - baseR - 7 - t * 8);
+      }
+      ctx.restore();
+    });
+  }
 
   ctx.restore();
 }
@@ -1738,11 +1966,32 @@ document.getElementById('btnSave').onclick = async () => {
   await loadAll();
 };
 
+let sseReloadTimer = null;
 const es = new EventSource('/api/events/stream');
-es.onmessage = () => { state.selectedCommit = null; loadAll(); };
+es.onmessage = () => {
+  if (sseReloadTimer) return;
+  sseReloadTimer = setTimeout(() => {
+    sseReloadTimer = null;
+    state.selectedCommit = null;
+    loadAll();
+  }, 400);
+};
+es.addEventListener('kg_activity', e => {
+  try {
+    handleKgActivity(JSON.parse(e.data));
+  } catch (_) {}
+});
+
+async function hydrateRecentKgActivity() {
+  try {
+    const data = await fetchJson('/api/graph/activity');
+    const evs = data.events || [];
+    evs.slice(-6).forEach(ev => handleKgActivity(ev));
+  } catch (_) {}
+}
 
 resize();
-loadAll();
+loadAll().then(hydrateRecentKgActivity);
 </script>
 </body>
 </html>

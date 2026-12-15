@@ -233,8 +233,17 @@ struct LanguageInner {
 /// 1. Explicit override (`SKYRIM_AI_LANGUAGE` env or Dashboard `POST /api/language`).
 /// 2. Dynamic auto-detection from player speech (Whisper STT) or text input.
 /// 3. Startup fallback (`Skyrim.ini` `sLanguage` / OS locale -> `"en"`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedLanguagePrefs {
+    #[serde(default)]
+    override_code: Option<String>,
+    #[serde(default)]
+    detected_code: Option<String>,
+}
+
 pub struct LanguageTracker {
     inner: Mutex<LanguageInner>,
+    persist_path: Option<std::path::PathBuf>,
 }
 
 impl Default for LanguageTracker {
@@ -256,6 +265,44 @@ impl LanguageTracker {
                 detected_code: None,
                 fallback_code: norm_fallback,
             }),
+            persist_path: None,
+        }
+    }
+
+    /// Creates a `LanguageTracker` backed by a JSON file on disk so detected/overridden
+    /// player language survives sidecar restarts and pre-speech save loads (journal#487).
+    pub fn with_persistence_path(
+        override_code: Option<String>,
+        fallback_code: String,
+        path: std::path::PathBuf,
+    ) -> Self {
+        let mut persisted_override = None;
+        let mut persisted_detected = None;
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(prefs) = serde_json::from_str::<PersistedLanguagePrefs>(&raw)
+        {
+            persisted_override = prefs
+                .override_code
+                .as_deref()
+                .and_then(normalize_language_code);
+            persisted_detected = prefs
+                .detected_code
+                .as_deref()
+                .and_then(normalize_language_code);
+        }
+        let norm_override = override_code
+            .as_deref()
+            .and_then(normalize_language_code)
+            .or(persisted_override);
+        let norm_fallback =
+            normalize_language_code(&fallback_code).unwrap_or_else(|| "en".to_string());
+        Self {
+            inner: Mutex::new(LanguageInner {
+                override_code: norm_override,
+                detected_code: persisted_detected,
+                fallback_code: norm_fallback,
+            }),
+            persist_path: Some(path),
         }
     }
 
@@ -264,7 +311,29 @@ impl LanguageTracker {
             .ok()
             .and_then(|v| normalize_language_code(&v));
         let fallback_code = detect_startup_fallback();
-        Self::new(override_code, fallback_code)
+        let persist_path = std::env::var("SKYRIM_AI_LANGUAGE_FILE")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("data/player_language.json"));
+        Self::with_persistence_path(override_code, fallback_code, persist_path)
+    }
+
+    fn save_locked(&self, st: &LanguageInner) {
+        let Some(ref path) = self.persist_path else {
+            return;
+        };
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let prefs = PersistedLanguagePrefs {
+            override_code: st.override_code.clone(),
+            detected_code: st.detected_code.clone(),
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&prefs) {
+            let _ = std::fs::write(path, json);
+        }
     }
 
     fn snapshot_locked(st: &LanguageInner) -> LanguageState {
@@ -295,6 +364,7 @@ impl LanguageTracker {
     pub fn set_override(&self, raw: Option<&str>) -> LanguageState {
         let mut st = self.inner.lock().unwrap();
         st.override_code = raw.and_then(normalize_language_code);
+        self.save_locked(&st);
         Self::snapshot_locked(&st)
     }
 
@@ -312,6 +382,7 @@ impl LanguageTracker {
         let mut st = self.inner.lock().unwrap();
         let before = Self::snapshot_locked(&st);
         st.detected_code = Some(detected);
+        self.save_locked(&st);
         let after = Self::snapshot_locked(&st);
         if before.effective_code != after.effective_code || before.source != after.source {
             Some(after)
@@ -377,5 +448,24 @@ mod tests {
         assert_eq!(parse_skyrim_ini_language(ini).as_deref(), Some("ru"));
         let ini_en = "[General]\nsLanguage=ENGLISH\n";
         assert_eq!(parse_skyrim_ini_language(ini_en).as_deref(), Some("en"));
+    }
+
+    #[test]
+    fn m24_6_language_tracker_persists_across_restarts() {
+        let tmp = std::env::temp_dir().join(format!(
+            "skyrim_ai_lang_test_{}.json",
+            uuid::Uuid::new_v4().simple()
+        ));
+        {
+            let t1 = LanguageTracker::with_persistence_path(None, "en".into(), tmp.clone());
+            assert_eq!(t1.effective().effective_code, "en");
+            t1.observe_player_input("Привет, курьер! Что за новости?", None);
+            assert_eq!(t1.effective().effective_code, "ru");
+        }
+        // Simulated sidecar restart loads persisted Russian before any new utterance!
+        let t2 = LanguageTracker::with_persistence_path(None, "en".into(), tmp.clone());
+        assert_eq!(t2.effective().effective_code, "ru");
+        assert_eq!(t2.effective().source, LanguageSource::DetectedFromPlayer);
+        let _ = std::fs::remove_file(&tmp);
     }
 }

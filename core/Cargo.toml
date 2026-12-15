@@ -13,6 +13,8 @@ members = [
     "crates/adapter-transport-ws",
     "crates/adapter-dashboard-web",
     "crates/sidecar",
+    "crates/launcher",
+    "crates/installer",
     "crates/mcp-skyrim-dev",
 ]
 

@@ -43,7 +43,13 @@ pub enum EpistemicProvenance {
     /// Direct auditory perception (optionally muffled by a wall -> culprit unseen).
     HeardNearby { muffled_by_wall: bool },
     /// Rumor carried along settlement roads from `origin_location` across `hops`.
-    RumorViaRoad { origin_location: String, hops: u32 },
+    RumorViaRoad {
+        origin_location: String,
+        hops: u32,
+        /// Immediate previous-hop settlement along the road edge (M32-1, journal#625).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_location: Option<EntityId>,
+    },
     /// Word spread through a shared faction network.
     RumorViaFaction { faction_id: String },
     /// Overheard or told during NPC-to-NPC radiant banter.
@@ -70,6 +76,7 @@ impl EpistemicProvenance {
             EpistemicProvenance::RumorViaRoad {
                 origin_location,
                 hops,
+                ..
             } => {
                 let hop_word = if *hops == 1 { "hop" } else { "hops" };
                 format!(
@@ -85,6 +92,37 @@ impl EpistemicProvenance {
             } => format!("overheard from {speaker_name} in {location_id}, {pct}% certainty"),
             EpistemicProvenance::CanonicalKnowledge => "common knowledge".to_string(),
         }
+    }
+
+    /// M27-3 (journal#522): Explicit epistemic tag (`FACT` for direct witnesses vs `RUMOR` for
+    /// propagated hearsay across crimes, jail, quest choices, and world events).
+    pub fn epistemic_tag(&self) -> Option<&'static str> {
+        match self {
+            EpistemicProvenance::SawFirsthand | EpistemicProvenance::HeardNearby { .. } => {
+                Some("FACT")
+            }
+            EpistemicProvenance::RumorViaRoad { .. }
+            | EpistemicProvenance::RumorViaFaction { .. }
+            | EpistemicProvenance::OverheardBanter { .. } => Some("RUMOR"),
+            EpistemicProvenance::CanonicalKnowledge => None,
+        }
+    }
+}
+
+/// Default baseline emotional well-being score (`0..=100`, M27-3 journal#502).
+pub fn default_npc_mood() -> u8 {
+    50
+}
+
+/// Maps a continuous `0..=100` NPC emotional well-being score to a qualitative gradation
+/// (never raw percentages) for MCP `get_emotional_state` and prompt self-awareness (M27-3, #502).
+pub fn describe_mood_qualitative(score: u8) -> &'static str {
+    match score {
+        0..=15 => "deep despair, apathy, and hopelessness",
+        16..=35 => "low spirits, gloom, and heavy-heartedness",
+        36..=65 => "neutral, steady everyday composure",
+        66..=85 => "content, satisfied, and in good spirits",
+        _ => "unrestrained joy and radiant happiness",
     }
 }
 
@@ -172,6 +210,9 @@ pub struct NpcProfile {
     /// Elder Scrolls Birthsign / Standing Stone under which this NPC was born (M10-1, journal#226).
     #[serde(default)]
     pub birthsign: Option<String>,
+    /// Continuous emotional well-being / mood score (`0..=100`, default `50`, M27-3 journal#502).
+    #[serde(default = "default_npc_mood")]
+    pub mood_score: u8,
 }
 
 /// The 13 Elder Scrolls Birthsigns / Standing Stones (M10-1, journal#226).
@@ -495,6 +536,12 @@ pub enum GraphDelta {
         delta: f32,
         reason: String,
         game_time: f64,
+    },
+    /// Per-NPC emotional well-being / mood adjustment (`0..=100` clamped, M27-3 journal#502).
+    AdjustNpcMood {
+        npc_id: EntityId,
+        delta: i16,
+        reason: String,
     },
 }
 

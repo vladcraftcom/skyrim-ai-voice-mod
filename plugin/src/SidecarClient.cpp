@@ -202,6 +202,16 @@ void SidecarClient::SendDialogueStarted(const std::string& npcId, const std::str
     EnqueueJson(oss.str());
 }
 
+void SidecarClient::SendDialogueEnded(const std::string& npcId, double gameTimeHours) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":" << gameTimeHours << ",\"body\":{"
+        << "\"type\":\"dialogue_ended\",\"payload\":{"
+        << "\"npc_id\":" << (npcId.empty() ? "null" : ("\"" + EscapeJson(npcId) + "\"")) << ","
+        << "\"game_time_hours\":" << gameTimeHours << "}}}";
+    EnqueueJson(oss.str());
+}
+
 void SidecarClient::SendLocationEntered(const std::string& locationId, double gameTimeHours) {
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(2)
@@ -291,6 +301,50 @@ void SidecarClient::SendSetLlmModel(const std::string& model) {
     oss << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":0.0,\"body\":{"
         << "\"type\":\"set_llm_model\",\"payload\":{"
         << "\"model\":\"" << EscapeJson(model) << "\"}}}";
+    EnqueueJson(oss.str());
+}
+
+void SidecarClient::SendBranchingChoiceSelected(
+    const std::string& npcId,
+    const std::string& treeId,
+    const std::string& nodeId,
+    const std::string& choiceId,
+    const std::string& questHookId,
+    double gameTimeHours
+) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":" << gameTimeHours << ",\"body\":{"
+        << "\"type\":\"branching_choice_selected\",\"payload\":{"
+        << "\"npc_id\":\"" << EscapeJson(npcId) << "\","
+        << "\"tree_id\":\"" << EscapeJson(treeId) << "\","
+        << "\"node_id\":\"" << EscapeJson(nodeId) << "\","
+        << "\"choice_id\":\"" << EscapeJson(choiceId) << "\",";
+    if (!questHookId.empty()) {
+        oss << "\"quest_hook_id\":\"" << EscapeJson(questHookId) << "\",";
+    }
+    oss << "\"game_time_hours\":" << gameTimeHours << "}}}";
+    EnqueueJson(oss.str());
+}
+
+void SidecarClient::SendPlayerJailEvent(
+    const std::string& kind,
+    const std::string& holdId,
+    int bountyPaid,
+    int daysJailed,
+    double gameTimeHours,
+    const std::vector<std::string>& witnesses
+) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":" << gameTimeHours << ",\"body\":{"
+        << "\"type\":\"player_jail_event\",\"payload\":{"
+        << "\"kind\":\"" << EscapeJson(kind) << "\","
+        << "\"hold_id\":\"" << EscapeJson(holdId) << "\","
+        << "\"bounty_paid\":" << bountyPaid << ","
+        << "\"days_jailed\":" << daysJailed << ","
+        << "\"witnesses\":" << FormatStringArrayJson(witnesses) << ","
+        << "\"game_time_hours\":" << gameTimeHours << "}}}";
     EnqueueJson(oss.str());
 }
 
@@ -419,14 +473,45 @@ void SidecarClient::HandleInboundMessage(const std::string& json) {
             } else {
                 line = "[" + tag + "] " + npc + ": " + summary;
             }
-            if (line.size() > 160) {
-                line = line.substr(0, 157) + "...";
-            }
+            // M24-1 (#453): UTF-8 codepoint-safe truncation so multi-byte Cyrillic/UTF-8 text
+            // is never sliced mid-codepoint (producing garbled glyphs at the end of Skyrim HUD toasts).
+            auto truncateUtf8 = [](const std::string& s, size_t maxCodepoints) -> std::string {
+                size_t cpCount = 0;
+                size_t i = 0;
+                while (i < s.size()) {
+                    unsigned char c = static_cast<unsigned char>(s[i]);
+                    size_t charLen = 1;
+                    if ((c & 0x80) == 0x00) charLen = 1;
+                    else if ((c & 0xE0) == 0xC0) charLen = 2;
+                    else if ((c & 0xF0) == 0xE0) charLen = 3;
+                    else if ((c & 0xF8) == 0xF0) charLen = 4;
+                    if (i + charLen > s.size()) break;
+                    if (cpCount + 1 > maxCodepoints) {
+                        return s.substr(0, i) + "...";
+                    }
+                    i += charLen;
+                    cpCount++;
+                }
+                return s;
+            };
+            line = truncateUtf8(line, 145);
             WriteSidecarLog("[HUD] " + line);
             // M15-1 (journal#308, journal#318, journal#319): High-signal-only native Skyrim top-left HUD.
             // Routine saw/heard/life/rumor events stay in console/log and stream 100% unfiltered to
             // SSE / Companion Android App, never clogging Skyrim's slow native ShowHUDMessage queue.
-            const bool isHighSignalHud = (cat == "death" || cat == "assault" || cat == "crime" ||
+            static std::atomic<int64_t> lastAssaultHudMs{0};
+            bool assaultAllowed = true;
+            if (cat == "assault") {
+                const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                const auto prevMs = lastAssaultHudMs.load();
+                if (nowMs - prevMs < 2500) {
+                    assaultAllowed = false;
+                } else {
+                    lastAssaultHudMs.store(nowMs);
+                }
+            }
+            const bool isHighSignalHud = (cat == "death" || (cat == "assault" && assaultAllowed) || cat == "crime" ||
                 cat == "world" || cat == "consequence" || cat == "courier" ||
                 cat == "worldview" || cat == "ambient" || cat == "relationship" || cat == "memory");
             const std::string hudMsg = isHighSignalHud ? line : "";

@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <string>
 
 /// Executes inbound `GameCommand` JSON payloads pushed from the Rust sidecar
@@ -12,6 +13,18 @@ public:
 
     /// Returns true if `json` matched a command handled by this executor.
     bool DispatchCommandJson(const std::string& json);
+
+    /// Returns true if `formId` is a registered AI-generated courier letter note form (M24-1, #447).
+    bool IsRegisteredCourierNote(uint32_t formId) const;
+
+    /// M24-5 (#463): Called on `TESActivateEvent` to toggle Activate-to-Follow herding for registered quest targets.
+    bool HandleActorActivatedForHerding(uint32_t targetFormId, const std::string& targetName);
+
+    /// M29-1 (#488): Called on `TESActivateEvent` to open native branching dialogue choices for spawned road/quest NPCs.
+    bool HandleActorActivatedForBranchingDialogue(uint32_t targetFormId, const std::string& targetName);
+
+    /// M29-2 (#540): Re-applies universal NPC mortality across currently loaded high-process actors when enabled.
+    void ApplyUniversalMortalityIfEnabled();
 
 private:
     GameCommandExecutor() = default;
@@ -28,6 +41,7 @@ private:
     void ExecuteRequestPlayerConsent(const std::string& json);
     void ExecuteLookAt(const std::string& json);
     void ExecuteShowAiCostMenu(const std::string& json);
+    void ExecuteNpcSpeak(const std::string& json);
     void ExecuteNpcSpeakAmbient(const std::string& json);
     void ExecuteTeleportToLocation(const std::string& json);
     void ExecuteMoveNpcToPlayer(const std::string& json);
@@ -37,4 +51,16 @@ private:
     void ExecuteQueryGameState(const std::string& json);
     void ExecuteSpawnCustomItem(const std::string& json);
     void ExecuteSpawnSkirmish(const std::string& json);
+    void ExecuteBindNativeQuestSlot(const std::string& json);
+    void ExecuteAdvanceNativeQuestSlot(const std::string& json);
+    void ExecuteCompleteNativeQuestSlot(const std::string& json);
+    void ExecuteFailNativeQuestSlot(const std::string& json);
+    void ExecuteGrantSpell(const std::string& json);
+    void ExecuteGrantShout(const std::string& json);
+    void ExecuteGrantSkillXp(const std::string& json);
+    void ExecuteGrantPerkPoints(const std::string& json);
+    void ExecuteSetFollowPlayer(const std::string& json);
+    void ExecuteSpawnBranchingNpc(const std::string& json);
+    void ExecuteSetUniversalMortality(const std::string& json);
+    void ExecuteSetTimescale(const std::string& json);
 };

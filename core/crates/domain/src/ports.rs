@@ -74,6 +74,10 @@ pub struct LlmRequest {
     pub system_directives: String,
     pub available_tools: Vec<ToolDefinition>,
     pub vision_context: Option<String>,
+    /// Prior durable conversation turns (compacted summary + past turns) for this NPC's
+    /// persistent thread (`npc_id -> conversation_id`, M24-2 / journal#466), placed before `user_message`.
+    #[serde(default)]
+    pub history_messages: Vec<LlmMessage>,
     /// Multi-step turn transcript (assistant speech/tool_calls + `role: "tool"` observations)
     /// carried across steps of a single PASM Communication Iteration. Empty on Step 1.
     #[serde(default)]
@@ -84,6 +88,9 @@ pub struct LlmRequest {
     /// Optional pre-composed modular system prompt from `PromptTemplateEngine` (journal#166).
     #[serde(default)]
     pub rendered_system_prompt: Option<String>,
+    /// Durable per-NPC agent conversation ID (`npc_id -> conversation_id`, M24-2 / journal#466).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -195,6 +202,11 @@ pub trait KnowledgeGraphPort: Send + Sync {
 
 /// Domain Policy Port: Calculates rumor propagation waves and read-time NPC visibility/reputation.
 pub trait PropagationPolicyPort: Send + Sync {
+    /// Returns the propagation strategy implemented by this policy (M32-2, journal#625).
+    fn propagation_mode(&self) -> crate::RumorPropagationMode {
+        crate::RumorPropagationMode::RoadHours
+    }
+
     fn compute_new_grants(
         &self,
         world_pack: &WorldPack,

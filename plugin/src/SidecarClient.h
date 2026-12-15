@@ -17,6 +17,7 @@ public:
     void SendNewGame();
     void SendNpcActivated(const std::string& npcId, const std::string& npcName, const std::string& locationId, double gameTimeHours, const std::vector<std::string>& nearbyNpcs = {});
     void SendDialogueStarted(const std::string& npcId, const std::string& npcName, const std::string& locationId, double gameTimeHours, const std::vector<std::string>& nearbyNpcs = {});
+    void SendDialogueEnded(const std::string& npcId, double gameTimeHours);
     void SendGameTimeAdvanced(double gameTimeHours);
     void SendSessionLoad(const std::string& commitId, const std::string& saveName, const std::string& playerName = "");
     void SendLocationEntered(const std::string& locationId, double gameTimeHours);
@@ -38,6 +39,21 @@ public:
 
     std::string GetActiveCommitId() const;
     void SetActiveCommitId(const std::string& commitId);
+    void SendPlayerJailEvent(
+        const std::string& kind,
+        const std::string& holdId,
+        int bountyPaid,
+        int daysJailed,
+        double gameTimeHours,
+        const std::vector<std::string>& witnesses);
+    /// M29-1 (journal#488): Reports a player choice inside an orchestrator-spawned branching NPC dialogue tree.
+    void SendBranchingChoiceSelected(
+        const std::string& npcId,
+        const std::string& treeId,
+        const std::string& nodeId,
+        const std::string& choiceId,
+        const std::string& questHookId,
+        double gameTimeHours);
 
 private:
     SidecarClient() = default;

@@ -125,7 +125,7 @@ pub fn default_global_blocks() -> Vec<PromptTemplateBlock> {
             scope: PromptOverrideScope::Global,
             enabled: true,
             priority: 50,
-            template: "Your known world facts (STRICT ACL — do not mention anything outside this list):\n{{known_facts}}".into(),
+            template: "Your known world facts (STRICT ACL — do not mention anything outside this list; items marked [FACT] you witnessed directly, while items marked [RUMOR] are unverified hearsay you should voice as rumors like 'word is...' / 'ходят слухи...'):\n{{known_facts}}".into(),
         },
         PromptTemplateBlock {
             id: "global_live_perception".into(),
@@ -238,6 +238,16 @@ impl PromptTemplateEngine {
                         })
                     });
 
+                let epistemic_prefix = match best_grant {
+                    Some(g) => match &g.provenance {
+                        Some(p) => match p.epistemic_tag() {
+                            Some(tag) => format!("[{tag}] "),
+                            None => String::new(),
+                        },
+                        None => String::new(),
+                    },
+                    None => String::new(),
+                };
                 let provenance_suffix = match best_grant {
                     Some(g) => match &g.provenance {
                         Some(p) if !matches!(p, crate::EpistemicProvenance::CanonicalKnowledge) => {
@@ -252,7 +262,7 @@ impl PromptTemplateEngine {
                 };
 
                 format!(
-                    "- [{}] {}: {}{}",
+                    "- {epistemic_prefix}[{}] {}: {}{}",
                     format!("{:?}", n.kind).to_lowercase(),
                     n.label,
                     n.summary,
@@ -273,10 +283,14 @@ impl PromptTemplateEngine {
         } else {
             format!("\nBirthsign: {birthsign_val}")
         };
+        let emotional_state = crate::describe_mood_qualitative(npc.mood_score);
         let speech_style_line = if npc.speech_style.trim().is_empty() {
-            String::new()
+            format!("Emotional State: {emotional_state}")
         } else {
-            format!("Speech Style: {}", npc.speech_style.trim())
+            format!(
+                "Speech Style: {} | Emotional State: {emotional_state}",
+                npc.speech_style.trim()
+            )
         };
         let motivations = npc.motivations.join("; ");
         let live_line = live_perception_summary.unwrap_or("").trim().to_string();
@@ -372,6 +386,7 @@ mod tests {
             quest_archetypes: vec![],
             is_dead: false,
             birthsign: Some("The Warrior".into()),
+            mood_score: 50,
         };
         let knowledge = SubgraphView {
             commit_id: "c1".into(),
@@ -457,7 +472,8 @@ mod tests {
         assert_eq!(
             EpistemicProvenance::RumorViaRoad {
                 origin_location: "whiterun".into(),
-                hops: 2
+                hops: 2,
+                from_location: None,
             }
             .describe_for_prompt(0.76),
             "rumor from whiterun, 2 hops, 76% certainty"
@@ -504,6 +520,7 @@ mod tests {
             quest_archetypes: vec![],
             is_dead: false,
             birthsign: None,
+            mood_score: 50,
         };
         let knowledge = SubgraphView {
             commit_id: "c_prov".into(),
@@ -572,6 +589,7 @@ mod tests {
                     provenance: Some(EpistemicProvenance::RumorViaRoad {
                         origin_location: "whiterun".into(),
                         hops: 2,
+                        from_location: None,
                     }),
                 },
                 AclGrant {
@@ -608,5 +626,120 @@ mod tests {
                 .contains("[rumor from whiterun, 2 hops, 76% certainty]")
         );
         assert!(!rendered.full_text.contains("[common knowledge]"));
+    }
+
+    #[test]
+    fn m27_3_mood_gradations_and_fact_vs_rumor_prompt_tags() {
+        use crate::{
+            describe_mood_qualitative, AclGrant, AclScope, EpistemicProvenance, GraphNode,
+            NodeKind,
+        };
+        assert!(describe_mood_qualitative(5).contains("despair"));
+        assert!(describe_mood_qualitative(25).contains("low spirits"));
+        assert!(describe_mood_qualitative(50).contains("neutral"));
+        assert!(describe_mood_qualitative(75).contains("content"));
+        assert!(describe_mood_qualitative(95).contains("joy"));
+
+        assert_eq!(EpistemicProvenance::SawFirsthand.epistemic_tag(), Some("FACT"));
+        assert_eq!(
+            EpistemicProvenance::HeardNearby { muffled_by_wall: true }.epistemic_tag(),
+            Some("FACT")
+        );
+        assert_eq!(
+            EpistemicProvenance::RumorViaRoad {
+                origin_location: "whiterun".into(),
+                hops: 1,
+                from_location: None,
+            }
+            .epistemic_tag(),
+            Some("RUMOR")
+        );
+        assert_eq!(EpistemicProvenance::CanonicalKnowledge.epistemic_tag(), None);
+
+        let engine = PromptTemplateEngine::default();
+        let npc = NpcProfile {
+            id: "faendal".into(),
+            name: "Faendal".into(),
+            race: "Wood Elf".into(),
+            gender: "Male".into(),
+            current_location: "riverwood".into(),
+            factions: vec![],
+            traits: vec!["hunter".into()],
+            base_lore: "Wood Elf archer.".into(),
+            player_relationship: 25.0,
+            capabilities: vec![],
+            voice_profile: None,
+            backstory: String::new(),
+            motivations: vec![],
+            values_and_taboos: vec![],
+            speech_style: "Reserved".into(),
+            social_links: vec![],
+            knowledge_boundaries: vec![],
+            quest_archetypes: vec![],
+            is_dead: false,
+            birthsign: None,
+            mood_score: 78,
+        };
+        let scene = SceneContext {
+            location_id: "riverwood".into(),
+            game_time_hours: 12.0,
+            weather: None,
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec![],
+            nearby_items: vec![],
+        };
+        let knowledge = SubgraphView {
+            commit_id: "c1".into(),
+            viewed_as_npc: Some("faendal".into()),
+            npc_profile: Some(npc.clone()),
+            nodes: vec![
+                GraphNode {
+                    id: "ev_witnessed".into(),
+                    kind: NodeKind::Event,
+                    label: "A Lovely Letter".into(),
+                    summary: "Player delivered Faendal's letter to Camilla.".into(),
+                    game_time: 10.0,
+                    metadata: Default::default(),
+                },
+                GraphNode {
+                    id: "ev_rumor".into(),
+                    kind: NodeKind::Event,
+                    label: "Whiterun Jailbreak".into(),
+                    summary: "Someone broke out of Dragonsreach dungeon.".into(),
+                    game_time: 11.0,
+                    metadata: Default::default(),
+                },
+            ],
+            edges: vec![],
+            grants: vec![
+                AclGrant {
+                    node_id: "ev_witnessed".into(),
+                    scope: AclScope::Npc("faendal".into()),
+                    known_since_game_time: 10.0,
+                    certainty: 1.0,
+                    distortion_note: None,
+                    provenance: Some(EpistemicProvenance::SawFirsthand),
+                },
+                AclGrant {
+                    node_id: "ev_rumor".into(),
+                    scope: AclScope::Location("riverwood".into()),
+                    known_since_game_time: 11.0,
+                    certainty: 0.7,
+                    distortion_note: None,
+                    provenance: Some(EpistemicProvenance::RumorViaRoad {
+                        origin_location: "whiterun".into(),
+                        hops: 1,
+                        from_location: None,
+                    }),
+                },
+            ],
+            reputation: None,
+        };
+        let rendered = engine.compose(&npc, &knowledge, &scene, "", None);
+        assert!(rendered.full_text.contains("content, satisfied"), "qualitative mood must appear in prompt");
+        assert!(!rendered.full_text.contains("78%"), "raw mood percentage must NOT appear");
+        assert!(rendered.full_text.contains("- [FACT] [event] A Lovely Letter"));
+        assert!(rendered.full_text.contains("- [RUMOR] [event] Whiterun Jailbreak"));
     }
 }

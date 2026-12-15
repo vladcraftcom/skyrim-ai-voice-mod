@@ -34,6 +34,12 @@ pub enum GameEvent {
         npc_name: String,
         scene: SceneContext,
     },
+    DialogueEnded {
+        #[serde(default)]
+        npc_id: Option<EntityId>,
+        #[serde(default)]
+        game_time_hours: f64,
+    },
     NpcActivated {
         npc_id: EntityId,
         npc_name: String,
@@ -176,6 +182,101 @@ pub enum GameEvent {
         location_id: EntityId,
         game_time_hours: f64,
     },
+    /// M24-4 / M24-5 (#463): An escorted/herded actor (e.g. lost goat/sheep/NPC) arrived at destination.
+    ActorArrivedAtLocation {
+        actor_id: EntityId,
+        actor_name: String,
+        location_id: EntityId,
+        game_time_hours: f64,
+    },
+    /// M27-3 (journal#502, #522): Records HOW the player resolved a quest branch (vanilla or AI)
+    /// and applies scoped mood/opinion deltas + `[FACT]` KG grants ONLY to directly involved NPCs.
+    QuestChoiceRecorded {
+        quest_id: String,
+        branch_id: String,
+        summary: String,
+        involved_npcs: Vec<QuestChoiceParticipantImpact>,
+        location_id: EntityId,
+        game_time_hours: f64,
+    },
+    /// M27-4 (journal#521, #522): Tracks player imprisonment, honest sentence completion,
+    /// bounty fine payment, and jailbreak scoped to a specific Hold.
+    PlayerJailEvent {
+        kind: JailEventKind,
+        hold_id: EntityId,
+        #[serde(default)]
+        bounty_paid: i32,
+        #[serde(default)]
+        days_jailed: i32,
+        #[serde(default)]
+        witnesses: Vec<EntityId>,
+        game_time_hours: f64,
+    },
+    /// M29-1 (journal#488): Player selected a reply option inside a pre-authored native
+    /// branching dialogue tree attached to an orchestrator-spawned road/quest NPC.
+    BranchingChoiceSelected {
+        npc_id: EntityId,
+        tree_id: String,
+        node_id: String,
+        choice_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quest_hook_id: Option<String>,
+        game_time_hours: f64,
+    },
+}
+
+/// Pre-authored selectable player reply inside a branching dialogue node (M29-1, journal#488).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DialogueBranchChoice {
+    pub choice_id: String,
+    pub player_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quest_hook_id: Option<String>,
+    #[serde(default)]
+    pub mood_delta: i8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rumor_node_id: Option<String>,
+}
+
+/// Single speaker turn + selectable player choices inside a branching dialogue tree (M29-1, #488).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DialogueBranchNode {
+    pub node_id: String,
+    pub speaker_text: String,
+    #[serde(default)]
+    pub choices: Vec<DialogueBranchChoice>,
+}
+
+/// Complete pre-authored native branching dialogue tree attached to an orchestrator-spawned NPC (M29-1, #488).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BranchingDialogueTree {
+    pub tree_id: String,
+    pub greeting: String,
+    pub root_node_id: String,
+    pub nodes: Vec<DialogueBranchNode>,
+}
+
+/// Kind of hold-scoped player jail/bounty resolution event (M27-4, journal#521).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JailEventKind {
+    Jailed,
+    ServedTime,
+    Escaped,
+    FinePaid,
+}
+
+/// Per-participant mood & opinion impact for `GameEvent::QuestChoiceRecorded` (M27-3, #502).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuestChoiceParticipantImpact {
+    pub npc_id: EntityId,
+    pub mood_delta: i16,
+    #[serde(default)]
+    pub relationship_delta: f32,
+    #[serde(default)]
+    pub personal_note: String,
 }
 
 fn default_one_i32() -> i32 {
@@ -350,6 +451,12 @@ pub enum GameCommand {
         request_id: String,
         enabled: bool,
     },
+    /// Autonomous Dev Router: sets Skyrim's in-game `TimeScale` (`set timescale to N`) for
+    /// accelerated multi-day rumor cron testing (M32-2, journal#626).
+    SetTimescale {
+        request_id: String,
+        timescale: f32,
+    },
     /// Autonomous Dev Router: programmatically sets player weapon-drawn and sneaking states (M14-1, journal#300).
     SetPlayerState {
         request_id: String,
@@ -411,6 +518,113 @@ pub enum GameCommand {
         #[serde(default)]
         summary: String,
     },
+    /// M24-4 / M24-5 (#462, #463): Teaches the player an existing vanilla Skyrim spell (`AddSpell`).
+    GrantSpell {
+        request_id: String,
+        spell_form_id: String,
+        spell_name: String,
+        #[serde(default)]
+        reason: String,
+    },
+    /// M24-4 / M24-5 (#462, #463): Unlocks an existing vanilla Dragon Shout / Words of Power.
+    GrantShout {
+        request_id: String,
+        shout_form_id: String,
+        shout_name: String,
+        #[serde(default = "default_one_u8")]
+        unlock_words: u8,
+        #[serde(default)]
+        reason: String,
+    },
+    /// M24-4 / M24-5 (#462): Grants targeted skill XP (`AdvanceSkill`) in a vanilla Skyrim skill.
+    GrantSkillXp {
+        request_id: String,
+        skill_name: String,
+        xp_amount: f32,
+        #[serde(default)]
+        reason: String,
+    },
+    /// M24-4 / M24-5 (#462): Grants perk point(s) to the player.
+    GrantPerkPoints {
+        request_id: String,
+        #[serde(default = "default_spawn_count")]
+        count: u32,
+        #[serde(default)]
+        reason: String,
+    },
+    /// M24-4 / M24-5 (#463): Toggles follow/herding AI on a quest target (with optional Activate-to-Follow).
+    SetFollowPlayer {
+        request_id: String,
+        actor_id: String,
+        actor_name: String,
+        #[serde(default = "default_spatial_3d")]
+        enable: bool,
+        #[serde(default)]
+        destination_location_id: Option<String>,
+        #[serde(default = "default_spatial_3d")]
+        activate_to_follow: bool,
+    },
+    /// M24-4 / M24-5 (#460): Binds an AI quest into one of the 16 native `SkyrimAIVoiceMod.esp` QUST slots.
+    BindNativeQuestSlot {
+        request_id: String,
+        quest_id: String,
+        slot_index: u8,
+        title: String,
+        summary: String,
+        objective_text: String,
+        target_location_id: String,
+    },
+    /// M24-4 / M24-5 (#460): Advances a bound native quest slot to a new stage & objective text.
+    AdvanceNativeQuestSlot {
+        request_id: String,
+        quest_id: String,
+        slot_index: u8,
+        stage_index: u16,
+        objective_text: String,
+    },
+    /// M24-4 / M24-5 (#460): Marks a bound native quest slot completed and frees it cleanly.
+    CompleteNativeQuestSlot {
+        request_id: String,
+        quest_id: String,
+        slot_index: u8,
+        summary: String,
+    },
+    /// M24-4 / M24-5 (#460): Marks a bound native quest slot failed and frees it cleanly.
+    FailNativeQuestSlot {
+        request_id: String,
+        quest_id: String,
+        slot_index: u8,
+        reason: String,
+    },
+    /// M29-1 (journal#488): Spawns a road/ambient or quest NPC naturally out of the player's
+    /// line of sight with a pre-authored native branching dialogue tree & KG-scoped knowledge.
+    SpawnBranchingNpc {
+        request_id: String,
+        npc_name: String,
+        base_form_id: String,
+        archetype_id: String,
+        role_label: String,
+        location_id: String,
+        #[serde(default = "default_out_of_sight_distance")]
+        out_of_sight_distance_m: f32,
+        dialogue_tree: BranchingDialogueTree,
+        #[serde(default)]
+        kg_knowledge_ids: Vec<String>,
+    },
+    /// M29-2 (journal#540): Toggles Morrowind/Fallout-style universal NPC mortality in SKSE
+    /// (clears `kEssential`/`kProtected` on loaded NPCs when enabled; restores when disabled).
+    SetUniversalMortality {
+        request_id: String,
+        enabled: bool,
+    },
+}
+
+fn default_out_of_sight_distance() -> f32 {
+    32.0
+}
+
+fn default_one_u8() -> u8 {
+    1
 }
 
 fn default_skirmish_count() -> u32 {

@@ -25,7 +25,7 @@ use domain::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, Notify};
 use uuid::Uuid;
@@ -272,6 +272,114 @@ impl Default for AiLifeLoopState {
 }
 
 /// Shared runtime state connecting WebSocket IPC, Dashboard API, and Domain Core.
+/// Configurable cadence presets for WorldSim ticker, ConsequenceDirector, and Courier delivery (M24-3, #459).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SimCadencePreset {
+    Extreme,
+    Normal,
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimCadenceConfig {
+    pub preset: SimCadencePreset,
+    pub world_tick_interval_secs: u64,
+    pub courier_cooldown_secs: u64,
+    pub director_cooldown_secs: u64,
+    /// M26-3 (#528, #503): 5x-10x longer cooldown before the SAME arc can advance again.
+    #[serde(default = "default_per_arc_cooldown")]
+    pub per_arc_cooldown_secs: u64,
+    /// M26-3 (#528, #506): Max distinct-arc letters batched per courier visit (default 3).
+    #[serde(default = "default_courier_batch_size")]
+    pub courier_batch_size: usize,
+    /// M26-3 (#528, #506): Target interval between batched courier visits (default 60s).
+    #[serde(default = "default_courier_batch_interval")]
+    pub courier_batch_interval_secs: u64,
+}
+
+fn default_per_arc_cooldown() -> u64 {
+    180
+}
+fn default_courier_batch_size() -> usize {
+    3
+}
+fn default_courier_batch_interval() -> u64 {
+    60
+}
+
+impl SimCadenceConfig {
+    pub fn extreme() -> Self {
+        Self {
+            preset: SimCadencePreset::Extreme,
+            world_tick_interval_secs: 5,
+            courier_cooldown_secs: 40,
+            director_cooldown_secs: 40,
+            per_arc_cooldown_secs: 180,
+            courier_batch_size: 3,
+            courier_batch_interval_secs: 60,
+        }
+    }
+
+    pub fn normal() -> Self {
+        Self {
+            preset: SimCadencePreset::Normal,
+            world_tick_interval_secs: 15,
+            courier_cooldown_secs: 300,
+            director_cooldown_secs: 120,
+            per_arc_cooldown_secs: 900,
+            courier_batch_size: 2,
+            courier_batch_interval_secs: 300,
+        }
+    }
+}
+
+impl Default for SimCadenceConfig {
+    fn default() -> Self {
+        // Default 0s courier cooldown in unit tests; live sidecar calls `apply_sim_cadence_preset(Extreme)`.
+        Self {
+            preset: SimCadencePreset::Extreme,
+            world_tick_interval_secs: 5,
+            courier_cooldown_secs: 0,
+            director_cooldown_secs: 45,
+            per_arc_cooldown_secs: 180,
+            courier_batch_size: 3,
+            courier_batch_interval_secs: 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimCadenceUpdateRequest {
+    #[serde(default)]
+    pub preset: Option<SimCadencePreset>,
+    #[serde(default)]
+    pub world_tick_interval_secs: Option<u64>,
+    #[serde(default)]
+    pub courier_cooldown_secs: Option<u64>,
+    #[serde(default)]
+    pub director_cooldown_secs: Option<u64>,
+    #[serde(default)]
+    pub per_arc_cooldown_secs: Option<u64>,
+    #[serde(default)]
+    pub courier_batch_size: Option<usize>,
+    #[serde(default)]
+    pub courier_batch_interval_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimCadenceStatus {
+    pub preset: SimCadencePreset,
+    pub world_tick_interval_secs: u64,
+    pub courier_cooldown_secs: u64,
+    pub director_cooldown_secs: u64,
+    pub per_arc_cooldown_secs: u64,
+    pub courier_batch_size: usize,
+    pub courier_batch_interval_secs: u64,
+    pub pending_courier_count: usize,
+    pub courier_seconds_until_next: u64,
+}
+
 pub struct SidecarRuntime {
     pub world_pack: Arc<WorldPack>,
     pub kg: Arc<dyn KnowledgeGraphPort>,
@@ -295,6 +403,10 @@ pub struct SidecarRuntime {
     world_loop_meta: Mutex<OfflineWorldLoopMeta>,
     ai_life: Mutex<AiLifeLoopState>,
     world_sim: Mutex<world_sim::WorldSimEngine>,
+    /// M27-1 (#512): Tamriel-wide 9-province macro geopolitics engine (invisible shadow arcs).
+    geopolitics: Mutex<world_sim::TamrielGeopoliticsEngine>,
+    pub sim_cadence: Arc<Mutex<SimCadenceConfig>>,
+    pub courier_gate: Arc<Mutex<director_adapters::CourierGateState>>,
     pub consequence_director: Arc<consequence_engine::ConsequenceDirector>,
     pub archetypes: Arc<scenario_router::SkyrimArchetypeRegistry>,
     pub pending_scenarios: Arc<scenario_router::PendingScenarioQueue>,
@@ -305,6 +417,257 @@ pub struct SidecarRuntime {
     active_player_name: Arc<Mutex<Option<String>>>,
     game_stream_adapter: Arc<director_adapters::SkyrimGameStreamAdapter>,
     pub debug_gate: Arc<DebugGateState>,
+    npc_llm_info: Mutex<LlmEndpointInfo>,
+    director_llm_info: Mutex<LlmEndpointInfo>,
+    /// M26-1 (journal#526): Bidirectional live Actor RefID <-> canonical world_pack BaseID alias maps.
+    npc_ref_to_canonical: Mutex<std::collections::HashMap<String, String>>,
+    npc_canonical_to_ref: Mutex<std::collections::HashMap<String, String>>,
+    /// M28-1 (journal#565): Shared Android Companion Google TTS bridge (job stream + WAV upload).
+    pub tts_bridge: Arc<adapter_tts::AndroidTtsBridge>,
+    /// M28-2 (journal#566): Active Skyrim NPC dialogue session for the Mobile Companion Telegram-style chat tab.
+    active_dialogue: Mutex<Option<ActiveDialogueSession>>,
+    /// M34-1 (journal#644): Persistent per-NPC mobile chat transcript cache (hydrated from `NpcConversationStore`).
+    dialogue_histories: Mutex<std::collections::HashMap<String, Vec<ChatBubble>>>,
+    /// M35-3 (journal#647): Shared Public / Crowd Channel transcript when player shouts/speaks to nearby NPCs.
+    public_chat_messages: Mutex<Vec<ChatBubble>>,
+    /// M29-1 (journal#488): Active orchestrator-spawned NPCs with pre-authored branching dialogue trees.
+    branching_npcs: Mutex<std::collections::HashMap<String, ActiveBranchingNpc>>,
+    /// M29-2 (journal#540): Optional Morrowind/Fallout-style universal NPC mortality toggle.
+    universal_mortality: std::sync::atomic::AtomicBool,
+    /// M31-1 (journal#615): Real-time KG Read/Write/Create activity bus for live map pulses.
+    kg_activity_bus: Arc<KgActivityBus>,
+    /// M32-2 (journal#625): Active rumor propagation strategy (`DailyCron` default vs legacy `RoadHours`).
+    rumor_propagation_mode: domain::RumorPropagationMode,
+    /// M32-2 (journal#625): Last in-game day index processed by the daily rumor cron (`-1` = uninitialized).
+    last_rumor_cron_day: AtomicI64,
+    /// M35-4 (journal#652, #659): Arc key -> (slot_index, current_stage, quest_id, last_opened_title) for native Skyrim quests bound on reading courier letters.
+    courier_quest_slots: Mutex<std::collections::HashMap<String, (u32, u32, String, String)>>,
+}
+
+/// Summary of one daily in-game rumor cron execution (M32-2 / journal#625).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DailyRumorCronTick {
+    pub day_index: i64,
+    pub game_time_hours: f64,
+    pub new_grants_count: usize,
+    pub reached_locations: Vec<String>,
+    pub road_hops: Vec<(String, String)>,
+}
+
+/// Thread-safe broadcast bus + bounded ring buffer of live Knowledge Graph activity pulses
+/// (M31-1 / journal#615). Implements [`domain::KgActivitySink`] so [`domain::ObservingKnowledgeGraph`]
+/// can push `Read` / `Write` / `Create` events directly into `SidecarRuntime` & SSE.
+pub struct KgActivityBus {
+    tx: broadcast::Sender<domain::KgActivityEvent>,
+    recent: Mutex<std::collections::VecDeque<domain::KgActivityEvent>>,
+    max_recent: usize,
+}
+
+impl KgActivityBus {
+    pub fn new() -> Self {
+        let (tx, _) = broadcast::channel(256);
+        Self {
+            tx,
+            recent: Mutex::new(std::collections::VecDeque::with_capacity(64)),
+            max_recent: 60,
+        }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<domain::KgActivityEvent> {
+        self.tx.subscribe()
+    }
+
+    pub fn recent(&self) -> Vec<domain::KgActivityEvent> {
+        self.recent.lock().unwrap().iter().cloned().collect()
+    }
+
+    pub fn emit(&self, event: domain::KgActivityEvent) {
+        {
+            let mut guard = self.recent.lock().unwrap();
+            if guard.len() >= self.max_recent {
+                guard.pop_front();
+            }
+            guard.push_back(event.clone());
+        }
+        let _ = self.tx.send(event);
+    }
+}
+
+impl Default for KgActivityBus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl domain::KgActivitySink for KgActivityBus {
+    fn on_activity(&self, event: domain::KgActivityEvent) {
+        self.emit(event);
+    }
+}
+
+#[cfg(test)]
+mod m31_1_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn m31_1_kg_activity_bus_observes_read_write_create_and_emits_callback() {
+        let wp_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../worlds/skyrim/world_pack.json");
+        let wp: WorldPack =
+            serde_json::from_str(&std::fs::read_to_string(wp_path).unwrap()).unwrap();
+        let wp = Arc::new(wp);
+        let raw_kg: Arc<dyn KnowledgeGraphPort> = Arc::new(
+            adapter_kg_sqlite::SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone()),
+        );
+        let bus = Arc::new(KgActivityBus::new());
+        let debug_cb: Arc<dyn DebugCallbackPort> = Arc::new(EnvHttpDebugCallback::from_env());
+        let kg: Arc<dyn KnowledgeGraphPort> = Arc::new(
+            domain::ObservingKnowledgeGraph::new(raw_kg, bus.clone())
+                .with_debug_callback(debug_cb.clone()),
+        );
+        let root = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+
+        let mut rx = bus.subscribe();
+        let c1 = kg
+            .append_commit(
+                &root,
+                12.0,
+                "M31-1 Dragon Slain + Rumor Grant".into(),
+                None,
+                vec![
+                    domain::GraphDelta::RecordWorldEvent(domain::WorldEvent {
+                        id: "ev_m31_1_dragon".into(),
+                        event_kind: "dragon_slain".into(),
+                        actor_id: "player".into(),
+                        location_id: "whiterun".into(),
+                        game_time: 12.0,
+                        summary: "Dragon slain outside Whiterun".into(),
+                        significance: 1.0,
+                        witnesses: vec!["0x0001A677".into()],
+                        involved_factions: vec![],
+                        propagation_radius: domain::PropagationRadius::Unbounded,
+                        perception_channel: domain::PerceptionChannel::Sight,
+                        perception_radius_meters: 40.0,
+                        reputation_delta: 35.0,
+                    }),
+                    domain::GraphDelta::GrantAcl(domain::AclGrant {
+                        node_id: "ev_m31_1_dragon".into(),
+                        scope: domain::AclScope::Location("riverwood".into()),
+                        known_since_game_time: 14.0,
+                        certainty: 0.88,
+                        distortion_note: None,
+                        provenance: Some(domain::EpistemicProvenance::RumorViaRoad {
+                            hops: 1,
+                            origin_location: "whiterun".into(),
+                            from_location: None,
+                        }),
+                    }),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let _ = kg
+            .query_for_npc(&c1, &"0x0002BF9E".into(), 15.0)
+            .await
+            .unwrap();
+
+        let ev_create = rx.try_recv().unwrap();
+        let ev_write = rx.try_recv().unwrap();
+        let ev_read = rx.try_recv().unwrap();
+        assert_eq!(ev_create.op, domain::KgActivityOp::Create);
+        assert_eq!(ev_write.op, domain::KgActivityOp::Write);
+        assert_eq!(ev_read.op, domain::KgActivityOp::Read);
+        assert_eq!(bus.recent().len(), 3);
+    }
+}
+
+/// Active orchestrator-spawned NPC with a pre-authored branching dialogue tree (M29-1, journal#488).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActiveBranchingNpc {
+    pub tree_id: String,
+    pub npc_name: String,
+    pub archetype_id: String,
+    pub base_form_id: String,
+    pub role_label: String,
+    pub location_id: String,
+    pub out_of_sight_distance_m: f32,
+    pub kg_knowledge_ids: Vec<String>,
+    pub dialogue_tree: domain::BranchingDialogueTree,
+    pub current_node_id: String,
+}
+
+/// Result of selecting a choice inside an active branching dialogue tree (M29-1, journal#488).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BranchingChoiceResult {
+    pub tree_id: String,
+    pub npc_name: String,
+    pub selected_node_id: String,
+    pub selected_choice_id: String,
+    pub next_node_id: Option<String>,
+    pub next_speaker_text: Option<String>,
+    pub next_choices: Vec<domain::DialogueBranchChoice>,
+    pub quest_hook_id: Option<String>,
+    pub rumor_node_id: Option<String>,
+    pub mood_delta: i8,
+    pub finished: bool,
+}
+
+/// Single chat bubble in the Mobile Companion Telegram-style NPC dialogue tab (M28-2 / journal#525).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatBubble {
+    pub id: String,
+    /// `"player"` or `"npc"`.
+    pub sender: String,
+    pub sender_name: String,
+    pub text: String,
+    /// `"speech"`, `"text"`, `"interact"`, or `"npc_reply"`.
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_path: Option<String>,
+    pub timestamp_utc: String,
+    pub game_time_hours: f64,
+}
+
+/// Currently active (or most recently opened) Skyrim NPC dialogue session synced to Mobile Companion (M28-2).
+/// Public / Crowd Channel snapshot returned alongside `GET /api/dialogue/active` (M35-3 / journal#647).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublicChannelSnapshot {
+    pub location_id: String,
+    pub nearby_count: usize,
+    pub nearby_names: Vec<String>,
+    pub messages: Vec<ChatBubble>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActiveDialogueSession {
+    pub npc_id: String,
+    pub npc_name: String,
+    pub location_id: String,
+    pub opened_at_game_time: f64,
+    pub active: bool,
+    pub messages: Vec<ChatBubble>,
+}
+
+/// Active LLM endpoint metadata exposed by `/api/dev/status` for the Desktop Launcher & Dashboard (M25-1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmEndpointInfo {
+    pub provider: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+}
+
+impl Default for LlmEndpointInfo {
+    fn default() -> Self {
+        Self {
+            provider: "mock".into(),
+            model: "mock".into(),
+            base_url: None,
+        }
+    }
 }
 
 impl SidecarRuntime {
@@ -330,6 +693,26 @@ impl SidecarRuntime {
         debug_cb: Arc<dyn DebugCallbackPort>,
         session_audit: Arc<dyn SessionAuditPort>,
     ) -> Self {
+        Self::new_with_audit_and_director_llm(
+            world_pack,
+            kg,
+            orchestrator,
+            debug_cb,
+            session_audit,
+            None,
+        )
+    }
+
+    /// M25-1 (journal#491): Constructs `SidecarRuntime` with an optional independent `LLMPort`
+    /// for `ConsequenceDirector` (falling back to `orchestrator.llm()` when `None`).
+    pub fn new_with_audit_and_director_llm(
+        world_pack: Arc<WorldPack>,
+        kg: Arc<dyn KnowledgeGraphPort>,
+        orchestrator: Arc<AgentOrchestrator>,
+        debug_cb: Arc<dyn DebugCallbackPort>,
+        session_audit: Arc<dyn SessionAuditPort>,
+        director_llm: Option<Arc<dyn domain::LLMPort>>,
+    ) -> Self {
         let (events_tx, _) = broadcast::channel(256);
         let (outbound_cmd_tx, _) = broadcast::channel(128);
         let (ack_tx, _) = broadcast::channel(128);
@@ -351,6 +734,9 @@ impl SidecarRuntime {
             active_player_name: Arc::clone(&active_player_name),
             player_quest_history: Arc::clone(&player_quest_history),
         });
+        let courier_gate = Arc::new(Mutex::new(director_adapters::CourierGateState::default()));
+        let sim_cadence = Arc::new(Mutex::new(SimCadenceConfig::default()));
+        let language_tracker = orchestrator.language_tracker();
         let game_stream_adapter = Arc::new(director_adapters::SkyrimGameStreamAdapter {
             outbound_cmd_tx: outbound_cmd_tx.clone(),
             events_tx: events_tx.clone(),
@@ -360,12 +746,14 @@ impl SidecarRuntime {
             pending_scenarios: Arc::clone(&pending_scenarios),
             quest_lifecycle: Arc::clone(&quest_lifecycle),
             session_audit: Arc::clone(&session_audit),
+            courier_gate: Arc::clone(&courier_gate),
+            language_tracker: Arc::clone(&language_tracker),
         });
-        let language_tracker = orchestrator.language_tracker();
         let llm_adapter = Arc::new(director_adapters::SkyrimLlmDirectorAdapter {
-            llm: orchestrator.llm(),
+            llm: director_llm.unwrap_or_else(|| orchestrator.llm()),
             archetypes: Arc::clone(&archetypes),
             language_tracker: Arc::clone(&language_tracker),
+            debug_cb: Arc::clone(&debug_cb),
         });
         let telemetry_adapter = Arc::new(director_adapters::SkyrimTelemetryAdapter {
             debug_cb: Arc::clone(&debug_cb),
@@ -379,11 +767,12 @@ impl SidecarRuntime {
             telemetry_adapter,
             consequence_engine::ConsequencePolicy::default(),
         ));
+        let rumor_propagation_mode = orchestrator.rumor_propagation_mode();
         Self {
             world_pack,
             kg,
             orchestrator,
-            debug_cb,
+            debug_cb: Arc::clone(&debug_cb),
             journal,
             events_tx,
             outbound_cmd_tx,
@@ -404,6 +793,9 @@ impl SidecarRuntime {
             world_sim: Mutex::new(world_sim::WorldSimEngine::with_wall_clock_seed(
                 world_sim_catalog,
             )),
+            geopolitics: Mutex::new(world_sim::TamrielGeopoliticsEngine::new(0)),
+            sim_cadence,
+            courier_gate,
             consequence_director,
             archetypes,
             pending_scenarios,
@@ -414,7 +806,463 @@ impl SidecarRuntime {
             active_player_name,
             game_stream_adapter,
             debug_gate: Arc::new(DebugGateState::new(debug_token, step_debug)),
+            npc_llm_info: Mutex::new(LlmEndpointInfo::default()),
+            director_llm_info: Mutex::new(LlmEndpointInfo::default()),
+            npc_ref_to_canonical: Mutex::new(std::collections::HashMap::new()),
+            npc_canonical_to_ref: Mutex::new(std::collections::HashMap::new()),
+            tts_bridge: Arc::new(adapter_tts::AndroidTtsBridge::from_env(debug_cb)),
+            active_dialogue: Mutex::new(None),
+            dialogue_histories: Mutex::new(std::collections::HashMap::new()),
+            public_chat_messages: Mutex::new(Vec::new()),
+            branching_npcs: Mutex::new(std::collections::HashMap::new()),
+            universal_mortality: std::sync::atomic::AtomicBool::new(
+                std::env::var("SKYRIM_AI_UNIVERSAL_MORTALITY")
+                    .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+                    .unwrap_or(false),
+            ),
+            kg_activity_bus: Arc::new(KgActivityBus::new()),
+            rumor_propagation_mode,
+            last_rumor_cron_day: AtomicI64::new(-1),
+            courier_quest_slots: Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    /// M32-2 (journal#625): Configures the active rumor propagation mode (`DailyCron` default).
+    pub fn with_rumor_propagation_mode(mut self, mode: domain::RumorPropagationMode) -> Self {
+        self.rumor_propagation_mode = mode;
+        self
+    }
+
+    /// M32-2 (journal#625): Returns the active rumor propagation mode.
+    pub fn rumor_propagation_mode(&self) -> domain::RumorPropagationMode {
+        self.rumor_propagation_mode
+    }
+
+    /// M32-2 (journal#625): Executes the Daily In-Game Rumor Cron sequentially for every newly
+    /// crossed 24h in-game day boundary (`1 graph edge = 1 in-game day`), emitting
+    /// `rumor:daily_cron_tick` and streaming city-to-city road-edge `WRITE` pulses to the map.
+    pub async fn run_daily_rumor_cron_if_needed(
+        &self,
+        new_game_time_hours: f64,
+    ) -> DomainResult<Vec<DailyRumorCronTick>> {
+        let mut head = self.ensure_head(new_game_time_hours).await?;
+        let new_day = domain::game_day_index(new_game_time_hours);
+
+        if self.rumor_propagation_mode == domain::RumorPropagationMode::RoadHours {
+            let (next, grants) = self
+                .orchestrator
+                .advance_time_and_propagate(&head, new_game_time_hours)
+                .await?;
+            if !grants.is_empty() {
+                self.record_journal(
+                    Some(next),
+                    "rumor_propagated",
+                    format!(
+                        "Time t={new_game_time_hours:.1}h: {} new rumor ACL grants",
+                        grants.len()
+                    ),
+                    serde_json::to_value(&grants).unwrap_or_default(),
+                );
+            }
+            return Ok(Vec::new());
+        }
+
+        let prev_day = self.last_rumor_cron_day.load(Ordering::SeqCst);
+        if prev_day < 0 {
+            self.last_rumor_cron_day.store(new_day, Ordering::SeqCst);
+            let (next, grants) = self
+                .orchestrator
+                .advance_time_and_propagate(&head, new_game_time_hours)
+                .await?;
+            if !grants.is_empty() {
+                self.record_journal(
+                    Some(next),
+                    "rumor_propagated",
+                    format!(
+                        "Day {new_day} baseline (t={new_game_time_hours:.1}h): {} initial ACL grant(s)",
+                        grants.len()
+                    ),
+                    serde_json::to_value(&grants).unwrap_or_default(),
+                );
+            }
+            return Ok(Vec::new());
+        }
+
+        if new_day <= prev_day {
+            return Ok(Vec::new());
+        }
+
+        let mut ticks = Vec::new();
+        let start_day = (prev_day + 1).max(new_day - 13);
+        for day in start_day..=new_day {
+            let day_time = (day as f64) * domain::GAME_HOURS_PER_DAY;
+            let (next_head, grants) = self
+                .orchestrator
+                .advance_time_and_propagate(&head, day_time)
+                .await?;
+            head = next_head.clone();
+            self.last_rumor_cron_day.store(day, Ordering::SeqCst);
+
+            let mut reached_locations = Vec::new();
+            let mut road_hops = Vec::new();
+            for g in &grants {
+                if let AclScope::Location(loc) = &g.scope {
+                    if !reached_locations.contains(loc) {
+                        reached_locations.push(loc.clone());
+                    }
+                    if let Some(domain::EpistemicProvenance::RumorViaRoad {
+                        from_location: Some(prev),
+                        ..
+                    }) = &g.provenance
+                    {
+                        let pair = (prev.clone(), loc.clone());
+                        if !road_hops.contains(&pair) {
+                            road_hops.push(pair);
+                        }
+                    }
+                }
+            }
+            reached_locations.sort();
+
+            let tick = DailyRumorCronTick {
+                day_index: day,
+                game_time_hours: day_time,
+                new_grants_count: grants.len(),
+                reached_locations: reached_locations.clone(),
+                road_hops: road_hops.clone(),
+            };
+            self.debug_cb
+                .emit(
+                    "rumor:daily_cron_tick",
+                    serde_json::to_value(&tick).unwrap_or_default(),
+                )
+                .await;
+
+            if !grants.is_empty() {
+                self.record_journal(
+                    Some(next_head),
+                    "rumor_daily_cron",
+                    format!(
+                        "Daily Rumor Cron Day {day} (t={day_time:.0}h): {} grant(s) -> [{}]",
+                        grants.len(),
+                        reached_locations.join(", ")
+                    ),
+                    serde_json::to_value(&tick).unwrap_or_default(),
+                );
+                self.push_overlay_event(
+                    "rumor",
+                    "Daily Rumor Cron",
+                    format!(
+                        "Day {day}: rumors reached {} settlement(s): {}",
+                        reached_locations.len(),
+                        reached_locations.join(", ")
+                    ),
+                    format!("day={day} t={day_time:.0}h"),
+                    day_time,
+                )
+                .await;
+            }
+            ticks.push(tick);
+        }
+
+        Ok(ticks)
+    }
+
+    /// M31-1 (journal#615): Attaches a shared [`KgActivityBus`] wired to [`domain::ObservingKnowledgeGraph`].
+    pub fn with_kg_activity_bus(mut self, bus: Arc<KgActivityBus>) -> Self {
+        self.kg_activity_bus = bus;
+        self
+    }
+
+    /// M31-1 (journal#615): Subscribes to live KG Read/Write/Create pulses for SSE streaming.
+    pub fn subscribe_kg_activity(&self) -> broadcast::Receiver<domain::KgActivityEvent> {
+        self.kg_activity_bus.subscribe()
+    }
+
+    /// M31-1 (journal#615): Returns recent KG activity pulses (bounded ring buffer, newest last).
+    pub fn recent_kg_activity(&self) -> Vec<domain::KgActivityEvent> {
+        self.kg_activity_bus.recent()
+    }
+
+    /// M31-1 (journal#615): Emits a KG activity pulse directly on the runtime bus.
+    pub fn emit_kg_activity(&self, event: domain::KgActivityEvent) {
+        self.kg_activity_bus.emit(event);
+    }
+
+    /// Returns the shared [`KgActivityBus`] handle.
+    pub fn kg_activity_bus(&self) -> Arc<KgActivityBus> {
+        Arc::clone(&self.kg_activity_bus)
+    }
+
+    /// Returns whether Morrowind/Fallout-style universal NPC mortality is enabled (M29-2, #540).
+    pub fn universal_mortality(&self) -> bool {
+        self.universal_mortality
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Toggles universal NPC mortality, pushes `GameCommand::SetUniversalMortality` to SKSE,
+    /// and emits `world:universal_mortality_toggled` (M29-2, journal#540).
+    pub async fn set_universal_mortality(&self, enabled: bool) -> (bool, usize) {
+        self.universal_mortality
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        let cmd = GameCommand::SetUniversalMortality {
+            request_id: format!("req_mort_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+            enabled,
+        };
+        let receivers = self.push_game_command(cmd).await;
+        self.debug_cb
+            .emit(
+                "world:universal_mortality_toggled",
+                serde_json::json!({
+                    "enabled": enabled,
+                    "pushed_to_game": receivers > 0,
+                }),
+            )
+            .await;
+        (enabled, receivers)
+    }
+
+    /// M29-1 (journal#488): Spawns a road/ambient or quest NPC out of the player's line of sight
+    /// with a pre-authored 3-level branching dialogue tree grounded in live KG knowledge.
+    pub async fn spawn_branching_npc(
+        &self,
+        npc_name: String,
+        archetype_id: String,
+        role_label: String,
+        location_id: String,
+        rumor_headline: String,
+        kg_knowledge_ids: Vec<String>,
+        quest_hook_id: Option<String>,
+        out_of_sight_distance_m: Option<f32>,
+    ) -> Result<ActiveBranchingNpc, String> {
+        let encounter_id = format!("bnpc_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let dir = consequence_engine::build_branching_encounter_npc(
+            &encounter_id,
+            &npc_name,
+            &archetype_id,
+            &role_label,
+            &location_id,
+            &rumor_headline,
+            kg_knowledge_ids.clone(),
+            quest_hook_id,
+        );
+        let (domain_tree, dist_m) = match dir {
+            consequence_engine::GameDirective::SpawnBranchingNpc {
+                dialogue_tree,
+                out_of_sight_distance_m: default_dist,
+                ..
+            } => {
+                let domain_tree = domain::BranchingDialogueTree {
+                    tree_id: dialogue_tree.tree_id,
+                    greeting: dialogue_tree.greeting,
+                    root_node_id: dialogue_tree.root_node_id,
+                    nodes: dialogue_tree
+                        .nodes
+                        .into_iter()
+                        .map(|n| domain::DialogueBranchNode {
+                            node_id: n.node_id,
+                            speaker_text: n.speaker_text,
+                            choices: n
+                                .choices
+                                .into_iter()
+                                .map(|c| domain::DialogueBranchChoice {
+                                    choice_id: c.choice_id,
+                                    player_label: c.player_label,
+                                    next_node_id: c.next_node_id,
+                                    quest_hook_id: c.quest_hook_id,
+                                    mood_delta: c.mood_delta,
+                                    rumor_node_id: c.rumor_node_id,
+                                })
+                                .collect(),
+                        })
+                        .collect(),
+                };
+                (
+                    domain_tree,
+                    out_of_sight_distance_m.unwrap_or(default_dist).clamp(24.0, 50.0),
+                )
+            }
+            _ => return Err("unexpected directive variant".into()),
+        };
+
+        let base_form_id = self.archetypes.resolve_actor(&archetype_id);
+        let nodes_count = domain_tree.nodes.len();
+        let active = ActiveBranchingNpc {
+            tree_id: domain_tree.tree_id.clone(),
+            npc_name: npc_name.clone(),
+            archetype_id: archetype_id.clone(),
+            base_form_id: base_form_id.clone(),
+            role_label: role_label.clone(),
+            location_id: location_id.clone(),
+            out_of_sight_distance_m: dist_m,
+            kg_knowledge_ids: kg_knowledge_ids.clone(),
+            current_node_id: domain_tree.root_node_id.clone(),
+            dialogue_tree: domain_tree.clone(),
+        };
+
+        if let Ok(mut map) = self.branching_npcs.lock() {
+            map.insert(active.tree_id.clone(), active.clone());
+        }
+
+        let _gt = self.current_game_time();
+        let cmd = GameCommand::SpawnBranchingNpc {
+            request_id: format!("req_bnpc_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+            npc_name: npc_name.clone(),
+            base_form_id,
+            archetype_id: archetype_id.clone(),
+            role_label,
+            location_id: location_id.clone(),
+            out_of_sight_distance_m: dist_m,
+            dialogue_tree: domain_tree,
+            kg_knowledge_ids: kg_knowledge_ids.clone(),
+        };
+        let _ = self.push_game_command(cmd).await;
+        self.debug_cb
+            .emit(
+                "dialogue:branching_npc_spawned",
+                serde_json::json!({
+                    "tree_id": active.tree_id,
+                    "npc_name": npc_name,
+                    "archetype_id": archetype_id,
+                    "location_id": location_id,
+                    "nodes_count": nodes_count,
+                    "kg_knowledge_count": kg_knowledge_ids.len(),
+                    "out_of_sight_distance_m": dist_m,
+                }),
+            )
+            .await;
+
+        Ok(active)
+    }
+
+    /// Lists all active orchestrator-spawned branching-dialogue NPCs (M29-1).
+    pub fn list_branching_npcs(&self) -> Vec<ActiveBranchingNpc> {
+        self.branching_npcs
+            .lock()
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// M29-1 (journal#488): Steps through a pre-authored branching dialogue tree when the
+    /// player chooses a reply option (from SKSE native choice UI or Companion/Dashboard).
+    pub async fn select_branching_choice(
+        &self,
+        tree_id: &str,
+        node_id: &str,
+        choice_id: &str,
+    ) -> Result<BranchingChoiceResult, String> {
+        let result = {
+            let mut map = self
+                .branching_npcs
+                .lock()
+                .map_err(|_| "branching_npcs lock poisoned".to_string())?;
+            let entry = map
+                .get_mut(tree_id)
+                .ok_or_else(|| format!("unknown branching dialogue tree '{tree_id}'"))?;
+            let node = entry
+                .dialogue_tree
+                .nodes
+                .iter()
+                .find(|n| n.node_id == node_id)
+                .ok_or_else(|| format!("unknown node '{node_id}' in tree '{tree_id}'"))?;
+            let choice = node
+                .choices
+                .iter()
+                .find(|c| c.choice_id == choice_id)
+                .ok_or_else(|| format!("unknown choice '{choice_id}' in node '{node_id}'"))?
+                .clone();
+
+            let (next_speaker_text, next_choices, finished) =
+                if let Some(ref next_id) = choice.next_node_id {
+                    if let Some(next_node) = entry
+                        .dialogue_tree
+                        .nodes
+                        .iter()
+                        .find(|n| &n.node_id == next_id)
+                    {
+                        entry.current_node_id = next_id.clone();
+                        (
+                            Some(next_node.speaker_text.clone()),
+                            next_node.choices.clone(),
+                            false,
+                        )
+                    } else {
+                        (None, Vec::new(), true)
+                    }
+                } else {
+                    (None, Vec::new(), true)
+                };
+
+            BranchingChoiceResult {
+                tree_id: tree_id.to_string(),
+                npc_name: entry.npc_name.clone(),
+                selected_node_id: node_id.to_string(),
+                selected_choice_id: choice_id.to_string(),
+                next_node_id: choice.next_node_id.clone(),
+                next_speaker_text,
+                next_choices,
+                quest_hook_id: choice.quest_hook_id.clone(),
+                rumor_node_id: choice.rumor_node_id.clone(),
+                mood_delta: choice.mood_delta,
+                finished,
+            }
+        };
+
+        self.debug_cb
+            .emit(
+                "dialogue:branching_choice_selected",
+                serde_json::json!({
+                    "tree_id": result.tree_id,
+                    "node_id": result.selected_node_id,
+                    "choice_id": result.selected_choice_id,
+                    "next_node_id": result.next_node_id,
+                    "quest_hook_id": result.quest_hook_id,
+                }),
+            )
+            .await;
+
+        Ok(result)
+    }
+
+    /// Replaces the default `AndroidTtsBridge` so `SidecarRuntime` and `CompositeTtsAdapter`
+    /// share the exact same pending-job map and worker-online flag (M28-1).
+    pub fn with_tts_bridge(mut self, bridge: Arc<adapter_tts::AndroidTtsBridge>) -> Self {
+        self.tts_bridge = bridge;
+        self
+    }
+
+    /// Records active NPC and ConsequenceDirector LLM metadata and emits `llm:dual_role_configured` (M25-1).
+    pub async fn set_llm_info(&self, npc: LlmEndpointInfo, director: LlmEndpointInfo) {
+        if let Ok(mut g) = self.npc_llm_info.lock() {
+            *g = npc.clone();
+        }
+        if let Ok(mut g) = self.director_llm_info.lock() {
+            *g = director.clone();
+        }
+        self.debug_cb
+            .emit(
+                "llm:dual_role_configured",
+                serde_json::json!({
+                    "npc_llm": npc,
+                    "director_llm": director,
+                }),
+            )
+            .await;
+    }
+
+    /// Returns `(npc_llm_info, director_llm_info)`.
+    pub fn llm_info(&self) -> (LlmEndpointInfo, LlmEndpointInfo) {
+        let npc = self
+            .npc_llm_info
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let dir = self
+            .director_llm_info
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        (npc, dir)
     }
 
     /// M19-3: High-level declarative quest authoring handle (routes `AuthorQuest` through
@@ -539,6 +1387,47 @@ impl SidecarRuntime {
                             text: format!("[QUEST] Started: {title} - {stage_summary}"),
                         })
                         .await;
+                    // M24-4 (#460): Bind active quest into native Skyrim QUST slot (0..16).
+                    let (slot_idx, quest_summary, target_loc) = self
+                        .quest_lifecycle
+                        .lock()
+                        .ok()
+                        .and_then(|e| {
+                            e.get_quest(&quest_id).map(|q| {
+                                (
+                                    q.native_slot.unwrap_or(0),
+                                    q.blueprint.summary.clone(),
+                                    q.blueprint.location_id.clone(),
+                                )
+                            })
+                        })
+                        .unwrap_or((0, stage_summary.clone(), "whiterun".into()));
+                    let _ = self
+                        .push_game_command(GameCommand::BindNativeQuestSlot {
+                            request_id: format!(
+                                "req_qbind_{}",
+                                &uuid::Uuid::new_v4().simple().to_string()[..8]
+                            ),
+                            quest_id: quest_id.clone(),
+                            slot_index: slot_idx,
+                            title: title.clone(),
+                            summary: quest_summary,
+                            objective_text: stage_summary.clone(),
+                            target_location_id: target_loc.clone(),
+                        })
+                        .await;
+                    self.debug_cb
+                        .emit(
+                            "quest_dag:native_slot_bound",
+                            serde_json::json!({
+                                "quest_id": quest_id,
+                                "slot_index": slot_idx,
+                                "title": title,
+                                "stage_id": stage_id,
+                                "target_location_id": target_loc,
+                            }),
+                        )
+                        .await;
                     if !on_enter_spawns.is_empty() {
                         let _ = self
                             .game_stream_adapter
@@ -600,6 +1489,106 @@ impl SidecarRuntime {
                     let _ = self
                         .push_game_command(GameCommand::ShowNotification {
                             text: format!("[QUEST] {title}: {to_stage_summary}"),
+                        })
+                        .await;
+                    let (slot_idx, stage_num) = self
+                        .quest_lifecycle
+                        .lock()
+                        .ok()
+                        .and_then(|e| {
+                            e.get_quest(&quest_id).map(|q| {
+                                let idx = match q.status {
+                                    domain::QuestLifecycleStatus::Active { stage_index } => {
+                                        ((stage_index + 1) * 10) as u16
+                                    }
+                                    _ => 20,
+                                };
+                                (q.native_slot.unwrap_or(0), idx)
+                            })
+                        })
+                        .unwrap_or((0, 20));
+                    let _ = self
+                        .push_game_command(GameCommand::AdvanceNativeQuestSlot {
+                            request_id: format!(
+                                "req_qadv_{}",
+                                &uuid::Uuid::new_v4().simple().to_string()[..8]
+                            ),
+                            quest_id: quest_id.clone(),
+                            slot_index: slot_idx,
+                            stage_index: stage_num,
+                            objective_text: to_stage_summary.clone(),
+                        })
+                        .await;
+                    if !on_enter_spawns.is_empty() {
+                        let _ = self
+                            .game_stream_adapter
+                            .dispatch_directives(&on_enter_spawns, game_time_hours)
+                            .await;
+                    }
+                }
+                domain::QuestTransitionEvent::StageBranched {
+                    quest_id,
+                    title,
+                    from_stage_id,
+                    to_stage_id,
+                    choice_label,
+                    to_stage_summary,
+                    on_enter_spawns,
+                } => {
+                    let _ = self
+                        .session_audit
+                        .append(NewAuditRecord {
+                            game_time_hours,
+                            commit_id: head_commit.clone(),
+                            correlation_id: Some(quest_id.clone()),
+                            stream_kind: AuditStreamKind::QuestLifecycle,
+                            source: "quest_lifecycle".into(),
+                            summary: format!(
+                                "Quest branched: {title} ({from_stage_id} -> {to_stage_id} via '{choice_label}')"
+                            ),
+                            raw_json: tr_raw,
+                        })
+                        .await;
+                    self.debug_cb
+                        .emit(
+                            "quest_dag:stage_branched",
+                            serde_json::json!({
+                                "quest_id": quest_id,
+                                "title": title,
+                                "from_stage_id": from_stage_id,
+                                "to_stage_id": to_stage_id,
+                                "choice_label": choice_label,
+                                "to_stage_summary": to_stage_summary,
+                                "game_time_hours": game_time_hours,
+                            }),
+                        )
+                        .await;
+                    let (slot_idx, stage_num) = self
+                        .quest_lifecycle
+                        .lock()
+                        .ok()
+                        .and_then(|e| {
+                            e.get_quest(&quest_id).map(|q| {
+                                let idx = match q.status {
+                                    domain::QuestLifecycleStatus::Active { stage_index } => {
+                                        ((stage_index + 1) * 10) as u16
+                                    }
+                                    _ => 30,
+                                };
+                                (q.native_slot.unwrap_or(0), idx)
+                            })
+                        })
+                        .unwrap_or((0, 30));
+                    let _ = self
+                        .push_game_command(GameCommand::AdvanceNativeQuestSlot {
+                            request_id: format!(
+                                "req_qbr_{}",
+                                &uuid::Uuid::new_v4().simple().to_string()[..8]
+                            ),
+                            quest_id: quest_id.clone(),
+                            slot_index: slot_idx,
+                            stage_index: stage_num,
+                            objective_text: to_stage_summary.clone(),
                         })
                         .await;
                     if !on_enter_spawns.is_empty() {
@@ -686,6 +1675,30 @@ impl SidecarRuntime {
                             text: format!("[QUEST COMPLETE] {title}"),
                         })
                         .await;
+                    // M24-4 (#460, #462): Complete native quest slot & materialize non-monetary rewards.
+                    let slot_idx = self
+                        .quest_lifecycle
+                        .lock()
+                        .ok()
+                        .and_then(|e| e.native_slot_for(&quest_id))
+                        .unwrap_or(0);
+                    let _ = self
+                        .push_game_command(GameCommand::CompleteNativeQuestSlot {
+                            request_id: format!(
+                                "req_qcomp_{}",
+                                &uuid::Uuid::new_v4().simple().to_string()[..8]
+                            ),
+                            quest_id: quest_id.clone(),
+                            slot_index: slot_idx,
+                            summary: outcome.aftermath_summary.clone(),
+                        })
+                        .await;
+                    if !outcome.reward_directives.is_empty() {
+                        let _ = self
+                            .game_stream_adapter
+                            .dispatch_directives(&outcome.reward_directives, game_time_hours)
+                            .await;
+                    }
                 }
                 domain::QuestTransitionEvent::Failed {
                     quest_id,
@@ -744,6 +1757,23 @@ impl SidecarRuntime {
                                 "game_time_hours": game_time_hours,
                             }),
                         )
+                        .await;
+                    let slot_idx = self
+                        .quest_lifecycle
+                        .lock()
+                        .ok()
+                        .and_then(|e| e.native_slot_for(&quest_id))
+                        .unwrap_or(0);
+                    let _ = self
+                        .push_game_command(GameCommand::FailNativeQuestSlot {
+                            request_id: format!(
+                                "req_qfail_{}",
+                                &uuid::Uuid::new_v4().simple().to_string()[..8]
+                            ),
+                            quest_id: quest_id.clone(),
+                            slot_index: slot_idx,
+                            reason: reason.clone(),
+                        })
                         .await;
                     self.record_journal(
                         None,
@@ -1025,6 +2055,190 @@ impl SidecarRuntime {
         format!("{trimmed} #{suffix}")
     }
 
+    /// Normalizes hex FormIDs (e.g. "0x0001347c" -> "0x0001347C") for canonical matching (M26-1).
+    fn normalize_form_id(id: &str) -> String {
+        let trimmed = id.trim();
+        if let Some(rest) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+            format!("0x{}", rest.to_ascii_uppercase())
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    /// Returns true if an NPC display name is a generic Skyrim template name that MUST NOT be
+    /// aliased by name to a unique seeded NPC (M26-1, journal#526).
+    fn is_generic_npc_name(raw_name: &str) -> bool {
+        let clean = raw_name
+            .split(" #")
+            .next()
+            .unwrap_or(raw_name)
+            .trim()
+            .to_ascii_lowercase();
+        if clean.is_empty() {
+            return true;
+        }
+        const GENERIC_EXACT: &[&str] = &[
+            "guard", "bandit", "courier", "soldier", "citizen", "villager", "hunter",
+            "mercenary", "forsworn", "vampire", "necromancer", "mage", "beggar",
+            "farmer", "miner", "priest", "bard", "merchant", "traveler", "prisoner",
+            "draugr", "skeleton", "assassin", "thief", "cultist", "conjurer",
+            "marauder", "outlaw", "highwayman", "plunderer", "watchman", "noble",
+            "peasant", "servant", "laborer", "worker", "woodcutter", "alchemist",
+            "blacksmith", "innkeeper", "horse", "dog", "wolf", "bear", "troll",
+            "dragon", "skeever", "mudcrab", "giant", "falmer", "spriggan",
+        ];
+        if GENERIC_EXACT.contains(&clean.as_str()) {
+            return true;
+        }
+        const GENERIC_SUBSTRINGS: &[&str] = &[
+            "guard", "bandit", "soldier", "thalmor", "courier", "stormcloak",
+            "imperial", "forsworn", "vampire", "necromancer", "dynamic ", "distant npc",
+        ];
+        GENERIC_SUBSTRINGS.iter().any(|sub| clean.contains(sub))
+    }
+
+    /// Resolves an incoming live Actor RefID to its canonical `world_pack.json` BaseID (M26-1, journal#526).
+    ///
+    /// Order:
+    /// 1. Already a canonical `world_pack` ID -> return as-is.
+    /// 2. Cached `RefID -> BaseID` alias -> return cached BaseID.
+    /// 3. Explicit `base_form_id` matching a `world_pack` NPC -> bind bidirectional alias + emit `npc:canonical_id_resolved`.
+    /// 4. Exact unique non-generic `npc_name` match in `world_pack` -> bind bidirectional alias + emit `npc:canonical_id_resolved`.
+    /// 5. Unseeded dynamic/generic actor -> keep incoming `RefID`.
+    pub async fn resolve_canonical_npc_id(
+        &self,
+        incoming_ref_id: &str,
+        base_form_id: Option<&str>,
+        npc_name: Option<&str>,
+    ) -> String {
+        let ref_key = Self::normalize_form_id(incoming_ref_id);
+        if let Some(wp_npc) = self
+            .world_pack
+            .npcs
+            .iter()
+            .find(|n| n.id.eq_ignore_ascii_case(&ref_key))
+        {
+            return wp_npc.id.clone();
+        }
+        if let Ok(map) = self.npc_ref_to_canonical.lock()
+            && let Some(cached) = map.get(&ref_key)
+        {
+            return cached.clone();
+        }
+
+        let mut resolved: Option<(&domain::NpcProfile, &'static str)> = None;
+        if let Some(bfid) = base_form_id {
+            let bfid_key = Self::normalize_form_id(bfid);
+            if let Some(wp_npc) = self
+                .world_pack
+                .npcs
+                .iter()
+                .find(|n| n.id.eq_ignore_ascii_case(&bfid_key))
+            {
+                resolved = Some((wp_npc, "base_form_id"));
+            }
+        }
+        if resolved.is_none()
+            && let Some(raw_name) = npc_name
+        {
+            let clean_name = raw_name.split(" #").next().unwrap_or(raw_name).trim();
+            if !Self::is_generic_npc_name(clean_name) {
+                let matches: Vec<&domain::NpcProfile> = self
+                    .world_pack
+                    .npcs
+                    .iter()
+                    .filter(|n| n.name.eq_ignore_ascii_case(clean_name))
+                    .collect();
+                if matches.len() == 1 {
+                    resolved = Some((matches[0], "unique_name_fallback"));
+                }
+            }
+        }
+
+        if let Some((wp_npc, method)) = resolved {
+            let canonical_id = wp_npc.id.clone();
+            if let Ok(mut map) = self.npc_ref_to_canonical.lock() {
+                map.insert(ref_key.clone(), canonical_id.clone());
+            }
+            if let Ok(mut rev) = self.npc_canonical_to_ref.lock() {
+                rev.insert(canonical_id.clone(), ref_key.clone());
+            }
+            self.debug_cb
+                .emit(
+                    "npc:canonical_id_resolved",
+                    serde_json::json!({
+                        "ref_id": ref_key,
+                        "base_form_id": base_form_id,
+                        "canonical_id": canonical_id,
+                        "npc_name": wp_npc.name,
+                        "resolution_method": method,
+                        "has_backstory": !wp_npc.backstory.is_empty(),
+                        "motivations_count": wp_npc.motivations.len(),
+                        "social_links_count": wp_npc.social_links.len(),
+                    }),
+                )
+                .await;
+            return canonical_id;
+        }
+
+        incoming_ref_id.to_string()
+    }
+
+    /// Synchronous lookup of an already-bound live RefID -> canonical BaseID alias (M26-1).
+    pub fn resolve_cached_canonical_id(&self, ref_or_canonical_id: &str) -> String {
+        let key = Self::normalize_form_id(ref_or_canonical_id);
+        if let Ok(map) = self.npc_ref_to_canonical.lock()
+            && let Some(canonical) = map.get(&key)
+        {
+            return canonical.clone();
+        }
+        ref_or_canonical_id.to_string()
+    }
+
+    /// Translates a canonical BaseID back to the live Actor RefID for outbound SKSE commands (M26-1).
+    pub fn resolve_outbound_ref_id(&self, canonical_or_ref_id: &str) -> String {
+        let key = Self::normalize_form_id(canonical_or_ref_id);
+        if let Ok(rev) = self.npc_canonical_to_ref.lock()
+            && let Some(live_ref) = rev.get(&key)
+        {
+            return live_ref.clone();
+        }
+        canonical_or_ref_id.to_string()
+    }
+
+    /// M26-1 (journal#526): Returns true only when at least one NPC in the banter pair has a
+    /// concrete conversational hook (local rumor/gossip, known world event, personal memory/worldview
+    /// opinion, or a reasoned relationship edge), preventing empty "0 gossip shared" filler small talk.
+    async fn pair_has_banter_hook(
+        &self,
+        head: &domain::CommitId,
+        npc_a_id: &str,
+        npc_b_id: &str,
+        game_time: f64,
+    ) -> bool {
+        let has_hook_in_view = |view: &domain::SubgraphView| -> bool {
+            view.nodes.iter().any(|n| {
+                matches!(
+                    n.kind,
+                    domain::NodeKind::Gossip
+                        | domain::NodeKind::Event
+                        | domain::NodeKind::PersonalFact
+                )
+            })
+        };
+        if let Ok(view_a) = self.kg.query_for_npc(head, &npc_a_id.to_string(), game_time).await
+            && has_hook_in_view(&view_a)
+        {
+            return true;
+        }
+        if let Ok(view_b) = self.kg.query_for_npc(head, &npc_b_id.to_string(), game_time).await
+            && has_hook_in_view(&view_b)
+        {
+            return true;
+        }
+        false
+    }
+
     /// Auto-registers any newly observed living NPC from `PerceptionSnapshot` into the KG
     /// so every nearby Skyrim actor has an entry in the graph alongside `world_pack.json` (M11-2).
     async fn auto_register_observed_npcs(
@@ -1094,6 +2308,8 @@ impl SidecarRuntime {
                 quest_archetypes: vec![],
                 is_dead: false,
                 birthsign: None,
+
+                mood_score: 50,
             };
             added_names.push(format!("{} ({})", obs.npc_name, obs.npc_id));
             deltas.push(GraphDelta::UpsertNpc(npc));
@@ -1156,6 +2372,21 @@ impl SidecarRuntime {
             (st.armed, st.config.clone(), can_wv, can_bn, budget)
         };
 
+        if !force_ignore_cooldowns && self.is_player_in_active_dialogue() {
+            return Ok(AiLifeTickOutcome {
+                ran: false,
+                reason: "paused_for_active_player_dialogue".into(),
+                economy_circle_npcs: Vec::new(),
+                worldview_npc: None,
+                worldview_opinions_count: 0,
+                banter_pair: None,
+                banter_lines_count: 0,
+                commands_pushed: 0,
+                offline_events_generated: Vec::new(),
+                new_rumor_grants: 0,
+            });
+        }
+
         if !armed || !cfg.enabled {
             return Ok(AiLifeTickOutcome {
                 ran: false,
@@ -1206,25 +2437,11 @@ impl SidecarRuntime {
         let sim_gt = gt;
         let mut head = head;
         let mut new_rumor_grants = 0usize;
-        if let Ok((next_head, grants)) = self
-            .orchestrator
-            .advance_time_and_propagate(&head, sim_gt)
-            .await
-            && !grants.is_empty()
-        {
-            head = next_head;
-            new_rumor_grants = grants.len();
-            self.push_overlay_event(
-                "rumor",
-                "Rumor Network",
-                format!(
-                    "{} new rumor grant(s) propagated across settlements",
-                    new_rumor_grants
-                ),
-                format!("game_time {:.1}h", sim_gt),
-                sim_gt,
-            )
-            .await;
+        if let Ok(ticks) = self.run_daily_rumor_cron_if_needed(sim_gt).await {
+            new_rumor_grants = ticks.iter().map(|t| t.new_grants_count).sum();
+            if let Ok(Some(h)) = self.kg.head().await {
+                head = h;
+            }
         }
         let offline_events_generated: Vec<String> = Vec::new();
 
@@ -1262,31 +2479,52 @@ impl SidecarRuntime {
                         )
                         .await;
                         if let Some(ref notice) = op.hud_memory_notice {
-                            self.push_overlay_event(
+                            // M26-2 (fixes journal#514): Passive WorldviewSynthesizer reactions to
+                            // background WorldSim/Consequence events MUST emit hud_routed: false
+                            // so they never spam the player's HUD with spurious reputation drops.
+                            let player_caused = Self::is_player_caused_event_id(&op.event_id);
+                            self.push_overlay_event_with_hud(
                                 "memory",
                                 &member.npc_name,
                                 notice.clone(),
                                 format!("worldview: {}", op.event_id),
                                 sim_gt,
+                                Some(player_caused),
                             )
                             .await;
                         }
                     }
                     for cmd in wv.commands {
                         if let GameCommand::NpcSpeakAmbient {
+                            ref npc_id,
                             ref npc_name,
                             ref text,
                             ..
                         } = cmd
                         {
-                            self.push_overlay_event(
-                                "ambient",
-                                npc_name,
-                                format!("mutters: \"{}\"", text),
-                                "3D ambient self-talk",
-                                sim_gt,
-                            )
-                            .await;
+                            // M36-2 (journal#670, #675): GameCommand::NpcSpeakAmbient already
+                            // renders `NPC (mutters): ...` in Skyrim HUD; do NOT also send a
+                            // duplicate `[AMBIENT]` HUD notification via push_overlay_event.
+                            self.record_journal(
+                                None,
+                                "ambient_monologue",
+                                format!("{} mutters: \"{}\"", npc_name, text),
+                                serde_json::json!({
+                                    "npc_id": npc_id,
+                                    "npc_name": npc_name,
+                                    "text": text,
+                                    "game_time_hours": sim_gt,
+                                }),
+                            );
+                            self.debug_cb
+                                .emit(
+                                    "hud:ambient_deduplicated",
+                                    serde_json::json!({
+                                        "npc_id": npc_id,
+                                        "npc_name": npc_name,
+                                    }),
+                                )
+                                .await;
                         }
                         let _ = self.push_game_command(cmd).await;
                         commands_pushed += 1;
@@ -1304,8 +2542,12 @@ impl SidecarRuntime {
         if can_banter && still_under_budget && circle.len() >= 2 {
             let npc_a = &circle[0];
             let npc_b = &circle[1];
+            let has_hook = self
+                .pair_has_banter_hook(&head, &npc_a.npc_id, &npc_b.npc_id, sim_gt)
+                .await;
             let witnesses: Vec<String> = circle.iter().map(|c| c.npc_id.clone()).collect();
-            if let Ok(banter) = self
+            if has_hook
+                && let Ok(banter) = self
                 .orchestrator
                 .handle_radiant_banter(
                     &head,
@@ -1453,11 +2695,20 @@ impl SidecarRuntime {
 
         let output = {
             let mut eng = self.world_sim.lock().unwrap();
-            eng.step_mock(&self.world_pack, gt)
+            eng.step(&self.world_pack, gt)
         };
         let Some(out) = output else {
             return Ok(None);
         };
+
+        if let Some(ref tr) = out.state_transition {
+            self.debug_cb
+                .emit(
+                    "world_sim:state_transition",
+                    serde_json::to_value(tr).unwrap_or_default(),
+                )
+                .await;
+        }
 
         let head = self
             .ensure_head(gt)
@@ -1490,6 +2741,7 @@ impl SidecarRuntime {
                     "event_id": out.event.id,
                     "event_kind": out.event.event_kind,
                     "category": out.category,
+                    "visibility": out.visibility,
                     "location_id": out.event.location_id,
                     "location_name": out.location_name,
                     "hud_summary": out.hud_summary,
@@ -1500,26 +2752,110 @@ impl SidecarRuntime {
             )
             .await;
 
+        // M27-4 (#507, #520): Queue Visibility::Visible WorldSim staging into PendingScenarioQueue
+        // so the physical scene materializes just-in-time when the player arrives in that settlement.
+        if out.visibility == world_sim::EventVisibility::Visible
+            && let Some(ref hint) = out.visible_staging
+        {
+            let dir = match hint {
+                world_sim::VisibleStagingHint::SpawnActors {
+                    archetype_id,
+                    count,
+                    hostile_to_player,
+                } => consequence_engine::GameDirective::SpawnActors {
+                    encounter_id: out.event.id.clone(),
+                    archetype_id: archetype_id.clone(),
+                    count: *count,
+                    custom_name: None,
+                    location_id: out.event.location_id.clone(),
+                    hostile_to_player: *hostile_to_player,
+                    faction_tag: Some(out.event.location_id.clone()),
+                },
+                world_sim::VisibleStagingHint::SpawnSkirmish {
+                    side_a_archetype,
+                    side_a_count,
+                    side_b_archetype,
+                    side_b_count,
+                } => consequence_engine::GameDirective::SpawnSkirmish {
+                    encounter_id: out.event.id.clone(),
+                    location_id: out.event.location_id.clone(),
+                    side_a_archetype_id: side_a_archetype.clone(),
+                    side_a_count: *side_a_count,
+                    side_a_label: None,
+                    side_b_archetype_id: side_b_archetype.clone(),
+                    side_b_count: *side_b_count,
+                    side_b_label: None,
+                    summary: out.hud_summary.clone(),
+                },
+            };
+            if self.pending_scenarios.should_materialize_now(&out.event.location_id) {
+                self.game_stream_adapter.materialize_directive(&dir, gt).await;
+            } else {
+                self.pending_scenarios.enqueue(&out.event.location_id, gt, dir);
+            }
+        }
+
+        let distinct_covered = self
+            .world_sim
+            .lock()
+            .map(|sim| {
+                sim.all_settlement_states()
+                    .iter()
+                    .filter(|st| st.last_event_tick > 0)
+                    .count()
+            })
+            .unwrap_or(0);
+        self.debug_cb
+            .emit(
+                "worldsim:starvation_free_tick",
+                serde_json::json!({
+                    "event_id": out.event.id,
+                    "event_kind": out.event.event_kind,
+                    "category": out.category,
+                    "visibility": out.visibility,
+                    "location_id": out.event.location_id,
+                    "distinct_settlements_covered": distinct_covered,
+                }),
+            )
+            .await;
+
         let _ = self
             .orchestrator
             .advance_time_and_propagate(&new_commit, gt)
             .await;
 
-        self.record_journal(
-            Some(new_commit),
-            "world_sim",
-            format!("[WORLD] {}: {}", out.location_name, out.hud_summary),
-            serde_json::to_value(&out).unwrap_or_default(),
-        );
-
+        // M24-3 (#458) + M26-2 (#527, fixes #515): Localize canonical location & repair small-model typos.
+        let active_lang = self.language_tracker.effective().effective_code;
+        let canonical_loc = domain::glossary::canonical_location_name(&out.location_name, &active_lang);
+        let norm_summary = domain::glossary::normalize_localized_text(&out.hud_summary, &active_lang);
+        let loc_changed = canonical_loc != out.location_name;
+        if loc_changed || norm_summary.replacements > 0 {
+            self.debug_cb
+                .emit(
+                    "localization:glossary_applied",
+                    serde_json::json!({
+                        "source": "world_sim",
+                        "language": active_lang,
+                        "original_location": out.location_name,
+                        "canonical_location": canonical_loc,
+                        "replacements": norm_summary.replacements + usize::from(loc_changed),
+                    }),
+                )
+                .await;
+        }
         self.push_overlay_event(
             "world",
-            &out.location_name,
-            out.hud_summary.clone(),
+            &canonical_loc,
+            norm_summary.text,
             format!("{} ({})", out.event.event_kind, out.category),
             gt,
         )
         .await;
+
+        // Flush any courier letters whose cooldown window has elapsed, and check for ignored
+        // consequences that should resolve autonomously (M24-3, #457, #459).
+        let _ = self.game_stream_adapter.flush_due_couriers().await;
+        let _ = self.consequence_director.run_cascade_cycle(gt, false).await;
 
         // M16-2: Automatically feed live `world-sim` events into the decoupled `ConsequenceDirector`
         // (rate-limited by `ConsequencePolicy::cooldown_secs` & `min_significance`).
@@ -1541,7 +2877,7 @@ impl SidecarRuntime {
         };
         if let Err(err) = self
             .consequence_director
-            .evaluate_signal(&signal, None, Some("player"), false)
+            .evaluate_signal(&signal, None, None, false)
             .await
         {
             tracing::warn!(error = %err, "ConsequenceDirector auto-evaluation failed");
@@ -1550,12 +2886,201 @@ impl SidecarRuntime {
         Ok(Some(out))
     }
 
-    /// M13-2: Spawns the 0-LLM Living World Ticker (fires every `interval_secs` while armed).
+    /// M24-3 (#459): Returns current cadence config & live courier queue/cooldown status.
+    pub fn sim_cadence_status(&self) -> SimCadenceStatus {
+        let cfg = self.sim_cadence.lock().unwrap().clone();
+        let gate = self.courier_gate.lock().unwrap();
+        SimCadenceStatus {
+            preset: cfg.preset,
+            world_tick_interval_secs: cfg.world_tick_interval_secs,
+            courier_cooldown_secs: cfg.courier_cooldown_secs,
+            director_cooldown_secs: cfg.director_cooldown_secs,
+            per_arc_cooldown_secs: cfg.per_arc_cooldown_secs,
+            courier_batch_size: cfg.courier_batch_size,
+            courier_batch_interval_secs: cfg.courier_batch_interval_secs,
+            pending_courier_count: gate.queued.len(),
+            courier_seconds_until_next: gate.seconds_until_next(),
+        }
+    }
+
+    /// M24-3 (#459): Applies `Extreme`, `Normal` (300s courier cooldown), or custom cadence settings.
+    pub fn update_sim_cadence(&self, req: SimCadenceUpdateRequest) -> SimCadenceStatus {
+        let mut cfg = self.sim_cadence.lock().unwrap();
+        if let Some(preset) = req.preset {
+            match preset {
+                SimCadencePreset::Extreme => *cfg = SimCadenceConfig::extreme(),
+                SimCadencePreset::Normal => *cfg = SimCadenceConfig::normal(),
+                SimCadencePreset::Custom => cfg.preset = SimCadencePreset::Custom,
+            }
+        }
+        if let Some(v) = req.world_tick_interval_secs {
+            cfg.world_tick_interval_secs = v.clamp(2, 600);
+            if req.preset.is_none() {
+                cfg.preset = SimCadencePreset::Custom;
+            }
+        }
+        if let Some(v) = req.courier_cooldown_secs {
+            cfg.courier_cooldown_secs = v.min(3600);
+            if req.preset.is_none() {
+                cfg.preset = SimCadencePreset::Custom;
+            }
+        }
+        if let Some(v) = req.director_cooldown_secs {
+            cfg.director_cooldown_secs = v.min(3600);
+            if req.preset.is_none() {
+                cfg.preset = SimCadencePreset::Custom;
+            }
+        }
+        if let Some(v) = req.per_arc_cooldown_secs {
+            cfg.per_arc_cooldown_secs = v.min(7200);
+            if req.preset.is_none() {
+                cfg.preset = SimCadencePreset::Custom;
+            }
+        }
+        if let Some(v) = req.courier_batch_size {
+            cfg.courier_batch_size = v.clamp(1, 5);
+            if req.preset.is_none() {
+                cfg.preset = SimCadencePreset::Custom;
+            }
+        }
+        if let Some(v) = req.courier_batch_interval_secs {
+            cfg.courier_batch_interval_secs = v.min(3600);
+            cfg.courier_cooldown_secs = cfg.courier_batch_interval_secs;
+            if req.preset.is_none() {
+                cfg.preset = SimCadencePreset::Custom;
+            }
+        }
+        let next_cfg = cfg.clone();
+        drop(cfg);
+
+        {
+            let mut gate = self.courier_gate.lock().unwrap();
+            gate.cooldown_secs = next_cfg.courier_cooldown_secs;
+            gate.batch_size = next_cfg.courier_batch_size.clamp(1, 5);
+        }
+        let mut pol = self.consequence_director.policy();
+        pol.cooldown_secs = next_cfg.director_cooldown_secs;
+        pol.per_arc_cooldown_secs = next_cfg.per_arc_cooldown_secs;
+        self.consequence_director.update_policy(pol);
+
+        self.sim_cadence_status()
+    }
+
+    /// M24-3 (#457, #458): Runs one live Orchestrator cycle — cascades the newest active consequence
+    /// (or resolves an expired one), or generates a fresh WorldSim signal and force-evaluates it.
+    pub async fn run_orchestrator_cycle(
+        &self,
+    ) -> Result<Option<consequence_engine::ConsequencePlan>, String> {
+        let gt = {
+            let g = self.current_game_time.lock().unwrap();
+            if *g > 0.0 { *g } else { 1.0 }
+        };
+        let _ = self.game_stream_adapter.flush_due_couriers().await;
+
+        if let Some(child) = self
+            .consequence_director
+            .run_cascade_cycle(gt, true)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(Some(child));
+        }
+
+        // No active parent consequence yet: run one stateful WorldSim step and force-evaluate it!
+        if let Some(out) = self.run_world_sim_ticker_step(true).await? {
+            let signal = consequence_engine::InboundWorldSignal {
+                signal_id: out.event.id.clone(),
+                game_id: self.world_pack.game_id.clone(),
+                event_kind: out.event.event_kind.clone(),
+                category: out.category.clone(),
+                location_id: out.event.location_id.clone(),
+                location_name: out.location_name.clone(),
+                summary: out.hud_summary.clone(),
+                primary_actor_id: out.primary_npc_id.clone(),
+                primary_actor_name: out.primary_npc_name.clone(),
+                secondary_actor_id: out.secondary_npc_id.clone(),
+                secondary_actor_name: out.secondary_npc_name.clone(),
+                significance: out.event.significance.max(0.80),
+                game_time_hours: gt,
+                metadata: std::collections::HashMap::new(),
+            };
+            if let consequence_engine::EvaluationOutcome::Triggered { plan, .. } = self
+                .consequence_director
+                .evaluate_signal(&signal, None, None, true)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                return Ok(Some(*plan));
+            }
+        }
+        Ok(None)
+    }
+
+    /// M27-1 (#512): Steps the Tamriel-wide 9-province macro geopolitics engine, commits the
+    /// invisible shadow event to KG with border-hold-only `[RUMOR]` ACL grants, and emits
+    /// `geopolitics:macro_event_emitted`.
+    pub async fn trigger_geopolitics_tick(
+        &self,
+        game_time_hours: f64,
+    ) -> Result<Option<world_sim::MacroGeopoliticalOutput>, String> {
+        let out = {
+            let mut geo = self.geopolitics.lock().unwrap();
+            geo.step(game_time_hours)
+        };
+        let Some(out) = out else {
+            return Ok(None);
+        };
+        let head = self
+            .ensure_head(game_time_hours)
+            .await
+            .map_err(|e| e.to_string())?;
+        let new_commit = world_sim::commit_geopolitical_output(self.kg.as_ref(), &head, &out)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        self.debug_cb
+            .emit(
+                "geopolitics:macro_event_emitted",
+                serde_json::json!({
+                    "commit_id": new_commit,
+                    "event_id": out.event.id,
+                    "event_kind": out.event.event_kind,
+                    "provinces": [out.province_a, out.province_b],
+                    "entry_holds": out.entry_holds,
+                    "macro_actors": out.macro_actors,
+                    "trade": out.relation_after.trade,
+                    "diplomacy": out.relation_after.diplomacy,
+                    "tension": out.relation_after.tension,
+                }),
+            )
+            .await;
+
+        self.record_journal(
+            Some(new_commit),
+            "tamriel_geopolitics",
+            format!(
+                "[Tamriel: {} <-> {}] {}",
+                out.province_a, out.province_b, out.event.summary
+            ),
+            serde_json::to_value(&out.relation_after).unwrap_or_default(),
+        );
+        Ok(Some(out))
+    }
+
+    /// M13-2 / M24-3: Spawns the Living World Ticker (dynamically reads `sim_cadence.world_tick_interval_secs`).
     pub fn spawn_world_sim_ticker(self: &Arc<Self>, interval_secs: u64) {
+        {
+            let mut cfg = self.sim_cadence.lock().unwrap();
+            cfg.world_tick_interval_secs = interval_secs.clamp(2, 600);
+        }
         let rt = Arc::clone(self);
-        let secs = interval_secs.clamp(5, 300);
         tokio::spawn(async move {
             loop {
+                let secs = rt
+                    .sim_cadence
+                    .lock()
+                    .map(|c| c.world_tick_interval_secs.clamp(2, 600))
+                    .unwrap_or(5);
                 tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
                 let armed_and_enabled = rt
                     .ai_life
@@ -1866,7 +3391,15 @@ impl SidecarRuntime {
     }
 
     /// Asynchronously pushes a `GameCommand` to all connected game WebSocket clients (DEV-1).
-    pub async fn push_game_command(&self, cmd: GameCommand) -> usize {
+    pub async fn push_game_command(&self, mut cmd: GameCommand) -> usize {
+        match &mut cmd {
+            GameCommand::NpcSpeak { npc_id, .. }
+            | GameCommand::NpcSpeakAmbient { npc_id, .. }
+            | GameCommand::LookAt { npc_id, .. } => {
+                *npc_id = self.resolve_outbound_ref_id(npc_id);
+            }
+            _ => {}
+        }
         let gt = self.current_game_time();
         let cmd_json = serde_json::to_value(&cmd).unwrap_or_default();
         let corr_id = cmd_json
@@ -1893,6 +3426,50 @@ impl SidecarRuntime {
             .await;
         let env = Envelope::new(gt, cmd.clone());
         let receivers = self.outbound_cmd_tx.send(env).unwrap_or(0);
+        match &cmd {
+            GameCommand::NpcSpeak {
+                npc_id,
+                audio_path: Some(path),
+                duration_ms,
+                ..
+            } => {
+                self.debug_cb
+                    .emit(
+                        "audio:spatial_command_dispatched",
+                        serde_json::json!({
+                            "command_type": "npc_speak",
+                            "npc_id": npc_id,
+                            "audio_path": path,
+                            "spatial_3d": true,
+                            "duration_ms": duration_ms,
+                            "receivers": receivers,
+                        }),
+                    )
+                    .await;
+            }
+            GameCommand::NpcSpeakAmbient {
+                npc_id,
+                audio_path: Some(path),
+                spatial_3d,
+                duration_ms,
+                ..
+            } => {
+                self.debug_cb
+                    .emit(
+                        "audio:spatial_command_dispatched",
+                        serde_json::json!({
+                            "command_type": "npc_speak_ambient",
+                            "npc_id": npc_id,
+                            "audio_path": path,
+                            "spatial_3d": spatial_3d,
+                            "duration_ms": duration_ms,
+                            "receivers": receivers,
+                        }),
+                    )
+                    .await;
+            }
+            _ => {}
+        }
         self.debug_cb
             .emit(
                 "game:command_pushed",
@@ -1929,6 +3506,30 @@ impl SidecarRuntime {
         )
     }
 
+    /// M26-2 (fixes journal#514): Returns true only when an event ID represents a direct
+    /// player-caused deed (combat hit, crime, death, dialogue/quest action), NOT background
+    /// WorldSim / ConsequenceDirector / offline simulation events.
+    pub fn is_player_caused_event_id(event_id: &str) -> bool {
+        let lower = event_id.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return false;
+        }
+        const BACKGROUND_PREFIXES: &[&str] = &[
+            "wsim_", "conseq_", "scen_", "sim_", "offline_", "world_", "cascade_",
+        ];
+        !BACKGROUND_PREFIXES.iter().any(|p| lower.starts_with(p))
+    }
+
+    /// M26-2 (fixes journal#515): Suppresses abstract, contextless metric notifications
+    /// (e.g. "уровень угрозы повышен" / "threat level increased") from the player's HUD.
+    fn is_abstract_metric_spam(summary: &str) -> bool {
+        let lower = summary.to_lowercase();
+        lower.contains("уровень угрозы")
+            || lower.contains("уровень опасности")
+            || lower.contains("threat level")
+            || lower.contains("unrest level")
+    }
+
     /// Streams a live AI-layer observability entry to the unfiltered SSE/journal feed AND
     /// routes high-signal events to Skyrim's native top-left HUD (M12-1, M15-1, journal#308).
     pub async fn push_overlay_event(
@@ -1939,10 +3540,27 @@ impl SidecarRuntime {
         detail: impl Into<String>,
         game_time_hours: f64,
     ) -> usize {
+        self.push_overlay_event_with_hud(category, npc_name, summary, detail, game_time_hours, None)
+            .await
+    }
+
+    /// Variant of `push_overlay_event` allowing explicit `hud_routed` gating (M26-2, journal#514).
+    pub async fn push_overlay_event_with_hud(
+        &self,
+        category: &str,
+        npc_name: impl Into<String>,
+        summary: impl Into<String>,
+        detail: impl Into<String>,
+        game_time_hours: f64,
+        hud_override: Option<bool>,
+    ) -> usize {
         let npc_name = npc_name.into();
         let summary = summary.into();
         let detail = detail.into();
-        let hud_routed = Self::is_high_signal_hud_category(category);
+        let hud_routed = match hud_override {
+            Some(explicit) => explicit,
+            None => Self::is_high_signal_hud_category(category),
+        } && !Self::is_abstract_metric_spam(&summary);
 
         // Always record 100% unfiltered events into the live journal & SSE stream
         // for the Web Dashboard and Samsung S26 Ultra Android Companion App (journal#308).
@@ -2000,24 +3618,25 @@ impl SidecarRuntime {
         if actor_id.eq_ignore_ascii_case("unknown") {
             return "unknown attacker".to_string();
         }
+        let lookup_id = self.resolve_cached_canonical_id(actor_id);
         if let Some(obs) = self
             .orchestrator
             .live_perception()
-            .get_fresh(&actor_id.to_string())
+            .get_fresh(&lookup_id)
         {
             if !obs.npc_name.trim().is_empty() {
-                return Self::disambiguate_npc_display_name(&obs.npc_name, actor_id, false);
+                return Self::disambiguate_npc_display_name(&obs.npc_name, &lookup_id, false);
             }
         }
-        if let Some(npc) = self.world_pack.npcs.iter().find(|n| n.id == actor_id) {
-            return Self::disambiguate_npc_display_name(&npc.name, actor_id, false);
+        if let Some(npc) = self.world_pack.npcs.iter().find(|n| n.id == lookup_id) {
+            return Self::disambiguate_npc_display_name(&npc.name, &lookup_id, false);
         }
         if let Ok(Some(npc)) = self
             .kg
-            .get_npc(&commit_id.to_string(), &actor_id.to_string())
+            .get_npc(&commit_id.to_string(), &lookup_id)
             .await
         {
-            return Self::disambiguate_npc_display_name(&npc.name, actor_id, false);
+            return Self::disambiguate_npc_display_name(&npc.name, &lookup_id, false);
         }
         actor_id.to_string()
     }
@@ -2048,10 +3667,450 @@ impl SidecarRuntime {
         {
             *cur = t;
         }
+        if self.last_rumor_cron_day.load(Ordering::SeqCst) < 0 && t > 0.0 {
+            let _ = self.last_rumor_cron_day.compare_exchange(-1, domain::game_day_index(t), Ordering::SeqCst, Ordering::SeqCst);
+        }
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<SessionJournalEntry> {
         self.events_tx.subscribe()
+    }
+
+    pub fn subscribe_outbound_commands(&self) -> broadcast::Receiver<Envelope<GameCommand>> {
+        self.outbound_cmd_tx.subscribe()
+    }
+
+    /// M35-3 (journal#647): Returns the Public / Crowd Channel snapshot (nearby NPCs in earshot + shared messages).
+    pub fn public_channel_snapshot(&self) -> PublicChannelSnapshot {
+        let circle = self.select_economy_circle();
+        let location_id = circle
+            .first()
+            .map(|c| c.location_id.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "skyrim".to_string());
+        let nearby_names: Vec<String> = circle.iter().map(|c| c.npc_name.clone()).collect();
+        let messages = self
+            .public_chat_messages
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+        PublicChannelSnapshot {
+            location_id,
+            nearby_count: nearby_names.len(),
+            nearby_names,
+            messages,
+        }
+    }
+
+    /// M35-3 (journal#647): Broadcasts a player's Public / Crowd Channel utterance to the closest
+    /// 1-2 living NPCs in hearing range, synthesizing serialized 3D spatial replies (`NpcSpeakAmbient`)
+    /// and streaming `dialogue_public_message` over SSE.
+    pub async fn handle_public_crowd_utterance(
+        &self,
+        text: &str,
+        mode_label: &str,
+    ) -> DomainResult<(PublicChannelSnapshot, Vec<(String, String, String, Option<String>)>)> {
+        let trimmed = text.trim();
+        let gt = self.current_game_time();
+        let head = self.ensure_head(gt).await?;
+        let now_utc = Utc::now().to_rfc3339();
+        let player_name = self
+            .active_player_name
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| "Player".into());
+
+        let circle = self.select_economy_circle();
+        let location_id = circle
+            .first()
+            .map(|c| c.location_id.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "whiterun".to_string());
+
+        let player_bubble = ChatBubble {
+            id: format!("pub_{}", &Uuid::new_v4().simple().to_string()[..10]),
+            sender: "player".into(),
+            sender_name: player_name,
+            text: trimmed.to_string(),
+            mode: format!("public_{mode_label}"),
+            audio_path: None,
+            timestamp_utc: now_utc,
+            game_time_hours: gt,
+        };
+        if let Ok(mut msgs) = self.public_chat_messages.lock() {
+            msgs.push(player_bubble.clone());
+            if msgs.len() > 60 {
+                let excess = msgs.len() - 60;
+                msgs.drain(0..excess);
+            }
+        }
+
+        let responders: Vec<_> = circle.into_iter().take(2).collect();
+        let nearby_names: Vec<String> = responders.iter().map(|c| c.npc_name.clone()).collect();
+        let mut replies = Vec::new();
+        let mode = if mode_label.eq_ignore_ascii_case("speech") {
+            domain::InputMode::Speech
+        } else {
+            domain::InputMode::Speech
+        };
+
+        for cand in &responders {
+            let scene = domain::SceneContext {
+                location_id: cand.location_id.clone(),
+                weather: None,
+                game_time_hours: gt,
+                player_activity: Some("shouting to nearby crowd".into()),
+                npc_activity: None,
+                nearby_npcs: nearby_names.clone(),
+                nearby_items: vec![],
+            };
+            let crowd_prompt = format!("[Public crowd shout nearby]: {trimmed}");
+            if let Ok(outcome) = self
+                .orchestrator
+                .handle_player_input(&head, &cand.npc_id, &crowd_prompt, mode, &scene)
+                .await
+            {
+                let reply_text = outcome.reply_text.trim().to_string();
+                if reply_text.is_empty() {
+                    continue;
+                }
+                let (audio_path, duration_ms, voice_profile) = outcome
+                    .commands
+                    .iter()
+                    .find_map(|cmd| match cmd {
+                        GameCommand::NpcSpeak {
+                            audio_path,
+                            duration_ms,
+                            voice_profile,
+                            ..
+                        } => Some((audio_path.clone(), *duration_ms, voice_profile.clone())),
+                        _ => None,
+                    })
+                    .unwrap_or((None, 2000, None));
+                let _ = self
+                    .push_game_command(GameCommand::NpcSpeakAmbient {
+                        request_id: format!("req_pub_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                        npc_id: cand.npc_id.clone(),
+                        npc_name: cand.npc_name.clone(),
+                        text: reply_text.clone(),
+                        voice_profile,
+                        audio_path: audio_path.clone(),
+                        duration_ms,
+                        spatial_3d: true,
+                    })
+                    .await;
+                let npc_bubble = ChatBubble {
+                    id: format!("pub_{}", &Uuid::new_v4().simple().to_string()[..10]),
+                    sender: "npc".into(),
+                    sender_name: cand.npc_name.clone(),
+                    text: reply_text.clone(),
+                    mode: "public_reply".into(),
+                    audio_path: audio_path.clone(),
+                    timestamp_utc: Utc::now().to_rfc3339(),
+                    game_time_hours: gt,
+                };
+                if let Ok(mut msgs) = self.public_chat_messages.lock() {
+                    msgs.push(npc_bubble);
+                    if msgs.len() > 60 {
+                        let excess = msgs.len() - 60;
+                        msgs.drain(0..excess);
+                    }
+                }
+                replies.push((cand.npc_id.clone(), cand.npc_name.clone(), reply_text, audio_path));
+            }
+        }
+
+        let snap = self.public_channel_snapshot();
+        self.record_journal(
+            None,
+            "dialogue_public_message",
+            format!(
+                "Public [{location_id}]: \"{trimmed}\" -> {} NPC reply(ies)",
+                replies.len()
+            ),
+            serde_json::json!({
+                "location_id": location_id,
+                "player_text": trimmed,
+                "replies_count": replies.len(),
+                "public_channel": snap,
+            }),
+        );
+        self.debug_cb
+            .emit(
+                "dialogue:public_broadcast",
+                serde_json::json!({
+                    "location_id": location_id,
+                    "player_text": trimmed,
+                    "responders": nearby_names,
+                    "replies_count": replies.len(),
+                }),
+            )
+            .await;
+
+        Ok((snap, replies))
+    }
+
+    /// Returns the currently active (or last opened) mobile dialogue session (M28-2 / journal#566).
+    pub fn active_dialogue(&self) -> Option<ActiveDialogueSession> {
+        self.active_dialogue.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// M34-1 (journal#644): Returns true when the player is currently in an active 1-on-1 Skyrim
+    /// dialogue so background LLM ticks pause and dedicate 100% GPU bandwidth to the player.
+    pub fn is_player_in_active_dialogue(&self) -> bool {
+        self.active_dialogue
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.active))
+            .unwrap_or(false)
+    }
+
+    /// M34-1 (journal#644): Loads per-NPC chat bubbles from in-memory cache or hydrates them from
+    /// durable `NpcConversationStore` (`data/npc_sessions.json`) so returning to any previously
+    /// spoken-to NPC restores full Telegram-style chat history even across restarts.
+    fn load_npc_chat_history(&self, npc_id: &str, npc_name: &str) -> Vec<ChatBubble> {
+        if let Ok(map) = self.dialogue_histories.lock()
+            && let Some(cached) = map.get(npc_id)
+            && !cached.is_empty()
+        {
+            return cached.clone();
+        }
+        let mut hydrated = Vec::new();
+        if let Some(thread) = self.orchestrator.npc_sessions().get_thread(npc_id) {
+            let player_name = self
+                .active_player_name
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "Player".into());
+            for (idx, turn) in thread.turns.iter().enumerate() {
+                match &turn.message {
+                    domain::LlmMessage::User { content } => {
+                        let text = content.trim();
+                        if !text.is_empty() {
+                            hydrated.push(ChatBubble {
+                                id: format!("hist_{}_{}", npc_id, idx),
+                                sender: "player".into(),
+                                sender_name: player_name.clone(),
+                                text: text.to_string(),
+                                mode: "history".into(),
+                                audio_path: None,
+                                timestamp_utc: String::new(),
+                                game_time_hours: turn.game_time_hours,
+                            });
+                        }
+                    }
+                    domain::LlmMessage::Assistant {
+                        content: Some(content),
+                        ..
+                    } => {
+                        let text = content.trim();
+                        if !text.is_empty() {
+                            hydrated.push(ChatBubble {
+                                id: format!("hist_{}_{}", npc_id, idx),
+                                sender: "npc".into(),
+                                sender_name: npc_name.to_string(),
+                                text: text.to_string(),
+                                mode: "npc_reply".into(),
+                                audio_path: None,
+                                timestamp_utc: String::new(),
+                                game_time_hours: turn.game_time_hours,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if hydrated.len() > 60 {
+                let excess = hydrated.len() - 60;
+                hydrated.drain(0..excess);
+            }
+            if !hydrated.is_empty()
+                && let Ok(mut map) = self.dialogue_histories.lock()
+            {
+                map.insert(npc_id.to_string(), hydrated.clone());
+            }
+        }
+        hydrated
+    }
+
+    /// Activates the Mobile Companion Telegram-style chat tab for an NPC when `E` dialogue opens in Skyrim.
+    pub async fn open_active_dialogue(
+        &self,
+        npc_id: String,
+        npc_name: String,
+        location_id: String,
+        game_time_hours: f64,
+    ) -> ActiveDialogueSession {
+        let restored_history = self.load_npc_chat_history(&npc_id, &npc_name);
+        let session = {
+            let mut guard = self.active_dialogue.lock().unwrap();
+            match guard.as_mut() {
+                Some(existing) if existing.npc_id == npc_id => {
+                    existing.npc_name = npc_name.clone();
+                    existing.location_id = location_id.clone();
+                    existing.active = true;
+                    if existing.messages.is_empty() && !restored_history.is_empty() {
+                        existing.messages = restored_history;
+                    }
+                    existing.clone()
+                }
+                _ => {
+                    let fresh = ActiveDialogueSession {
+                        npc_id: npc_id.clone(),
+                        npc_name: npc_name.clone(),
+                        location_id: location_id.clone(),
+                        opened_at_game_time: game_time_hours,
+                        active: true,
+                        messages: restored_history,
+                    };
+                    *guard = Some(fresh.clone());
+                    fresh
+                }
+            }
+        };
+        let payload = serde_json::to_value(&session).unwrap_or_default();
+        self.record_journal(
+            None,
+            "dialogue_opened",
+            format!("Dialogue opened with {} ({})", session.npc_name, session.npc_id),
+            payload.clone(),
+        );
+        self.debug_cb
+            .emit(
+                "dialogue:mobile_chat_activated",
+                serde_json::json!({
+                    "npc_id": session.npc_id,
+                    "npc_name": session.npc_name,
+                    "location_id": session.location_id,
+                    "opened_at_game_time": session.opened_at_game_time,
+                    "existing_messages": session.messages.len(),
+                }),
+            )
+            .await;
+        session
+    }
+
+    /// Marks the active dialogue session closed when Skyrim's DialogueMenu closes (keeps chat transcript visible).
+    pub fn close_active_dialogue(&self, npc_id: Option<&str>, game_time_hours: f64) {
+        let closed_session = {
+            let mut guard = self.active_dialogue.lock().unwrap();
+            if let Some(existing) = guard.as_mut() {
+                if npc_id.is_none() || npc_id == Some(existing.npc_id.as_str()) {
+                    existing.active = false;
+                    Some(existing.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(session) = closed_session {
+            self.record_journal(
+                None,
+                "dialogue_closed",
+                format!("Dialogue closed with {} ({})", session.npc_name, session.npc_id),
+                serde_json::json!({
+                    "npc_id": session.npc_id,
+                    "npc_name": session.npc_name,
+                    "game_time_hours": game_time_hours,
+                }),
+            );
+        }
+    }
+
+    /// Appends a player + NPC exchange to the active mobile chat session and streams `dialogue_message` over SSE.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_active_dialogue_turn(
+        &self,
+        npc_id: &str,
+        npc_name: &str,
+        location_id: &str,
+        player_text: &str,
+        mode_label: &str,
+        npc_reply: &str,
+        audio_path: Option<String>,
+        game_time_hours: f64,
+    ) -> ActiveDialogueSession {
+        let now_utc = Utc::now().to_rfc3339();
+        let player_bubble = ChatBubble {
+            id: format!("msg_{}", &Uuid::new_v4().simple().to_string()[..10]),
+            sender: "player".into(),
+            sender_name: self
+                .active_player_name
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "Player".into()),
+            text: player_text.to_string(),
+            mode: mode_label.to_string(),
+            audio_path: None,
+            timestamp_utc: now_utc.clone(),
+            game_time_hours,
+        };
+        let npc_bubble = ChatBubble {
+            id: format!("msg_{}", &Uuid::new_v4().simple().to_string()[..10]),
+            sender: "npc".into(),
+            sender_name: npc_name.to_string(),
+            text: npc_reply.to_string(),
+            mode: "npc_reply".into(),
+            audio_path,
+            timestamp_utc: now_utc,
+            game_time_hours,
+        };
+        let cached_history = self
+            .dialogue_histories
+            .lock()
+            .ok()
+            .and_then(|m| m.get(npc_id).cloned())
+            .unwrap_or_default();
+        let session = {
+            let mut guard = self.active_dialogue.lock().unwrap();
+            let sess = match guard.as_mut() {
+                Some(existing) if existing.npc_id == npc_id => {
+                    existing.npc_name = npc_name.to_string();
+                    existing.location_id = location_id.to_string();
+                    existing.active = true;
+                    existing
+                }
+                _ => {
+                    *guard = Some(ActiveDialogueSession {
+                        npc_id: npc_id.to_string(),
+                        npc_name: npc_name.to_string(),
+                        location_id: location_id.to_string(),
+                        opened_at_game_time: game_time_hours,
+                        active: true,
+                        messages: cached_history,
+                    });
+                    guard.as_mut().unwrap()
+                }
+            };
+            sess.messages.push(player_bubble.clone());
+            sess.messages.push(npc_bubble.clone());
+            if sess.messages.len() > 60 {
+                let excess = sess.messages.len() - 60;
+                sess.messages.drain(0..excess);
+            }
+            if let Ok(mut hist) = self.dialogue_histories.lock() {
+                hist.insert(npc_id.to_string(), sess.messages.clone());
+            }
+            sess.clone()
+        };
+        self.record_journal(
+            None,
+            "dialogue_message",
+            format!("Chat [{}]: {} -> {}", npc_name, player_text, npc_reply),
+            serde_json::json!({
+                "npc_id": npc_id,
+                "npc_name": npc_name,
+                "player_bubble": player_bubble,
+                "npc_bubble": npc_bubble,
+                "session": session,
+            }),
+        );
+        session
     }
 
     pub fn list_journal(&self, commit_filter: Option<&str>) -> Vec<SessionJournalEntry> {
@@ -2284,7 +4343,8 @@ impl SidecarRuntime {
             .lock()
             .map(|mut engine| engine.on_game_event(&event, self.current_game_time()))
             .unwrap_or_default();
-        if !lifecycle_transitions.is_empty() {
+        let lifecycle_handled = !lifecycle_transitions.is_empty();
+        if lifecycle_handled {
             self.handle_quest_lifecycle_transitions(
                 lifecycle_transitions,
                 self.current_game_time(),
@@ -2340,6 +4400,7 @@ impl SidecarRuntime {
                 world_pack,
             } => {
                 self.orchestrator.live_perception().clear();
+                self.last_rumor_cron_day.store(-1, Ordering::SeqCst);
                 let cid = self.kg.init_from_world_pack(&self.world_pack, 0.0).await?;
                 self.record_journal(
                     Some(cid.clone()),
@@ -2367,6 +4428,7 @@ impl SidecarRuntime {
                         Vec::new(),
                     )
                     .await?;
+                self.orchestrator.npc_sessions().snapshot_commit(&cid);
                 self.record_journal(
                     Some(cid.clone()),
                     "session_save",
@@ -2396,6 +4458,10 @@ impl SidecarRuntime {
                 self.orchestrator.callback_scheduler().reset_on_save_load();
                 match self.kg.checkout(&commit_id).await {
                     Ok(rec) => {
+                        self.last_rumor_cron_day.store(-1, Ordering::SeqCst);
+                        self.orchestrator
+                            .npc_sessions()
+                            .restore_commit(&rec.commit_id);
                         self.record_journal(
                             Some(rec.commit_id.clone()),
                             "session_load",
@@ -2528,6 +4594,8 @@ impl SidecarRuntime {
                         quest_archetypes: vec![],
                         is_dead: false,
                         birthsign: None,
+
+                        mood_score: 50,
                     };
                     head = self
                         .kg
@@ -2571,6 +4639,15 @@ impl SidecarRuntime {
                         "tools": prewarm.eligible_tools.iter().map(|t| &t.name).collect::<Vec<_>>(),
                     }),
                 );
+                // M28-2 (journal#566): Activate Mobile Companion Telegram-style chat tab on dialogue open.
+                let _ = self
+                    .open_active_dialogue(
+                        npc_id.clone(),
+                        npc_name.clone(),
+                        scene.location_id.clone(),
+                        scene.game_time_hours,
+                    )
+                    .await;
                 Ok(vec![GameCommand::ConsoleNotice {
                     text: format!(
                         "AI Core ready for {} ({} known facts)",
@@ -2578,6 +4655,17 @@ impl SidecarRuntime {
                         prewarm.knowledge.nodes.len()
                     ),
                 }])
+            }
+            GameEvent::DialogueEnded {
+                npc_id,
+                game_time_hours,
+            } => {
+                let resolved = match npc_id {
+                    Some(id) => Some(self.resolve_canonical_npc_id(&id, None, None).await),
+                    None => None,
+                };
+                self.close_active_dialogue(resolved.as_deref(), game_time_hours);
+                Ok(Vec::new())
             }
             GameEvent::WorldEventOccurred(ev) => {
                 self.bump_game_time(ev.game_time);
@@ -2611,22 +4699,7 @@ impl SidecarRuntime {
                 new_game_time_hours,
             } => {
                 self.bump_game_time(new_game_time_hours);
-                let head = self.ensure_head(new_game_time_hours).await?;
-                let (next, grants) = self
-                    .orchestrator
-                    .advance_time_and_propagate(&head, new_game_time_hours)
-                    .await?;
-                if !grants.is_empty() {
-                    self.record_journal(
-                        Some(next),
-                        "rumor_propagated",
-                        format!(
-                            "Time t={new_game_time_hours:.1}h: {} new rumor ACL grants",
-                            grants.len()
-                        ),
-                        serde_json::to_value(&grants).unwrap_or_default(),
-                    );
-                }
+                let _ = self.run_daily_rumor_cron_if_needed(new_game_time_hours).await?;
                 Ok(Vec::new())
             }
             GameEvent::PlayerUtterance {
@@ -2635,6 +4708,7 @@ impl SidecarRuntime {
                 mode,
                 scene,
             } => {
+                let npc_id = self.resolve_canonical_npc_id(&npc_id, None, None).await;
                 self.bump_game_time(scene.game_time_hours);
                 // M21-2: Auto-detect player language from utterance and propagate globally to all agents & Orchestrator.
                 if let Some(new_lang) = self.language_tracker.observe_player_input(&text, None) {
@@ -2670,6 +4744,24 @@ impl SidecarRuntime {
                     .flatten()
                     .map(|n| n.name)
                     .unwrap_or_else(|| npc_id.clone());
+                let reply_audio_path = out.commands.iter().find_map(|c| match c {
+                    GameCommand::NpcSpeak { audio_path, .. } => audio_path.clone(),
+                    _ => None,
+                });
+                let mode_label = match mode {
+                    domain::InputMode::Speech => "speech",
+                    domain::InputMode::Interact => "interact",
+                };
+                let _ = self.append_active_dialogue_turn(
+                    &npc_id,
+                    &npc_name,
+                    &scene.location_id,
+                    &text,
+                    mode_label,
+                    &out.reply_text,
+                    reply_audio_path,
+                    scene.game_time_hours,
+                );
                 let scribe_in = MemoryExtractionInput {
                     npc_id: npc_id.clone(),
                     npc_name,
@@ -2825,6 +4917,21 @@ impl SidecarRuntime {
                             .materialize_directive(&entry.directive, game_time_hours)
                             .await;
                     }
+                    let directive_kinds: Vec<&'static str> = pending_entries
+                        .iter()
+                        .map(|e| e.directive.kind())
+                        .collect();
+                    self.debug_cb
+                        .emit(
+                            "scene:arrival_materialized",
+                            serde_json::json!({
+                                "location_id": location_id,
+                                "materialized_count": count,
+                                "directive_kinds": directive_kinds,
+                                "game_time_hours": game_time_hours,
+                            }),
+                        )
+                        .await;
                     self.debug_cb
                         .emit(
                             "director:scenario_materialized",
@@ -2921,6 +5028,12 @@ impl SidecarRuntime {
                 game_time_hours,
                 witnesses,
             } => {
+                let attacker_id = self.resolve_cached_canonical_id(&attacker_id);
+                let target_id = self.resolve_cached_canonical_id(&target_id);
+                let witnesses: Vec<String> = witnesses
+                    .into_iter()
+                    .map(|w| self.resolve_cached_canonical_id(&w))
+                    .collect();
                 self.bump_game_time(game_time_hours);
                 let head = self.ensure_head(game_time_hours).await?;
                 let bystander_ids: Vec<String> = witnesses
@@ -3008,7 +5121,11 @@ impl SidecarRuntime {
                     significance: 0.85,
                     perception_radius_meters: 30.0,
                     perception_channel: PerceptionChannel::Sight,
-                    propagation_radius: PropagationRadius::MaxHops(1),
+                    propagation_radius: if is_player_killer {
+                        PropagationRadius::Unbounded
+                    } else {
+                        PropagationRadius::MaxHops(2)
+                    },
                     reputation_delta: if is_player_killer { -35.0 } else { 0.0 },
                     witnesses: witnesses.clone(),
                     involved_factions: vec![],
@@ -3049,7 +5166,121 @@ impl SidecarRuntime {
                     serde_json::to_value(&ev).unwrap_or_default(),
                 );
                 let _ = self.check_and_commit_escalations(&next, game_time_hours).await?;
-                if is_player_killer {
+                // M29-2 (journal#540): Essential / major NPC death -> permanent SeveredProphecy KG record
+                // + synchronous ConsequenceDirector & Decisions layer reaction (succession/retaliation).
+                let canonical_victim = self
+                    .resolve_canonical_npc_id(&victim_id, None, Some(&victim_name))
+                    .await;
+                let victim_profile = self
+                    .world_pack
+                    .npcs
+                    .iter()
+                    .find(|n| n.id.eq_ignore_ascii_case(&canonical_victim) || n.name.eq_ignore_ascii_case(&victim_name));
+                let is_major_or_essential = victim_profile.map(|p| {
+                    let hay = format!("{} {}", p.name, p.backstory).to_ascii_lowercase();
+                    hay.contains("jarl")
+                        || hay.contains("steward")
+                        || hay.contains("commander")
+                        || hay.contains("general")
+                        || hay.contains("leader")
+                        || hay.contains("guildmaster")
+                        || hay.contains("arch-mage")
+                        || hay.contains("harbinger")
+                        || hay.contains("thane")
+                        || hay.contains("ulfric")
+                        || hay.contains("balgruuf")
+                        || hay.contains("tullius")
+                        || hay.contains("delphine")
+                        || hay.contains("esbern")
+                        || hay.contains("astrid")
+                        || hay.contains("brynjolf")
+                        || hay.contains("kodlak")
+                        || self.universal_mortality()
+                }).unwrap_or_else(|| self.universal_mortality());
+
+                if is_major_or_essential {
+                    let loc_name = self
+                        .world_pack
+                        .locations
+                        .iter()
+                        .find(|l| l.id == location_id)
+                        .map(|l| l.name.clone())
+                        .unwrap_or_else(|| location_id.clone());
+                    let sig = consequence_engine::InboundWorldSignal {
+                        signal_id: format!("sig_essential_kill_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                        game_id: self.world_pack.game_id.clone(),
+                        event_kind: "essential_npc_killed".into(),
+                        category: "succession_crisis".into(),
+                        location_id: location_id.clone(),
+                        location_name: loc_name.clone(),
+                        summary: format!(
+                            "With the death of {victim_name} in {loc_name}, the thread of prophecy is severed — factions and local leaders scramble to fill the power vacuum."
+                        ),
+                        primary_actor_id: Some(canonical_victim.clone()),
+                        primary_actor_name: Some(victim_name.clone()),
+                        secondary_actor_id: None,
+                        secondary_actor_name: None,
+                        significance: 0.98,
+                        game_time_hours,
+                        metadata: std::collections::HashMap::from([
+                            ("prophecy_severed".into(), serde_json::json!(true)),
+                            ("universal_mortality".into(), serde_json::json!(self.universal_mortality())),
+                        ]),
+                    };
+                    let mut consequence_id: Option<String> = None;
+                    let mut decisions_triggered: usize = 0;
+                    if let Ok(consequence_engine::EvaluationOutcome::Triggered { plan, .. }) =
+                        self.consequence_director
+                            .evaluate_signal(&sig, None, None, true)
+                            .await
+                    {
+                        consequence_id = Some(plan.consequence_id.clone());
+                        let mut cands = Vec::new();
+                        if let Some(peer) = self
+                            .world_pack
+                            .npcs
+                            .iter()
+                            .find(|n| n.current_location == location_id && !n.id.eq_ignore_ascii_case(&canonical_victim))
+                        {
+                            cands.push(consequence_engine::DecisionCandidate {
+                                actor_id: peer.id.clone(),
+                                actor_name: peer.name.clone(),
+                                actor_scope: consequence_engine::ActorScope::InSkyrimNpc,
+                                location_id: location_id.clone(),
+                                role: Some(peer.factions.first().cloned().unwrap_or_else(|| "hold_leader".into())),
+                                mood_score: peer.mood_score,
+                                motivations: peer.motivations.clone(),
+                            });
+                        }
+                        if let Ok(decs) = self
+                            .consequence_director
+                            .evaluate_blast_radius_decisions(&plan, &cands)
+                            .await
+                        {
+                            decisions_triggered = decs.len();
+                        }
+                    }
+                    let _ = self
+                        .push_game_command(GameCommand::ShowNotification {
+                            text: format!(
+                                "With {victim_name}'s death, the thread of prophecy is severed. The living world adapts."
+                            ),
+                        })
+                        .await;
+                    self.debug_cb
+                        .emit(
+                            "world:essential_npc_killed",
+                            serde_json::json!({
+                                "npc_id": canonical_victim,
+                                "npc_name": victim_name,
+                                "location_id": location_id,
+                                "consequence_id": consequence_id,
+                                "decisions_triggered": decisions_triggered,
+                                "prophecy_severed": true,
+                            }),
+                        )
+                        .await;
+                } else if is_player_killer {
                     let loc_name = self
                         .world_pack
                         .locations
@@ -3260,10 +5491,39 @@ impl SidecarRuntime {
                 is_completed,
             } => {
                 self.bump_game_time(game_time_hours);
-                let display_q = quest_name
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| quest_id.clone());
+                // M24-1 (#451, #456): Filter out unnamed internal engine quests, stage-0 init noise,
+                // and internal WICourier system quest (0x00039F82) before KG/reputation updates.
+                let qname_trimmed = quest_name.as_deref().map(str::trim).unwrap_or("");
+                let is_system_courier = quest_id.eq_ignore_ascii_case("0x00039F82");
+                if (qname_trimmed.is_empty() && self.world_pack.resolve_quest_event(&quest_id, stage, &location_id, game_time_hours, vec![]).is_none())
+                    || (stage == 0 && !is_completed)
+                    || is_system_courier
+                {
+                    self.debug_cb
+                        .emit(
+                            "reputation:quest_stage_ignored",
+                            serde_json::json!({
+                                "quest_id": quest_id,
+                                "quest_name": quest_name,
+                                "stage": stage,
+                                "is_completed": is_completed,
+                                "reason": if is_system_courier {
+                                    "internal_wicourier_quest"
+                                } else if stage == 0 {
+                                    "stage_zero_init"
+                                } else {
+                                    "unnamed_internal_quest"
+                                }
+                            }),
+                        )
+                        .await;
+                    return Ok(Vec::new());
+                }
+                let display_q = if !qname_trimmed.is_empty() {
+                    qname_trimmed.to_string()
+                } else {
+                    quest_id.clone()
+                };
                 let qtype = quest_type
                     .clone()
                     .filter(|s| !s.trim().is_empty())
@@ -3324,24 +5584,50 @@ impl SidecarRuntime {
                             .await;
                         (mapped_ev, true)
                     }
-                    None => (
-                        WorldEvent {
-                            id: format!("ev_quest_{quest_id}_{stage}"),
-                            event_kind: "quest_stage".into(),
-                            actor_id: "player".into(),
-                            location_id,
-                            game_time: game_time_hours,
-                            summary,
-                            significance: 0.75,
-                            perception_radius_meters: 40.0,
-                            perception_channel: PerceptionChannel::Sight,
-                            propagation_radius: PropagationRadius::MaxHops(2),
-                            reputation_delta: 15.0,
-                            witnesses,
-                            involved_factions: vec![],
-                        },
-                        false,
-                    ),
+                    None => {
+                        // M36-2 (journal#670, #675, INV-1): Unmapped private player quest stages
+                        // (e.g. Bleak Falls Barrow) MUST be scoped to WitnessesOnly (never MaxHops(2))
+                        // and phrased in-world without meta-game "Quest/stage" terminology.
+                        let witness_count = witnesses.len();
+                        let in_world_summary = if is_completed {
+                            format!("Word of deeds completed around {display_q}")
+                        } else {
+                            format!("Matters unfolding around {display_q}")
+                        };
+                        self.debug_cb
+                            .emit(
+                                "quest:stage_scoped_witnesses_only",
+                                serde_json::json!({
+                                    "quest_id": quest_id,
+                                    "display_name": display_q,
+                                    "stage": stage,
+                                    "witness_count": witness_count,
+                                    "propagation_radius": "WitnessesOnly",
+                                }),
+                            )
+                            .await;
+                        (
+                            WorldEvent {
+                                id: format!("ev_quest_{quest_id}_{stage}"),
+                                event_kind: "quest_stage".into(),
+                                actor_id: "player".into(),
+                                location_id,
+                                game_time: game_time_hours,
+                                summary: in_world_summary,
+                                significance: if is_completed { 0.75 } else { 0.35 },
+                                perception_radius_meters: 40.0,
+                                perception_channel: PerceptionChannel::Sight,
+                                propagation_radius: PropagationRadius::WitnessesOnly,
+                                // M24-1 (#456): Only award heroic reputation when `is_completed == true`.
+                                // Radiant shutdown/abort stages (stage 200/255 with is_completed == false)
+                                // must NEVER award +15 rep or wipe outlaw status!
+                                reputation_delta: if is_completed { 15.0 } else { 0.0 },
+                                witnesses,
+                                involved_factions: vec![],
+                            },
+                            false,
+                        )
+                    }
                 };
                 let next = self.orchestrator.record_world_event(&head, ev.clone()).await?;
                 self.record_journal(
@@ -3410,6 +5696,44 @@ impl SidecarRuntime {
                 is_interior,
                 mut observations,
             } => {
+                self.bump_game_time(game_time_hours);
+                if self.rumor_propagation_mode == domain::RumorPropagationMode::DailyCron {
+                    let prev_day = self.last_rumor_cron_day.load(Ordering::SeqCst);
+                    if prev_day >= 0 && domain::game_day_index(game_time_hours) > prev_day {
+                        let _ = self.run_daily_rumor_cron_if_needed(game_time_hours).await;
+                    }
+                }
+                // M26-1 (journal#526): Resolve incoming live Actor RefIDs to canonical world_pack BaseIDs
+                // so named NPCs inherit 100% of their seeded lore with zero blank duplicate KG nodes.
+                for obs in &mut observations {
+                    let canonical_id = self
+                        .resolve_canonical_npc_id(
+                            &obs.npc_id,
+                            obs.base_form_id.as_deref(),
+                            Some(&obs.npc_name),
+                        )
+                        .await;
+                    if canonical_id != obs.npc_id {
+                        obs.base_form_id = Some(canonical_id.clone());
+                        obs.npc_id = canonical_id;
+                    }
+                }
+                if let Ok(map) = self.npc_ref_to_canonical.lock() {
+                    for obs in &mut observations {
+                        for id in &mut obs.nearby_living_npcs {
+                            let k = Self::normalize_form_id(id);
+                            if let Some(c) = map.get(&k) {
+                                *id = c.clone();
+                            }
+                        }
+                        for id in &mut obs.nearby_dead_npcs {
+                            let k = Self::normalize_form_id(id);
+                            if let Some(c) = map.get(&k) {
+                                *id = c.clone();
+                            }
+                        }
+                    }
+                }
                 // M12B-1 (journal#258): Disambiguate generic/duplicate NPC names (e.g. "Whiterun Guard #707B")
                 // before trigger evaluation, auto-registration, perception storage, and overlay streaming.
                 let mut name_counts: std::collections::HashMap<String, usize> =
@@ -3731,6 +6055,61 @@ impl SidecarRuntime {
                         }
                     }
                 }
+                // M24-5 (#460, #462, #463): Emit dedicated telemetry callbacks on native quest/reward/escort acks.
+                if success {
+                    match command.as_str() {
+                        "bind_native_quest_slot" => {
+                            self.debug_cb
+                                .emit(
+                                    "native_quest:slot_started",
+                                    serde_json::json!({
+                                        "request_id": request_id,
+                                        "detail": detail,
+                                        "data": data,
+                                    }),
+                                )
+                                .await;
+                        }
+                        "advance_native_quest_slot" => {
+                            self.debug_cb
+                                .emit(
+                                    "native_quest:objective_updated",
+                                    serde_json::json!({
+                                        "request_id": request_id,
+                                        "detail": detail,
+                                        "data": data,
+                                    }),
+                                )
+                                .await;
+                        }
+                        "grant_spell" | "grant_shout" | "grant_skill_xp" | "grant_perk_points" => {
+                            self.debug_cb
+                                .emit(
+                                    "native_reward:applied",
+                                    serde_json::json!({
+                                        "request_id": request_id,
+                                        "command": command,
+                                        "detail": detail,
+                                        "data": data,
+                                    }),
+                                )
+                                .await;
+                        }
+                        "set_follow_player" => {
+                            self.debug_cb
+                                .emit(
+                                    "escort:follow_toggled",
+                                    serde_json::json!({
+                                        "request_id": request_id,
+                                        "detail": detail,
+                                        "data": data,
+                                    }),
+                                )
+                                .await;
+                        }
+                        _ => {}
+                    }
+                }
                 self.debug_cb
                     .emit(
                         "game:command_ack",
@@ -3868,6 +6247,144 @@ impl SidecarRuntime {
                         "game_time_hours": game_time_hours,
                     }),
                 );
+                // M35-4 (journal#652, #655, #659): Guarantee that opening EVERY AI courier
+                // letter creates or advances a real native Skyrim quest in Menu -> Quests.
+                if is_custom_courier_note && !lifecycle_handled {
+                    let (arc_display, arc_key) = normalize_courier_arc_title(&title);
+                    let is_ru = title.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
+                    let player_loc = self
+                        .world_loop_meta
+                        .lock()
+                        .ok()
+                        .map(|m| m.player_location.clone())
+                        .filter(|l| !l.is_empty())
+                        .unwrap_or_else(|| "whiterun".into());
+
+                    enum SlotAction {
+                        Bind {
+                            slot_index: u32,
+                            quest_id: String,
+                        },
+                        Advance {
+                            slot_index: u32,
+                            quest_id: String,
+                            stage_index: u32,
+                        },
+                        NoOp,
+                    }
+
+                    let action = if let Ok(mut slots) = self.courier_quest_slots.lock() {
+                        if let Some((slot_idx, cur_stage, qid, last_title)) = slots.get_mut(&arc_key)
+                        {
+                            if *last_title == title {
+                                SlotAction::NoOp
+                            } else {
+                                let next_stage = (*cur_stage + 10).min(50);
+                                *cur_stage = next_stage;
+                                *last_title = title.clone();
+                                SlotAction::Advance {
+                                    slot_index: *slot_idx,
+                                    quest_id: qid.clone(),
+                                    stage_index: next_stage,
+                                }
+                            }
+                        } else {
+                            let used: std::collections::HashSet<u32> =
+                                slots.values().map(|v| v.0).collect();
+                            let slot_index = (0u32..16)
+                                .find(|s| !used.contains(s))
+                                .unwrap_or((slots.len() as u32) % 16);
+                            let quest_id = format!(
+                                "courier_arc_{:02}_{}",
+                                slot_index,
+                                &uuid::Uuid::new_v4().simple().to_string()[..6]
+                            );
+                            slots.insert(
+                                arc_key.clone(),
+                                (slot_index, 10, quest_id.clone(), title.clone()),
+                            );
+                            SlotAction::Bind {
+                                slot_index,
+                                quest_id,
+                            }
+                        }
+                    } else {
+                        SlotAction::NoOp
+                    };
+
+                    match action {
+                        SlotAction::Bind {
+                            slot_index,
+                            quest_id,
+                        } => {
+                            let objective_text = if is_ru {
+                                format!("Разобраться с событиями: {arc_display}")
+                            } else {
+                                format!("Investigate: {arc_display}")
+                            };
+                            self.debug_cb
+                                .emit(
+                                    "quest:native_slot_bound_on_read",
+                                    serde_json::json!({
+                                        "quest_id": quest_id,
+                                        "slot_index": slot_index,
+                                        "arc_title": arc_display,
+                                        "letter_title": title,
+                                        "form_id": form_id,
+                                        "target_location_id": player_loc,
+                                    }),
+                                )
+                                .await;
+                            return Ok(vec![GameCommand::BindNativeQuestSlot {
+                                request_id: format!(
+                                    "req_qbind_read_{}",
+                                    &uuid::Uuid::new_v4().simple().to_string()[..8]
+                                ),
+                                quest_id,
+                                slot_index: slot_index as u8,
+                                title: arc_display,
+                                summary: title,
+                                objective_text,
+                                target_location_id: player_loc,
+                            }]);
+                        }
+                        SlotAction::Advance {
+                            slot_index,
+                            quest_id,
+                            stage_index,
+                        } => {
+                            let objective_text = if is_ru {
+                                format!("Новые вести: {title}")
+                            } else {
+                                format!("New development: {title}")
+                            };
+                            self.debug_cb
+                                .emit(
+                                    "quest:native_slot_advanced_on_read",
+                                    serde_json::json!({
+                                        "quest_id": quest_id,
+                                        "slot_index": slot_index,
+                                        "stage_index": stage_index,
+                                        "arc_title": arc_display,
+                                        "letter_title": title,
+                                        "form_id": form_id,
+                                    }),
+                                )
+                                .await;
+                            return Ok(vec![GameCommand::AdvanceNativeQuestSlot {
+                                request_id: format!(
+                                    "req_qadv_read_{}",
+                                    &uuid::Uuid::new_v4().simple().to_string()[..8]
+                                ),
+                                quest_id,
+                                slot_index: slot_index as u8,
+                                stage_index: stage_index as u16,
+                                objective_text,
+                            }]);
+                        }
+                        SlotAction::NoOp => {}
+                    }
+                }
                 Ok(Vec::new())
             }
             GameEvent::ItemAcquired {
@@ -3891,6 +6408,318 @@ impl SidecarRuntime {
                         "location_id": location_id,
                     }),
                 );
+                Ok(Vec::new())
+            }
+            GameEvent::ActorArrivedAtLocation {
+                actor_id,
+                actor_name,
+                location_id,
+                game_time_hours,
+            } => {
+                self.bump_game_time(game_time_hours);
+                self.record_journal(
+                    None,
+                    "actor_arrived",
+                    format!("{actor_name} ({actor_id}) arrived at {location_id}"),
+                    serde_json::json!({
+                        "actor_id": actor_id,
+                        "actor_name": actor_name,
+                        "location_id": location_id,
+                    }),
+                );
+                Ok(Vec::new())
+            }
+            GameEvent::QuestChoiceRecorded {
+                quest_id,
+                branch_id,
+                summary,
+                involved_npcs,
+                location_id,
+                game_time_hours,
+            } => {
+                self.bump_game_time(game_time_hours);
+                let head = self.ensure_head(game_time_hours).await?;
+                let node_id = format!(
+                    "qchoice_{}_{}",
+                    quest_id,
+                    &uuid::Uuid::new_v4().simple().to_string()[..6]
+                );
+                let mut witnesses: Vec<String> = Vec::with_capacity(involved_npcs.len());
+                for p in &involved_npcs {
+                    witnesses.push(self.resolve_canonical_npc_id(&p.npc_id, None, None).await);
+                }
+
+                let mut deltas = vec![
+                    domain::GraphDelta::UpsertNode(domain::GraphNode {
+                        id: node_id.clone(),
+                        kind: domain::NodeKind::Event,
+                        label: format!("Quest Choice: {quest_id} ({branch_id})"),
+                        summary: summary.clone(),
+                        game_time: game_time_hours,
+                        metadata: std::collections::HashMap::from([
+                            ("quest_id".into(), serde_json::json!(quest_id)),
+                            ("branch_id".into(), serde_json::json!(branch_id)),
+                            ("location_id".into(), serde_json::json!(location_id)),
+                        ]),
+                    }),
+                    domain::GraphDelta::RecordWorldEvent(domain::WorldEvent {
+                        id: node_id.clone(),
+                        event_kind: format!("quest_choice_{branch_id}"),
+                        actor_id: "player".into(),
+                        location_id: location_id.clone(),
+                        game_time: game_time_hours,
+                        summary: summary.clone(),
+                        significance: 0.65,
+                        perception_radius_meters: 15.0,
+                        perception_channel: domain::PerceptionChannel::Sight,
+                        propagation_radius: domain::PropagationRadius::WitnessesOnly,
+                        reputation_delta: 0.0,
+                        witnesses: witnesses.clone(),
+                        involved_factions: vec![],
+                    }),
+                ];
+
+                let mut mood_updates: Vec<(String, i16, String)> = Vec::new();
+                for (idx, p) in involved_npcs.iter().enumerate() {
+                    let canonical_id = witnesses[idx].clone();
+                    // Strict INV-1: ONLY directly involved participants receive [FACT] grant.
+                    deltas.push(domain::GraphDelta::GrantAcl(domain::AclGrant {
+                        node_id: node_id.clone(),
+                        scope: domain::AclScope::Npc(canonical_id.clone()),
+                        known_since_game_time: game_time_hours,
+                        certainty: 1.0,
+                        distortion_note: if p.personal_note.trim().is_empty() {
+                            None
+                        } else {
+                            Some(p.personal_note.clone())
+                        },
+                        provenance: Some(domain::EpistemicProvenance::SawFirsthand),
+                    }));
+                    if p.mood_delta != 0 {
+                        deltas.push(domain::GraphDelta::AdjustNpcMood {
+                            npc_id: canonical_id.clone(),
+                            delta: p.mood_delta,
+                            reason: format!("Quest choice {quest_id}:{branch_id}"),
+                        });
+                        mood_updates.push((canonical_id.clone(), p.mood_delta, p.personal_note.clone()));
+                    }
+                    if p.relationship_delta.abs() > f32::EPSILON {
+                        deltas.push(domain::GraphDelta::AdjustDirectedRelationship {
+                            source_npc_id: canonical_id,
+                            target_id: "player".into(),
+                            delta: p.relationship_delta,
+                            reason: format!("Quest choice {quest_id}:{branch_id}"),
+                            game_time: game_time_hours,
+                        });
+                    }
+                }
+
+                let new_commit = self
+                    .kg
+                    .append_commit(
+                        &head,
+                        game_time_hours,
+                        format!("QuestChoice: {quest_id} ({branch_id})"),
+                        None,
+                        deltas,
+                    )
+                    .await?;
+
+                for (npc_id, delta, note) in mood_updates {
+                    let new_score = self
+                        .kg
+                        .query_for_npc(&new_commit, &npc_id, game_time_hours)
+                        .await
+                        .ok()
+                        .and_then(|v| v.npc_profile.map(|n| n.mood_score))
+                        .unwrap_or(50);
+                    self.debug_cb
+                        .emit(
+                            "npc:mood_updated",
+                            serde_json::json!({
+                                "npc_id": npc_id,
+                                "delta": delta,
+                                "mood_score": new_score,
+                                "emotional_state": domain::describe_mood_qualitative(new_score),
+                                "reason": note,
+                            }),
+                        )
+                        .await;
+                }
+                self.debug_cb
+                    .emit(
+                        "epistemic:fact_vs_rumor_tagged",
+                        serde_json::json!({
+                            "node_id": node_id,
+                            "quest_id": quest_id,
+                            "branch_id": branch_id,
+                            "fact_recipients": witnesses,
+                            "tag": "FACT",
+                            "rumor_recipients_initial": 0,
+                        }),
+                    )
+                    .await;
+                Ok(Vec::new())
+            }
+            GameEvent::PlayerJailEvent {
+                kind,
+                hold_id,
+                bounty_paid,
+                days_jailed,
+                witnesses,
+                game_time_hours,
+            } => {
+                self.bump_game_time(game_time_hours);
+                let head = self.ensure_head(game_time_hours).await?;
+                let mut canonical_witnesses = Vec::with_capacity(witnesses.len());
+                for w in &witnesses {
+                    canonical_witnesses.push(self.resolve_canonical_npc_id(w, None, None).await);
+                }
+                let (event_kind, rep_delta, summary) = match kind {
+                    domain::protocol::JailEventKind::Jailed => (
+                        "player_jailed",
+                        -10.0f32,
+                        format!("The player was arrested and locked in {hold_id} dungeon ({days_jailed} day(s))."),
+                    ),
+                    domain::protocol::JailEventKind::ServedTime => (
+                        "player_served_sentence",
+                        8.0f32,
+                        format!("The player honestly served {days_jailed} day(s) in {hold_id} jail, paying their debt to the hold."),
+                    ),
+                    domain::protocol::JailEventKind::FinePaid => (
+                        "player_paid_bounty",
+                        5.0f32,
+                        format!("The player paid a {bounty_paid}-septim bounty to clear their name in {hold_id}."),
+                    ),
+                    domain::protocol::JailEventKind::Escaped => (
+                        "player_jail_escaped",
+                        -20.0f32,
+                        format!("The player broke out of {hold_id} prison and fled as a wanted fugitive!"),
+                    ),
+                };
+                if kind == domain::protocol::JailEventKind::Escaped {
+                    if let Ok(mut sim) = self.world_sim.lock() {
+                        sim.record_external_impact(&hold_id, "jailbreak_fugitive_sighting");
+                    }
+                }
+                let node_id = format!(
+                    "jail_{}_{}",
+                    event_kind,
+                    &uuid::Uuid::new_v4().simple().to_string()[..6]
+                );
+                let mut deltas = vec![
+                    domain::GraphDelta::UpsertNode(domain::GraphNode {
+                        id: node_id.clone(),
+                        kind: domain::NodeKind::Event,
+                        label: format!("Hold Justice: {event_kind} @ {hold_id}"),
+                        summary: summary.clone(),
+                        game_time: game_time_hours,
+                        metadata: std::collections::HashMap::from([
+                            ("hold_id".into(), serde_json::json!(hold_id)),
+                            ("jail_event_kind".into(), serde_json::json!(kind)),
+                            ("bounty_paid".into(), serde_json::json!(bounty_paid)),
+                            ("days_jailed".into(), serde_json::json!(days_jailed)),
+                        ]),
+                    }),
+                    domain::GraphDelta::RecordWorldEvent(domain::WorldEvent {
+                        id: node_id.clone(),
+                        event_kind: event_kind.into(),
+                        actor_id: "player".into(),
+                        location_id: hold_id.clone(),
+                        game_time: game_time_hours,
+                        summary: summary.clone(),
+                        significance: if kind == domain::protocol::JailEventKind::Escaped { 0.85 } else { 0.60 },
+                        perception_radius_meters: 25.0,
+                        perception_channel: domain::PerceptionChannel::Sight,
+                        propagation_radius: domain::PropagationRadius::MaxHops(1),
+                        reputation_delta: rep_delta,
+                        witnesses: canonical_witnesses.clone(),
+                        involved_factions: vec![hold_id.clone()],
+                    }),
+                ];
+                for w in &canonical_witnesses {
+                    deltas.push(domain::GraphDelta::GrantAcl(domain::AclGrant {
+                        node_id: node_id.clone(),
+                        scope: domain::AclScope::Npc(w.clone()),
+                        known_since_game_time: game_time_hours,
+                        certainty: 1.0,
+                        distortion_note: None,
+                        provenance: Some(domain::EpistemicProvenance::SawFirsthand),
+                    }));
+                }
+                if canonical_witnesses.is_empty()
+                    && matches!(
+                        kind,
+                        domain::protocol::JailEventKind::ServedTime
+                            | domain::protocol::JailEventKind::FinePaid
+                    )
+                {
+                    // Official hold court record when player pays fine or serves time honestly.
+                    deltas.push(domain::GraphDelta::GrantAcl(domain::AclGrant {
+                        node_id: node_id.clone(),
+                        scope: domain::AclScope::Location(hold_id.clone()),
+                        known_since_game_time: game_time_hours,
+                        certainty: 0.9,
+                        distortion_note: Some("Hold court ledger".into()),
+                        provenance: Some(domain::EpistemicProvenance::RumorViaFaction {
+                            faction_id: hold_id.clone(),
+                        }),
+                    }));
+                }
+                let new_commit = self
+                    .kg
+                    .append_commit(
+                        &head,
+                        game_time_hours,
+                        format!("PlayerJailEvent: {event_kind} @ {hold_id}"),
+                        None,
+                        deltas,
+                    )
+                    .await?;
+                self.debug_cb
+                    .emit(
+                        "crime:jail_event_recorded",
+                        serde_json::json!({
+                            "commit_id": new_commit,
+                            "node_id": node_id,
+                            "kind": kind,
+                            "hold_id": hold_id,
+                            "bounty_paid": bounty_paid,
+                            "days_jailed": days_jailed,
+                            "witnesses": canonical_witnesses,
+                            "reputation_delta": rep_delta,
+                        }),
+                    )
+                    .await;
+                Ok(Vec::new())
+            }
+            GameEvent::BranchingChoiceSelected {
+                npc_id: _,
+                tree_id,
+                node_id,
+                choice_id,
+                quest_hook_id,
+                game_time_hours,
+            } => {
+                self.bump_game_time(game_time_hours);
+                if self
+                    .select_branching_choice(&tree_id, &node_id, &choice_id)
+                    .await
+                    .is_err()
+                {
+                    self.debug_cb
+                        .emit(
+                            "dialogue:branching_choice_selected",
+                            serde_json::json!({
+                                "tree_id": tree_id,
+                                "node_id": node_id,
+                                "choice_id": choice_id,
+                                "next_node_id": serde_json::Value::Null,
+                                "quest_hook_id": quest_hook_id,
+                            }),
+                        )
+                        .await;
+                }
                 Ok(Vec::new())
             }
         }
@@ -3917,7 +6746,27 @@ struct WsClientGuard {
 
 impl Drop for WsClientGuard {
     fn drop(&mut self) {
-        self.runtime.connected_clients.fetch_sub(1, Ordering::SeqCst);
+        let prev = self.runtime.connected_clients.fetch_sub(1, Ordering::SeqCst);
+        // M24-1 (#461): When the last game WS client disconnects, automatically disarm
+        // world_sim_ticker & life_loop and seal/flush the active SQLite audit session.
+        if prev == 1 {
+            self.runtime.disarm_life_loop("ws_client_disconnected");
+            let rt = Arc::clone(&self.runtime);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = rt.session_audit.seal_active_session().await;
+                    rt.debug_cb
+                        .emit(
+                            "sidecar:sim_paused_on_disconnect",
+                            serde_json::json!({
+                                "reason": "ws_client_disconnected",
+                                "connected_ws_clients": 0
+                            }),
+                        )
+                        .await;
+                });
+            }
+        }
     }
 }
 
@@ -4585,6 +7434,7 @@ mod tests {
         // 1. PerceptionSnapshot updates LivePerceptionStore with ZERO new KG commits!
         let obs = domain::NpcLiveAwareness {
             npc_id: "0x0002BF9E".into(),
+            base_form_id: None,
             npc_name: "Ralof".into(),
             location_id: "helgen".into(),
             is_interior: true,
@@ -4812,6 +7662,7 @@ mod tests {
         let runtime = build_runtime();
         let calm = domain::NpcLiveAwareness {
             npc_id: "0x0001A66A".into(),
+            base_form_id: None,
             npc_name: "Amren".into(),
             location_id: "whiterun".into(),
             is_interior: false,
@@ -4964,6 +7815,8 @@ mod tests {
                     quest_archetypes: vec![],
                     is_dead: false,
                     birthsign: None,
+
+                    mood_score: 50,
                 },
                 domain::NpcProfile {
                     id: "stalker_barkeep".into(),
@@ -4986,6 +7839,8 @@ mod tests {
                     quest_archetypes: vec![],
                     is_dead: false,
                     birthsign: None,
+
+                    mood_score: 50,
                 },
             ],
             global_lore: vec![domain::GraphNode {
@@ -5137,6 +7992,7 @@ mod tests {
         // 3. Feed 6 NPCs via PerceptionSnapshot: 3 within 20m, 3 outside (24m-35m).
         let make_obs = |id: &str, name: &str, dist: f32| domain::NpcLiveAwareness {
             npc_id: id.into(),
+            base_form_id: None,
             npc_name: name.into(),
             location_id: "whiterun".into(),
             is_interior: false,
@@ -5279,6 +8135,7 @@ mod tests {
         for (id, name, dist) in base_ids {
             obs_list.push(domain::NpcLiveAwareness {
                 npc_id: id.into(),
+                base_form_id: None,
                 npc_name: name.into(),
                 location_id: "whiterun".into(),
                 is_interior: false,
@@ -5408,6 +8265,7 @@ mod tests {
             npcs.iter()
                 .map(|(id, name, dist)| domain::NpcLiveAwareness {
                     npc_id: (*id).into(),
+                    base_form_id: None,
                     npc_name: (*name).into(),
                     location_id: "whiterun".into(),
                     is_interior: false,
@@ -5637,6 +8495,7 @@ mod tests {
                 observations: vec![
                     domain::NpcLiveAwareness {
                         npc_id: "0x001000F7".into(),
+                        base_form_id: None,
                         npc_name: "Whiterun Guard".into(),
                         location_id: "whiterun".into(),
                         is_interior: false,
@@ -5660,6 +8519,7 @@ mod tests {
                     },
                     domain::NpcLiveAwareness {
                         npc_id: "0x0001A66A".into(),
+                        base_form_id: None,
                         npc_name: "Amren".into(),
                         location_id: "whiterun".into(),
                         is_interior: false,
@@ -5838,6 +8698,7 @@ mod tests {
 
         let make_obs = |id: &str, name: &str, loc: &str, dist: f32, gt: f64| domain::NpcLiveAwareness {
             npc_id: id.into(),
+            base_form_id: None,
             npc_name: name.into(),
             location_id: loc.into(),
             is_interior: false,
@@ -5883,6 +8744,32 @@ mod tests {
         let whiterun_pool = runtime.select_economy_circle();
         assert_eq!(whiterun_pool.len(), 5, "Active spawn-zone pool must cap at 5 NPCs");
         assert!(whiterun_pool.iter().all(|m| m.location_id == "whiterun"));
+
+        // 3b. Seed a concrete Whiterun local event so M26-1 gossip/event banter gate allows grounded banter.
+        runtime.bump_game_time(20.0);
+        let head_before = runtime.kg.head().await.unwrap().unwrap();
+        let _ = runtime
+            .orchestrator
+            .record_world_event(
+                &head_before,
+                WorldEvent {
+                    id: "ev_m14_whiterun_market_dispute".into(),
+                    event_kind: "market_dispute".into(),
+                    actor_id: "0x00013BAA".into(),
+                    location_id: "whiterun".into(),
+                    game_time: 20.0,
+                    summary: "A loud argument broke out over caravan tariffs in Whiterun market.".into(),
+                    significance: 0.7,
+                    perception_radius_meters: 40.0,
+                    perception_channel: PerceptionChannel::Sight,
+                    propagation_radius: PropagationRadius::MaxHops(1),
+                    reputation_delta: 0.0,
+                    witnesses: vec!["0x00013BAA".into(), "0x00013BAB".into()],
+                    involved_factions: vec![],
+                },
+            )
+            .await
+            .unwrap();
 
         // 4. Run AI Life Loop tick -> verifies radiant banter between top 2 Whiterun NPCs + KG commit.
         let tick_wr = runtime.run_ai_life_tick(true).await.unwrap();
@@ -6167,6 +9054,7 @@ mod tests {
             use_llm: true, // MockLlmAdapter returns non-JSON -> tests graceful fallback to Skyrim catalog
             min_significance: 0.1,
             cooldown_secs: 60,
+            per_arc_cooldown_secs: 0,
             max_per_session: 10,
             experimental_quest_sequels: true,
         });
@@ -6205,7 +9093,8 @@ mod tests {
             }
         }
         assert!(saw_courier, "auto-director must dispatch SpawnCourierNote via SkyrimGameStreamAdapter");
-        assert!(saw_custom_item, "auto-director must dispatch SpawnCustomItem via SkyrimGameStreamAdapter");
+        // M24-1 (#448): Auto world-event consequences must NOT inject unsolicited swords into player inventory.
+        assert!(!saw_custom_item, "auto-director must NOT unconditionally dispatch SpawnCustomItem into player inventory");
         assert!(saw_consequence_hud, "auto-director must emit [CONSEQUENCE] HUD event");
 
         // 2. Immediate second world-sim tick MUST be rate-limited by cooldown (zero spam).
@@ -6221,6 +9110,116 @@ mod tests {
         if std::env::var("MULTITOOL_CALLBACK_URL").is_ok() {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn m24_1_playtest_bugfixes_quest_stage_rep_filter_and_ws_disconnect_pause() {
+        let runtime = build_runtime();
+
+        // 1. Arm on SessionLoad.
+        let _ = runtime
+            .process_game_event(GameEvent::SessionLoad {
+                save_name: "M24_1_Test".into(),
+                commit_id: String::new(),
+                player_name: Some("James".into()),
+            })
+            .await
+            .unwrap();
+        assert!(runtime.ai_life_status().armed);
+
+        // 2. Unnamed internal quest & stage-0 & WICourier (0x00039F82) must be ignored
+        // and emit `reputation:quest_stage_ignored`.
+        let head_before = runtime.ensure_head(10.0).await.unwrap();
+        let _ = runtime
+            .process_game_event(GameEvent::QuestStageChanged {
+                quest_id: "0x000C7919".into(),
+                stage: 0,
+                location_id: "whiterun".into(),
+                game_time_hours: 10.1,
+                summary: "Quest 0x000C7919 advanced to stage 0".into(),
+                witnesses: vec![],
+                quest_name: None,
+                quest_type: Some("Quest".into()),
+                is_completed: false,
+            })
+            .await
+            .unwrap();
+        let _ = runtime
+            .process_game_event(GameEvent::QuestStageChanged {
+                quest_id: "0x00039F82".into(),
+                stage: 200,
+                location_id: "whiterun".into(),
+                game_time_hours: 10.2,
+                summary: "Quest 'Courier' (0x00039F82) advanced to stage 200".into(),
+                witnesses: vec![],
+                quest_name: Some("Courier".into()),
+                quest_type: Some("Quest".into()),
+                is_completed: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime.ensure_head(10.2).await.unwrap(),
+            head_before,
+            "hidden/stage-0/WICourier quests must not commit to KG"
+        );
+
+        // 3. Radiant abort (stage 200, is_completed: false) must award 0.0 reputation (never wipe outlaw rep).
+        let _ = runtime
+            .process_game_event(GameEvent::CrimeDetected {
+                actor_id: "player".into(),
+                crime_kind: "assault".into(),
+                location_id: "whiterun".into(),
+                game_time_hours: 10.3,
+                witnesses: vec!["npc_alvor".into()],
+                reputation_delta: -60.0,
+            })
+            .await
+            .unwrap();
+        let _ = runtime
+            .process_game_event(GameEvent::QuestStageChanged {
+                quest_id: "0x000CA439".into(),
+                stage: 200,
+                location_id: "whiterun".into(),
+                game_time_hours: 10.4,
+                summary: "Quest 'Rare Gifts' (0x000CA439) advanced to stage 200".into(),
+                witnesses: vec![],
+                quest_name: Some("Rare Gifts".into()),
+                quest_type: Some("Miscellaneous".into()),
+                is_completed: false,
+            })
+            .await
+            .unwrap();
+        let head_after = runtime.ensure_head(10.4).await.unwrap();
+        let events = runtime.kg.list_world_events(&head_after).await.unwrap();
+        let radiant_ev = events
+            .iter()
+            .find(|e| e.id == "ev_quest_0x000CA439_200")
+            .expect("radiant stage 200 event recorded");
+        assert_eq!(
+            radiant_ev.reputation_delta, 0.0,
+            "radiant quest stage 200 (is_completed=false) must NOT award heroic reputation"
+        );
+
+        // 4. Diverse weapon registry has >= 10 distinct item archetypes (#450).
+        let reg = crate::scenario_router::SkyrimArchetypeRegistry::new();
+        let item_count = reg.list().iter().filter(|e| e.kind == "item").count();
+        assert!(item_count >= 12, "expected diverse weapon/item pool, got {item_count}");
+
+        // 5. Dropping the last WsClientGuard disarms life_loop & emits `sidecar:sim_paused_on_disconnect`.
+        runtime.connected_clients.fetch_add(1, Ordering::SeqCst);
+        {
+            let _guard = WsClientGuard {
+                runtime: runtime.clone(),
+            };
+            assert_eq!(runtime.connected_ws_clients(), 1);
+        }
+        assert_eq!(runtime.connected_ws_clients(), 0);
+        assert!(
+            !runtime.ai_life_status().armed,
+            "disconnecting last WS client must disarm world_sim & life_loop"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
 
     #[tokio::test]
@@ -6255,6 +9254,10 @@ mod tests {
                     body: "Frost trolls attacked orc hunters near our bridge! Please help!".into(),
                     target_location_id: "riverwood".into(),
                     reward_currency: 500,
+
+                    arc_id: None,
+
+                    part_number: 1,
                 },
                 consequence_engine::GameDirective::SpawnSkirmish {
                     encounter_id: "enc_m17_orcs_trolls".into(),
@@ -6431,8 +9434,8 @@ mod tests {
         while let Ok(env) = rx.try_recv() {
             if let GameCommand::SpawnCourierNote { body, .. } = env.body {
                 assert!(
-                    body.contains("James"),
-                    "Courier note body must address player by real character name 'James': {body}"
+                    !body.contains("James"),
+                    "M35-2 (journal#650): Courier note body must be an impersonal public bulletin without player name 'James': {body}"
                 );
                 assert!(
                     !body.contains("Dragonborn"),
@@ -6484,6 +9487,7 @@ mod tests {
 
         let mk_obs = |drawn: bool, t: f64| domain::NpcLiveAwareness {
             npc_id: "whiterun_guard".into(),
+            base_form_id: None,
             npc_name: "Whiterun Guard".into(),
             location_id: "whiterun".into(),
             is_interior: false,
@@ -6629,6 +9633,10 @@ mod tests {
                 body: "Open this letter to begin.".into(),
                 target_location_id: "riverwood".into(),
                 reward_currency: 450,
+
+                arc_id: None,
+
+                part_number: 1,
             }],
             stages: vec![
                 QuestStageSpec {
@@ -6638,6 +9646,8 @@ mod tests {
                         location_id: "riverwood".into(),
                     },
                     on_enter_spawns: vec![],
+                    branches: vec![],
+                    is_terminal: false,
                 },
                 QuestStageSpec {
                     stage_id: "s2_slay".into(),
@@ -6647,6 +9657,8 @@ mod tests {
                         target_name: "Coven Adept".into(),
                     },
                     on_enter_spawns: vec![],
+                    branches: vec![],
+                    is_terminal: true,
                 },
             ],
             failure_rules: vec![],
@@ -6655,12 +9667,14 @@ mod tests {
                 reward_item_tag: None,
                 reputation_delta: 20.0,
                 aftermath_summary: "The Riverwood coven has been defeated.".into(),
+                reward_directives: vec![],
             },
             on_failure: QuestOutcomeSpec {
                 reward_currency: 0,
                 reward_item_tag: None,
                 reputation_delta: -10.0,
                 aftermath_summary: "The coven escaped.".into(),
+                reward_directives: vec![],
             },
             source_quest_id: Some("MQ103".into()),
         };
@@ -6748,6 +9762,8 @@ mod tests {
                     location_id: "whiterun".into(),
                 },
                 on_enter_spawns: vec![],
+                branches: vec![],
+                is_terminal: true,
             }],
             failure_rules: vec![QuestFailureRule::TimeExpired {
                 deadline_hours: 50.0,
@@ -6757,12 +9773,14 @@ mod tests {
                 reward_item_tag: None,
                 reputation_delta: 5.0,
                 aftermath_summary: "Delivered on time.".into(),
+                reward_directives: vec![],
             },
             on_failure: QuestOutcomeSpec {
                 reward_currency: 0,
                 reward_item_tag: None,
                 reputation_delta: -5.0,
                 aftermath_summary: "Missed the deadline.".into(),
+                reward_directives: vec![],
             },
             source_quest_id: None,
         };
@@ -7188,4 +10206,1938 @@ mod tests {
             "Expected language:updated callback with effective_code=ru"
         );
     }
+
+    #[tokio::test]
+    async fn m24_2_pasm_contract_repair_and_durable_npc_sessions_e2e() {
+        use adapter_kg_sqlite::SqliteKnowledgeGraph;
+        use adapter_mcp_world::PortableWorldMcpAdapter;
+        use adapter_tts::ProfileStubTtsAdapter;
+        use consequence_engine::{DirectorLlmPort, InboundWorldSignal, KnowledgeSnapshot};
+        use domain::{
+            AgentOrchestrator, GraphDistancePropagator, InputMode, LLMPort, LlmMemoryExtractor,
+            LlmRequest, LlmResponse, MemoryExtractionInput, MemoryExtractorPort,
+            NpcConversationStore, SceneContext, ToolKind,
+        };
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Mock LLM that intentionally returns malformed JSON on attempt 1 of every contract
+        // (Memory Scribe, Worldview, Consequence Director) and valid JSON on attempt 2, while
+        // also recording conversation_id, history_messages, and ActionDecision tools.
+        struct RepairAndSessionMockLlm {
+            scribe_attempts: AtomicUsize,
+            worldview_attempts: AtomicUsize,
+            director_attempts: AtomicUsize,
+            seen_dialogue_conv_ids: Mutex<Vec<Option<String>>>,
+            seen_dialogue_history_lens: Mutex<Vec<usize>>,
+            action_decision_had_query_tool: Mutex<bool>,
+        }
+
+        #[async_trait::async_trait]
+        impl LLMPort for RepairAndSessionMockLlm {
+            async fn generate(&self, req: LlmRequest) -> domain::DomainResult<LlmResponse> {
+                if req.state_augmentation.contains("memory_scribe") {
+                    let n = self.scribe_attempts.fetch_add(1, Ordering::SeqCst);
+                    let reply = if n == 0 {
+                        "NOT VALID JSON {{{".to_string()
+                    } else {
+                        r#"{"personal_facts":[{"summary":"Player promised to watch the gates.","subject_id":"player","importance":0.8,"hud_memory_notice":"Amren will remember your pledge."}],"relationship_shifts":[{"delta":3.0,"reason":"Offered aid","add_trait":null}],"gossip_candidates":[]}"#.to_string()
+                    };
+                    return Ok(LlmResponse {
+                        reply_text: reply,
+                        tool_calls: vec![],
+                        relationship_delta: None,
+                        new_trait: None,
+                        usage: None,
+                    });
+                }
+                if req.state_augmentation.contains("worldview_opinion") {
+                    let n = self.worldview_attempts.fetch_add(1, Ordering::SeqCst);
+                    let reply = if n == 0 {
+                        r#"{"stance":"Bad sentiment","sentiment":"banana"}"#.to_string()
+                    } else {
+                        r#"{"stance":"Whiterun must stay vigilant after the raid.","sentiment":"uneasy","spoken_thought":"Trouble on the roads again...","hud_memory_notice":null}"#.to_string()
+                    };
+                    return Ok(LlmResponse {
+                        reply_text: reply,
+                        tool_calls: vec![],
+                        relationship_delta: None,
+                        new_trait: None,
+                        usage: None,
+                    });
+                }
+                if req.state_augmentation.contains("consequence_director_draft") {
+                    let n = self.director_attempts.fetch_add(1, Ordering::SeqCst);
+                    let reply = if n == 0 {
+                        "{broken".to_string()
+                    } else {
+                        r#"{"aftermath_summary":"Stray wolves spooked Pelagia Farm's livestock.","local_actor_memory":"Heard wolves harassed Pelagia Farm.","contract_sender":"Severio Pelagia","contract_title":"Wolves at Pelagia Farm","contract_body":"Traveler, help drive wolves away from Pelagia Farm outside Whiterun.","reward_currency":350,"custom_item_name":null,"custom_item_lore":null,"base_archetype_id":"0x00013989","power_multiplier":1.0,"agent_reaction_prompt":"Locals worry about livestock.","authored_quest":null,"skip_sequel_reason":null}"#.to_string()
+                    };
+                    return Ok(LlmResponse {
+                        reply_text: reply,
+                        tool_calls: vec![],
+                        relationship_delta: None,
+                        new_trait: None,
+                        usage: None,
+                    });
+                }
+
+                if req.state_augmentation.contains("ACTION_DECISION") {
+                    if req.available_tools.iter().any(|t| t.kind == ToolKind::Query) {
+                        *self.action_decision_had_query_tool.lock().unwrap() = true;
+                    }
+                    return Ok(LlmResponse {
+                        reply_text: "NONE".into(),
+                        tool_calls: vec![],
+                        relationship_delta: None,
+                        new_trait: None,
+                        usage: None,
+                    });
+                }
+
+                self.seen_dialogue_conv_ids
+                    .lock()
+                    .unwrap()
+                    .push(req.conversation_id.clone());
+                self.seen_dialogue_history_lens
+                    .lock()
+                    .unwrap()
+                    .push(req.history_messages.len());
+                Ok(LlmResponse {
+                    reply_text: format!("Well met in Whiterun (turn reply to: {}).", req.user_message),
+                    tool_calls: vec![],
+                    relationship_delta: None,
+                    new_trait: None,
+                    usage: None,
+                })
+            }
+        }
+
+        let mock_llm = Arc::new(RepairAndSessionMockLlm {
+            scribe_attempts: AtomicUsize::new(0),
+            worldview_attempts: AtomicUsize::new(0),
+            director_attempts: AtomicUsize::new(0),
+            seen_dialogue_conv_ids: Mutex::new(Vec::new()),
+            seen_dialogue_history_lens: Mutex::new(Vec::new()),
+            action_decision_had_query_tool: Mutex::new(false),
+        });
+
+        let cb: Arc<dyn domain::DebugCallbackPort> =
+            Arc::new(EnvHttpDebugCallback::from_env());
+
+        // 1. Memory Scribe repair loop
+        let scribe = LlmMemoryExtractor::new(mock_llm.clone()).with_debug_cb(cb.clone());
+        let proposals = scribe
+            .extract(&MemoryExtractionInput {
+                npc_id: "0x0001A66A".into(),
+                npc_name: "Amren".into(),
+                speaker_text: "I promise to help watch the Whiterun gates.".into(),
+                npc_reply: "Thank you, friend.".into(),
+                scene: SceneContext {
+                    location_id: "whiterun".into(),
+                    game_time_hours: 12.0,
+                    weather: Some("Clear".into()),
+                    player_activity: None,
+                    npc_activity: None,
+                    nearby_npcs: vec![],
+                    nearby_items: vec![],
+                },
+                game_time: 12.0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(mock_llm.scribe_attempts.load(Ordering::SeqCst), 2);
+        assert!(!proposals.is_empty());
+
+        // 2. Consequence Director repair loop
+        let dir_adapter = director_adapters::SkyrimLlmDirectorAdapter {
+            llm: mock_llm.clone(),
+            archetypes: Arc::new(scenario_router::SkyrimArchetypeRegistry::default()),
+            language_tracker: Arc::new(domain::LanguageTracker::default()),
+            debug_cb: cb.clone(),
+        };
+        let draft = dir_adapter
+            .synthesize_consequence(
+                &InboundWorldSignal {
+                    signal_id: "sig_m24_2".into(),
+                    game_id: "skyrim".into(),
+                    event_kind: "wolf_raid".into(),
+                    category: "wildlife".into(),
+                    location_id: "whiterun".into(),
+                    location_name: "Whiterun".into(),
+                    summary: "Wolves approached Pelagia Farm".into(),
+                    primary_actor_id: Some("0x0001A66A".into()),
+                    primary_actor_name: Some("Amren".into()),
+                    secondary_actor_id: None,
+                    secondary_actor_name: None,
+                    significance: 0.85,
+                    game_time_hours: 12.0,
+                    metadata: HashMap::new(),
+                },
+                &KnowledgeSnapshot {
+                    location_id: "whiterun".into(),
+                    location_name: "Whiterun".into(),
+                    local_actors: vec![],
+                    recent_facts: vec![],
+                    player_standing: 0.0,
+                    player_name: Some("Loki".into()),
+                    player_quests: vec![],
+                },
+                "0x00013989",
+            )
+            .await
+            .unwrap()
+            .expect("repaired ConsequenceDraft expected");
+        assert_eq!(mock_llm.director_attempts.load(Ordering::SeqCst), 2);
+        assert!(draft.aftermath_summary.contains("Pelagia Farm"));
+
+        // 3. Durable Per-NPC Session across sidecar restart + compaction + ActionDecision tool check
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "skyrim_ai_m24_2_e2e_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let sessions_path = tmp_dir.join("npc_sessions.json");
+        let pack = Arc::new(load_world_pack());
+        let npc_id = pack
+            .npcs
+            .iter()
+            .find(|n| !n.is_dead && n.current_location == "whiterun")
+            .or_else(|| pack.npcs.iter().find(|n| !n.is_dead))
+            .expect("living npc in world pack")
+            .id
+            .clone();
+        let kg = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(pack.clone()),
+        );
+        let root = kg.init_from_world_pack(&pack, 10.0).await.unwrap();
+
+        let orch1 = AgentOrchestrator::new(
+            pack.clone(),
+            kg.clone(),
+            Arc::new(GraphDistancePropagator),
+            mock_llm.clone(),
+            Arc::new(ProfileStubTtsAdapter),
+            Arc::new(PortableWorldMcpAdapter::new(pack.supported_tools.clone())),
+        )
+        .with_npc_sessions(Arc::new(NpcConversationStore::open(sessions_path.clone(), 4)))
+        .with_debug_callback(cb.clone());
+
+        let scene = SceneContext {
+            location_id: "whiterun".into(),
+            game_time_hours: 10.5,
+            weather: Some("Clear".into()),
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec![npc_id.clone()],
+            nearby_items: vec![],
+        };
+        let t1 = orch1
+            .handle_player_input(&root, &npc_id, "Hello there!", InputMode::Speech, &scene)
+            .await
+            .unwrap();
+        // Worldview repair check
+        let ev_commit = orch1
+            .record_world_event(
+                &t1.new_commit_id,
+                domain::WorldEvent {
+                    id: "ev_m24_2_raid".into(),
+                    event_kind: "wolf_raid".into(),
+                    actor_id: "wolves".into(),
+                    location_id: "whiterun".into(),
+                    summary: "Wolves prowled outside Whiterun.".into(),
+                    game_time: 10.6,
+                    significance: 0.85,
+                    witnesses: vec![npc_id.clone()],
+                    involved_factions: vec![],
+                    propagation_radius: domain::PropagationRadius::MaxHops(1),
+                    reputation_delta: 0.0,
+                    perception_channel: domain::PerceptionChannel::Sight,
+                    perception_radius_meters: 30.0,
+                },
+            )
+            .await
+            .unwrap();
+        let wv = orch1
+            .synthesize_worldview_for_npc(
+                &ev_commit,
+                &npc_id,
+                10.7,
+                &domain::WorldviewSynthesisConfig::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mock_llm.worldview_attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(wv.opinions.len(), 1);
+        assert_eq!(wv.opinions[0].sentiment, "uneasy");
+
+        // Simulate sidecar restart: brand new AgentOrchestrator loading same sessions_path!
+        let orch2 = AgentOrchestrator::new(
+            pack.clone(),
+            kg.clone(),
+            Arc::new(GraphDistancePropagator),
+            mock_llm.clone(),
+            Arc::new(ProfileStubTtsAdapter),
+            Arc::new(PortableWorldMcpAdapter::new(pack.supported_tools.clone())),
+        )
+        .with_npc_sessions(Arc::new(NpcConversationStore::open(sessions_path.clone(), 4)))
+        .with_debug_callback(cb.clone());
+
+        let t2 = orch2
+            .handle_player_input(&wv.new_commit_id, &npc_id, "Any news on the wolves?", InputMode::Speech, &scene)
+            .await
+            .unwrap();
+        let _t3 = orch2
+            .handle_player_input(&t2.new_commit_id, &npc_id, "I will handle them tonight.", InputMode::Speech, &scene)
+            .await
+            .unwrap();
+
+        let conv_ids = mock_llm.seen_dialogue_conv_ids.lock().unwrap().clone();
+        assert_eq!(conv_ids.len(), 3);
+        assert!(conv_ids[0].is_some());
+        assert_eq!(conv_ids[0], conv_ids[1], "conversation_id must survive sidecar restart");
+        assert_eq!(conv_ids[1], conv_ids[2], "conversation_id must survive compaction");
+
+        let hist_lens = mock_llm.seen_dialogue_history_lens.lock().unwrap().clone();
+        assert_eq!(hist_lens[0], 0);
+        assert_eq!(hist_lens[1], 2, "turn 2 after restart must receive turn 1 history");
+        assert!(hist_lens[2] >= 4, "turn 3 must receive turns 1-2 history");
+        assert!(
+            !*mock_llm.action_decision_had_query_tool.lock().unwrap(),
+            "ActionDecision must never expose Query tools in OpenAI tools array"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn m24_4_witcher_dag_quest_book_opened_branch_follow_reward_and_native_slot_e2e() {
+        use adapter_kg_sqlite::SqliteKnowledgeGraph;
+        use adapter_mcp_world::PortableWorldMcpAdapter;
+        use adapter_tts::ProfileStubTtsAdapter;
+        use domain::{
+            AgentOrchestrator, GameCommand, GameEvent, GraphDistancePropagator, InputMode,
+            LLMPort, LlmRequest, LlmResponse, QuestDagPatternKind, QuestLifecycleStatus,
+            SceneContext, instantiate_dag_pattern, run_pasm_quest_authoring,
+        };
+
+        // Verify semantic spell/shout/skill registry lookups (#462, #463)
+        let reg = scenario_router::SkyrimArchetypeRegistry::new();
+        assert_eq!(reg.resolve_spell("calm").0, "0x0004DEE9");
+        assert_eq!(reg.resolve_spell("oakflesh").0, "0x0005AD5C");
+        assert_eq!(reg.resolve_shout("kyne_peace").0, "0x0006029A");
+        assert_eq!(scenario_router::SkyrimArchetypeRegistry::normalize_skill("speechcraft"), "Speech");
+
+        let wp = Arc::new(load_world_pack());
+        let kg = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone()),
+        );
+        kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let cb: Arc<dyn domain::DebugCallbackPort> = Arc::new(EnvHttpDebugCallback::from_env());
+
+        // 1. 2-Phase PASM JIT Quest Authoring (emits `quest_dag:pattern_selected`)
+        let emp_bp = instantiate_dag_pattern(
+            QuestDagPatternKind::EmpatheticCrossroads,
+            "q_m24_4_emp",
+            "whiterun",
+            "Whiterun",
+            "Ysolda",
+            "Loki",
+            12.0,
+        );
+        let emp_json = serde_json::to_string(&emp_bp).unwrap();
+        struct TwoPhaseMockLlm {
+            replies: Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl LLMPort for TwoPhaseMockLlm {
+            async fn generate(&self, _req: LlmRequest) -> domain::DomainResult<LlmResponse> {
+                let r = self
+                    .replies
+                    .lock()
+                    .unwrap()
+                    .pop()
+                    .unwrap_or_else(|| "Well met.".into());
+                Ok(LlmResponse {
+                    reply_text: r,
+                    tool_calls: vec![],
+                    relationship_delta: None,
+                    new_trait: None,
+                    usage: None,
+                })
+            }
+        }
+        let llm = Arc::new(TwoPhaseMockLlm {
+            replies: Mutex::new(vec![
+                emp_json,
+                r#"{"should_author_quest":true,"pattern":"empathetic_crossroads","theme":"human drama","rationale":"A quiet compassionate story fits Whiterun."}"#.into(),
+            ]),
+        });
+        let (pattern, authored_bp) = run_pasm_quest_authoring(
+            llm.as_ref(),
+            "A local resident seems heartbroken in Whiterun.",
+            "whiterun",
+            "Whiterun",
+            "Ysolda",
+            "Loki",
+            12.0,
+            Some(cb.as_ref()),
+        )
+        .await
+        .unwrap()
+        .expect("authored DAG quest");
+        assert_eq!(pattern, QuestDagPatternKind::EmpatheticCrossroads);
+
+        let orch = Arc::new(
+            AgentOrchestrator::new(
+                wp.clone(),
+                kg.clone(),
+                Arc::new(GraphDistancePropagator),
+                llm,
+                Arc::new(ProfileStubTtsAdapter),
+                Arc::new(PortableWorldMcpAdapter::new(wp.supported_tools.clone())),
+            )
+            .with_debug_callback(cb.clone()),
+        );
+        let rt = Arc::new(SidecarRuntime::new(wp, kg, orch, cb));
+        let mut cmd_rx = rt.outbound_cmd_tx.subscribe();
+
+        // 2. Register empathetic DAG quest + bind courier letter -> BookOpened emits BindNativeQuestSlot!
+        rt.author_quest(authored_bp).await.unwrap();
+        rt.process_game_event(GameEvent::CommandAck {
+            request_id: "req_c_emp".into(),
+            command: "spawn_courier_note".into(),
+            success: true,
+            detail: "ok".into(),
+            data: serde_json::json!({
+                "quest_id": "letter_q_m24_4_emp",
+                "note_form_id": "0xFF00E123"
+            }),
+        })
+        .await
+        .unwrap();
+
+        rt.process_game_event(GameEvent::BookOpened {
+            form_id: "0xFF00E123".into(),
+            title: "A Quiet Favor in Whiterun".into(),
+            is_custom_courier_note: true,
+            game_time_hours: 12.5,
+        })
+        .await
+        .unwrap();
+
+        // Stage 1: Talk to Ysolda -> advances to Stage 2 (branching stage!)
+        let scene = SceneContext {
+            location_id: "whiterun".into(),
+            game_time_hours: 13.0,
+            weather: Some("Clear".into()),
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec![],
+            nearby_items: vec![],
+        };
+        rt.process_game_event(GameEvent::DialogueStarted {
+            npc_id: "Ysolda".into(),
+            npc_name: "Ysolda".into(),
+            scene: scene.clone(),
+        })
+        .await
+        .unwrap();
+
+        // Stage 2: Player chooses empathetic branch -> emits `quest_dag:stage_branched` + AdvanceNativeQuestSlot!
+        rt.process_game_event(GameEvent::PlayerUtterance {
+            npc_id: "0x0001A677".into(),
+            text: "Let us approach this with empathy and kindness.".into(),
+            mode: InputMode::Speech,
+            scene: scene.clone(),
+        })
+        .await
+        .unwrap();
+
+        // Stage 3 (terminal branch epilogue): Talk to Ysolda -> CompleteNativeQuestSlot + GrantSpell + GrantSkillXp!
+        rt.process_game_event(GameEvent::DialogueStarted {
+            npc_id: "Ysolda".into(),
+            npc_name: "Ysolda".into(),
+            scene,
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            rt.list_lifecycle_quests()[0].status,
+            QuestLifecycleStatus::Completed
+        );
+
+        // 3. Also test LostLivestockHerding -> SetFollowPlayer + ActorArrivedAtLocation!
+        let herd_bp = instantiate_dag_pattern(
+            QuestDagPatternKind::LostLivestockHerding,
+            "q_m24_4_goat",
+            "whiterun",
+            "Whiterun",
+            "Severio Pelagia",
+            "Loki",
+            14.0,
+        );
+        rt.author_quest(herd_bp).await.unwrap();
+        rt.process_game_event(GameEvent::BookOpened {
+            form_id: "0xFF00G456".into(),
+            title: "Lost Goat Near Whiterun".into(),
+            is_custom_courier_note: true,
+            game_time_hours: 14.1,
+        })
+        .await
+        .unwrap();
+        rt.process_game_event(GameEvent::LocationEntered {
+            location_id: "whiterun".into(),
+            game_time_hours: 14.2,
+        })
+        .await
+        .unwrap();
+        rt.process_game_event(GameEvent::ActorArrivedAtLocation {
+            actor_id: "goat_q_m24_4_goat".into(),
+            actor_name: "Severio Pelagia's Lost Goat".into(),
+            location_id: "whiterun".into(),
+            game_time_hours: 14.5,
+        })
+        .await
+        .unwrap();
+
+        let mut saw_bind = false;
+        let mut saw_advance = false;
+        let mut saw_complete = false;
+        let mut saw_spell = false;
+        let mut saw_skill_xp = false;
+        let mut saw_follow = false;
+        while let Ok(env) = cmd_rx.try_recv() {
+            match env.body {
+                GameCommand::BindNativeQuestSlot { .. } => saw_bind = true,
+                GameCommand::AdvanceNativeQuestSlot { .. } => saw_advance = true,
+                GameCommand::CompleteNativeQuestSlot { .. } => saw_complete = true,
+                GameCommand::GrantSpell { .. } => saw_spell = true,
+                GameCommand::GrantSkillXp { .. } => saw_skill_xp = true,
+                GameCommand::SetFollowPlayer { .. } => saw_follow = true,
+                _ => {}
+            }
+        }
+        assert!(saw_bind, "expected BindNativeQuestSlot command");
+        assert!(saw_advance, "expected AdvanceNativeQuestSlot command");
+        assert!(saw_complete, "expected CompleteNativeQuestSlot command");
+        assert!(saw_spell, "expected GrantSpell reward command");
+        assert!(saw_skill_xp, "expected GrantSkillXp reward command");
+        assert!(saw_follow, "expected SetFollowPlayer herding command");
+    }
+
+    #[tokio::test]
+    async fn m24_5_native_quest_slot_rewards_and_escort_ws_roundtrip_and_callbacks() {
+        use adapter_kg_sqlite::SqliteKnowledgeGraph;
+        use adapter_llm::MockLlmAdapter;
+        use adapter_mcp_world::PortableWorldMcpAdapter;
+        use adapter_tts::ProfileStubTtsAdapter;
+        use domain::{AgentOrchestrator, Envelope, GameCommand, GameEvent, GraphDistancePropagator};
+
+        // 1. JSON wire round-trip check for all 8 M24-5 native commands
+        let cmds = vec![
+            GameCommand::BindNativeQuestSlot {
+                request_id: "req_bind_1".into(),
+                quest_id: "q_m24_5".into(),
+                slot_index: 0,
+                title: "A Quiet Word in Whiterun".into(),
+                summary: "Help a local resident.".into(),
+                objective_text: "Speak with Ysolda".into(),
+                target_location_id: "whiterun".into(),
+            },
+            GameCommand::AdvanceNativeQuestSlot {
+                request_id: "req_adv_1".into(),
+                quest_id: "q_m24_5".into(),
+                slot_index: 0,
+                stage_index: 20,
+                objective_text: "Investigate the square".into(),
+            },
+            GameCommand::CompleteNativeQuestSlot {
+                request_id: "req_comp_1".into(),
+                quest_id: "q_m24_5".into(),
+                slot_index: 0,
+                summary: "Peace restored.".into(),
+            },
+            GameCommand::GrantSpell {
+                request_id: "req_sp_1".into(),
+                spell_form_id: "0x0004DEE9".into(),
+                spell_name: "Calm".into(),
+                reason: "Quest reward".into(),
+            },
+            GameCommand::GrantShout {
+                request_id: "req_sh_1".into(),
+                shout_form_id: "0x0006029A".into(),
+                shout_name: "Kyne's Peace".into(),
+                unlock_words: 1,
+                reason: "Herding mastery".into(),
+            },
+            GameCommand::GrantSkillXp {
+                request_id: "req_xp_1".into(),
+                skill_name: "Speech".into(),
+                xp_amount: 120.0,
+                reason: "Diplomacy".into(),
+            },
+            GameCommand::GrantPerkPoints {
+                request_id: "req_pk_1".into(),
+                count: 1,
+                reason: "Major arc".into(),
+            },
+            GameCommand::SetFollowPlayer {
+                request_id: "req_fl_1".into(),
+                actor_id: "0xFF001234".into(),
+                actor_name: "Lost Goat".into(),
+                enable: true,
+                destination_location_id: Some("whiterun".into()),
+                activate_to_follow: true,
+            },
+        ];
+        for c in &cmds {
+            let env = Envelope::new(12.0, c.clone());
+            let json = serde_json::to_string(&env).expect("serialize M24-5 GameCommand");
+            let decoded: Envelope<GameCommand> =
+                serde_json::from_str(&json).expect("deserialize M24-5 GameCommand");
+            assert_eq!(decoded.body, *c);
+        }
+
+        // 2. Process SKSE CommandAcks -> fire all 4 planned M24-5 callbacks live!
+        let wp = Arc::new(load_world_pack());
+        let kg = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone()),
+        );
+        kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let cb: Arc<dyn domain::DebugCallbackPort> = Arc::new(EnvHttpDebugCallback::from_env());
+        let orch = Arc::new(
+            AgentOrchestrator::new(
+                wp.clone(),
+                kg.clone(),
+                Arc::new(GraphDistancePropagator),
+                Arc::new(MockLlmAdapter),
+                Arc::new(ProfileStubTtsAdapter),
+                Arc::new(PortableWorldMcpAdapter::new(wp.supported_tools.clone())),
+            )
+            .with_debug_callback(cb.clone()),
+        );
+        let rt = Arc::new(SidecarRuntime::new(wp, kg, orch, cb));
+
+        for (req_id, cmd, detail, data) in [
+            (
+                "req_bind_1",
+                "bind_native_quest_slot",
+                "Bound native quest slot 0",
+                serde_json::json!({"quest_id": "q_m24_5", "slot_index": 0}),
+            ),
+            (
+                "req_adv_1",
+                "advance_native_quest_slot",
+                "Advanced slot 0 to stage 20",
+                serde_json::json!({"quest_id": "q_m24_5", "slot_index": 0, "stage_index": 20}),
+            ),
+            (
+                "req_sp_1",
+                "grant_spell",
+                "Learned Spell: Calm",
+                serde_json::json!({"spell_form_id": "0x0004DEE9", "spell_name": "Calm"}),
+            ),
+            (
+                "req_fl_1",
+                "set_follow_player",
+                "Activate Lost Goat to lead them to whiterun.",
+                serde_json::json!({"actor_id": "0xFF001234", "activate_to_follow": true}),
+            ),
+        ] {
+            rt.process_game_event(GameEvent::CommandAck {
+                request_id: req_id.into(),
+                command: cmd.into(),
+                success: true,
+                detail: detail.into(),
+                data,
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn m26_1_canonical_baseid_resolution_hilde_lore_and_gossip_gated_banter() {
+        let runtime = build_runtime();
+
+        // 1. Arm AI Life Loop on SessionLoad.
+        runtime
+            .process_game_event(GameEvent::SessionLoad {
+                commit_id: String::new(),
+                save_name: "Riverwood_M26_1_Test".into(),
+                player_name: Some("James".into()),
+            })
+            .await
+            .unwrap();
+
+        // 2. Verify Hilde (0x00035533) is seeded in world_pack & KG with rich lore.
+        let head0 = runtime.kg.head().await.unwrap().unwrap();
+        let hilde = runtime
+            .kg
+            .get_npc(&head0, &"0x00035533".to_string())
+            .await
+            .unwrap()
+            .expect("Hilde (0x00035533) must be seeded in world_pack.json & KG");
+        assert_eq!(hilde.name, "Hilde");
+        assert!(!hilde.backstory.is_empty(), "Hilde must have rich backstory");
+        assert!(!hilde.motivations.is_empty(), "Hilde must have motivations");
+        assert!(!hilde.speech_style.is_empty(), "Hilde must have speech_style");
+        assert!(!hilde.social_links.is_empty(), "Hilde must have social_links");
+
+        let make_obs = |ref_id: &str, base_id: Option<&str>, name: &str, dist: f32| {
+            domain::NpcLiveAwareness {
+                npc_id: ref_id.into(),
+                base_form_id: base_id.map(str::to_string),
+                npc_name: name.into(),
+                location_id: "riverwood".into(),
+                is_interior: false,
+                can_see_player: true,
+                can_hear_player: true,
+                detection_level: 80,
+                distance_to_player_meters: dist,
+                player_is_sneaking: false,
+                player_weapon_drawn: false,
+                player_in_combat: false,
+                npc_in_combat: false,
+                npc_weapon_drawn: false,
+                npc_health_pct: 1.0,
+                npc_activity: None,
+                seen_entities: vec![],
+                heard_signals: vec![],
+                nearby_living_npcs: vec![],
+                nearby_dead_npcs: vec![],
+                updated_game_time: 10.0,
+                updated_wall_ms: 0,
+            }
+        };
+
+        // 3. Feed live Skyrim RefIDs:
+        //    - Gerdur RefID 0x00013489 with explicit base_form_id 0x0001347C
+        //    - Faendal RefID 0x0001348C with base_form_id None (unique non-generic name fallback -> 0x00013480)
+        //    - Hilde RefID 0x00035534 with base_form_id None (unique name fallback -> 0x00035533)
+        //    - Generic Whiterun Guard RefID 0x001000F7 (must NOT be aliased)
+        runtime
+            .process_game_event(GameEvent::PerceptionSnapshot {
+                game_time_hours: 10.0,
+                location_id: "riverwood".into(),
+                is_interior: false,
+                observations: vec![
+                    make_obs("0x00013489", Some("0x0001347C"), "Gerdur", 3.0),
+                    make_obs("0x0001348C", None, "Faendal", 5.0),
+                    make_obs("0x00035534", None, "Hilde", 7.0),
+                    make_obs("0x001000F7", None, "Whiterun Guard", 11.0),
+                ],
+            })
+            .await
+            .unwrap();
+
+        let circle = runtime.select_economy_circle();
+        assert_eq!(circle[0].npc_id, "0x0001347C", "Gerdur RefID must resolve to canonical BaseID");
+        assert_eq!(circle[1].npc_id, "0x00013480", "Faendal RefID must resolve via unique name fallback");
+        assert_eq!(circle[2].npc_id, "0x00035533", "Hilde RefID must resolve to canonical BaseID");
+        assert_eq!(circle[3].npc_id, "0x001000F7", "Generic guard must keep its own RefID");
+
+        // Verify bidirectional outbound translation back to live RefID for SKSE commands.
+        assert_eq!(runtime.resolve_outbound_ref_id("0x0001347C"), "0x00013489");
+        assert_eq!(runtime.resolve_outbound_ref_id("0x00013480"), "0x0001348C");
+        assert_eq!(runtime.resolve_outbound_ref_id("0x00035533"), "0x00035534");
+
+        // Verify ZERO duplicate KG nodes were created for the raw RefIDs, and canonical nodes carry rich lore.
+        let head1 = runtime.kg.head().await.unwrap().unwrap();
+        assert!(
+            runtime.kg.get_npc(&head1, &"0x00013489".to_string()).await.unwrap().is_none(),
+            "Raw Gerdur RefID must NOT create a duplicate blank KG node"
+        );
+        assert!(
+            runtime.kg.get_npc(&head1, &"0x0001348C".to_string()).await.unwrap().is_none(),
+            "Raw Faendal RefID must NOT create a duplicate blank KG node"
+        );
+        let gerdur = runtime.kg.get_npc(&head1, &"0x0001347C".to_string()).await.unwrap().unwrap();
+        let faendal = runtime.kg.get_npc(&head1, &"0x00013480".to_string()).await.unwrap().unwrap();
+        assert!(!gerdur.backstory.is_empty() && !gerdur.motivations.is_empty() && !gerdur.social_links.is_empty());
+        assert!(!faendal.backstory.is_empty() && !faendal.motivations.is_empty() && !faendal.social_links.is_empty());
+
+        // 4. Empty-gossip/empty-event banter must be SUPPRESSED (zero filler small talk).
+        let tick_empty = runtime.run_ai_life_tick(true).await.unwrap();
+        assert!(tick_empty.ran);
+        assert!(
+            tick_empty.banter_pair.is_none(),
+            "Banter must be suppressed when neither NPC has a local rumor, event, or personal hook"
+        );
+
+        // 5. Once a concrete local Riverwood event is recorded, grounded banter FIRES.
+        runtime.bump_game_time(10.5);
+        let head2 = runtime.kg.head().await.unwrap().unwrap();
+        let _ = runtime
+            .orchestrator
+            .record_world_event(
+                &head2,
+                WorldEvent {
+                    id: "ev_m26_1_riverwood_dragon".into(),
+                    event_kind: "dragon_sighting".into(),
+                    actor_id: "0x00035533".into(),
+                    location_id: "riverwood".into(),
+                    game_time: 10.5,
+                    summary: "Hilde spotted a black dragon soaring over the southern peaks from Helgen.".into(),
+                    significance: 0.9,
+                    perception_radius_meters: 50.0,
+                    perception_channel: PerceptionChannel::Sight,
+                    propagation_radius: PropagationRadius::MaxHops(1),
+                    reputation_delta: 0.0,
+                    witnesses: vec!["0x0001347C".into(), "0x00013480".into(), "0x00035533".into()],
+                    involved_factions: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        let tick_grounded = runtime.run_ai_life_tick(true).await.unwrap();
+        assert!(tick_grounded.ran);
+        assert_eq!(
+            tick_grounded.banter_pair,
+            Some(("0x0001347C".into(), "0x00013480".into())),
+            "Grounded banter must fire once a concrete local event hook exists"
+        );
+    }
+
+    #[tokio::test]
+    async fn m26_2_glossary_canonicalization_and_player_caused_hud_gating() {
+        // Custom mock LLM that emits a Russian worldview opinion with small-model typos
+        // ("Витеррун", "Двумеры") AND a negative hud_memory_notice on a background consequence.
+        struct TypoWorldviewLlm;
+        #[async_trait::async_trait]
+        impl domain::LLMPort for TypoWorldviewLlm {
+            async fn generate(
+                &self,
+                _req: domain::LlmRequest,
+            ) -> domain::DomainResult<domain::LlmResponse> {
+                Ok(domain::LlmResponse {
+                    reply_text: r#"{"stance":"В районе Витерруна снова неспокойно из-за Двумеров.","sentiment":"negative","spoken_thought":"Опять Витеррун шумит из-за Двумеров...","hud_memory_notice":"Репутация в Витерруне ухудшена."}"#.to_string(),
+                    tool_calls: vec![],
+                    relationship_delta: None,
+                    new_trait: None,
+                    usage: None,
+                })
+            }
+            fn active_model(&self) -> String {
+                "mock-gemma-ru".into()
+            }
+        }
+
+        let wp = Arc::new(load_world_pack());
+        let cb: Arc<dyn DebugCallbackPort> = Arc::new(EnvHttpDebugCallback::from_env());
+        let kg = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone())
+                .with_debug_callback(cb.clone()),
+        );
+        let mcp = Arc::new(PortableWorldMcpAdapter::new(wp.supported_tools.clone()));
+        let orch = Arc::new(
+            AgentOrchestrator::new(
+                wp.clone(),
+                kg.clone(),
+                Arc::new(GraphDistancePropagator),
+                Arc::new(TypoWorldviewLlm),
+                Arc::new(ProfileStubTtsAdapter),
+                mcp,
+            )
+            .with_debug_callback(cb.clone()),
+        );
+        // Set active language to Russian so glossary normalization & prompt injection activate.
+        let _ = orch.language_tracker().set_override(Some("ru"));
+        let runtime = Arc::new(SidecarRuntime::new(wp, kg, orch, cb));
+        let mut cmd_rx = runtime.outbound_cmd_tx.subscribe();
+
+        runtime
+            .process_game_event(GameEvent::SessionLoad {
+                commit_id: String::new(),
+                save_name: "M26_2_Glossary_Test".into(),
+                player_name: Some("James".into()),
+            })
+            .await
+            .unwrap();
+
+        // Feed Gerdur in Riverwood
+        runtime
+            .process_game_event(GameEvent::PerceptionSnapshot {
+                game_time_hours: 12.0,
+                location_id: "riverwood".into(),
+                is_interior: false,
+                observations: vec![domain::NpcLiveAwareness {
+                    npc_id: "0x00013489".into(),
+                    base_form_id: Some("0x0001347C".into()),
+                    npc_name: "Gerdur".into(),
+                    location_id: "riverwood".into(),
+                    is_interior: false,
+                    can_see_player: true,
+                    can_hear_player: true,
+                    detection_level: 70,
+                    distance_to_player_meters: 4.0,
+                    player_is_sneaking: false,
+                    player_weapon_drawn: false,
+                    player_in_combat: false,
+                    npc_in_combat: false,
+                    npc_weapon_drawn: false,
+                    npc_health_pct: 1.0,
+                    npc_activity: None,
+                    seen_entities: vec![],
+                    heard_signals: vec![],
+                    nearby_living_npcs: vec![],
+                    nearby_dead_npcs: vec![],
+                    updated_game_time: 12.0,
+                    updated_wall_ms: 0,
+                }],
+            })
+            .await
+            .unwrap();
+
+        // Seed a BACKGROUND ConsequenceDirector event (conseq_*) — NOT player-caused!
+        runtime.bump_game_time(12.5);
+        let head = runtime.kg.head().await.unwrap().unwrap();
+        let _ = runtime
+            .orchestrator
+            .record_world_event(
+                &head,
+                WorldEvent {
+                    id: "conseq_legendary_blade_forged_m26_2".into(),
+                    event_kind: "legendary_blade_forged".into(),
+                    actor_id: "0x0001347C".into(),
+                    location_id: "riverwood".into(),
+                    game_time: 12.5,
+                    summary: "An ancient blade was forged in Whiterun.".into(),
+                    significance: 0.8,
+                    perception_radius_meters: 40.0,
+                    perception_channel: PerceptionChannel::Sight,
+                    propagation_radius: PropagationRadius::MaxHops(1),
+                    reputation_delta: -5.0,
+                    witnesses: vec!["0x0001347C".into()],
+                    involved_factions: vec![],
+                },
+            )
+            .await
+            .unwrap();
+
+        while cmd_rx.try_recv().is_ok() {}
+        let tick = runtime.run_ai_life_tick(true).await.unwrap();
+        assert!(tick.ran);
+        assert_eq!(tick.worldview_npc.as_deref(), Some("0x0001347C"));
+
+        // 1. Verify NO "memory" HUD command was routed to Skyrim for the passive background consequence!
+        let mut saw_memory_hud_cmd = false;
+        while let Ok(env) = cmd_rx.try_recv() {
+            if let GameCommand::DebugOverlayEvent { category, .. } = env.body {
+                if category == "memory" {
+                    saw_memory_hud_cmd = true;
+                }
+            }
+        }
+        assert!(
+            !saw_memory_hud_cmd,
+            "Passive background WorldviewSynthesizer MUST NOT route spurious memory/reputation HUD notices to Skyrim"
+        );
+
+        // 2. Verify unfiltered journal recorded hud_routed: false AND normalized "Витеррун" -> "Вайтран" & "Двумеров" -> "Двемеров"!
+        let journal = runtime.journal.lock().unwrap().clone();
+        let mem_entry = journal
+            .iter()
+            .find(|e| e.kind == "overlay_memory")
+            .expect("Unfiltered journal must still log overlay_memory for Dashboard/Mobile");
+        assert_eq!(
+            mem_entry.payload.get("hud_routed"),
+            Some(&serde_json::json!(false)),
+            "Passive background worldview memory notice must have hud_routed: false"
+        );
+        assert!(
+            mem_entry.summary.contains("Вайтране") && !mem_entry.summary.contains("Витеррун"),
+            "Glossary must normalize Витерруне -> Вайтране in memory notice: {}",
+            mem_entry.summary
+        );
+        let wv_entry = journal
+            .iter()
+            .find(|e| e.kind == "overlay_worldview")
+            .expect("Worldview journal entry must exist");
+        assert!(
+            wv_entry.summary.contains("Вайтрана")
+                && wv_entry.summary.contains("Двемеров")
+                && !wv_entry.summary.contains("Витеррун")
+                && !wv_entry.summary.contains("Двумеров"),
+            "Glossary must normalize worldview stance: {}",
+            wv_entry.summary
+        );
+
+        // 3. Verify abstract "уровень угрозы" metric spam is suppressed from HUD.
+        let receivers = runtime
+            .push_overlay_event(
+                "world",
+                "Вайтран",
+                "Уровень угрозы в районе Вайтран повышен.",
+                "metric",
+                12.6,
+            )
+            .await;
+        assert_eq!(receivers, 0, "Abstract threat-level metric spam must not be HUD-routed");
+    }
+
+    #[tokio::test]
+    async fn m26_3_per_arc_cooldown_batched_couriers_and_auto_native_quests() {
+        let runtime = build_runtime();
+        let _ = runtime.language_tracker.set_override(Some("ru"));
+        let mut cmd_rx = runtime.outbound_cmd_tx.subscribe();
+
+        // Configure 0s global director cooldown, 300s per-arc cooldown, and batch_size = 2.
+        let status = runtime.update_sim_cadence(SimCadenceUpdateRequest {
+            preset: None,
+            world_tick_interval_secs: None,
+            courier_cooldown_secs: Some(0),
+            director_cooldown_secs: Some(0),
+            per_arc_cooldown_secs: Some(300),
+            courier_batch_size: Some(2),
+            courier_batch_interval_secs: None,
+        });
+        assert_eq!(status.per_arc_cooldown_secs, 300);
+        assert_eq!(status.courier_batch_size, 2);
+
+        // Disable LLM so test is 100% deterministic.
+        let mut pol = runtime.consequence_director.policy();
+        pol.use_llm = false;
+        pol.min_significance = 0.5;
+        runtime.consequence_director.update_policy(pol);
+
+        // 1. Trigger Arc A (mine conflict in Riften) -> succeeds & auto-registers native Skyrim quest!
+        let sig_a1 = consequence_engine::InboundWorldSignal {
+            signal_id: "sig_m26_3_mine_1".into(),
+            game_id: "skyrim".into(),
+            event_kind: "mine_conflict".into(),
+            category: "unrest".into(),
+            location_id: "riften".into(),
+            location_name: "Riften".into(),
+            summary: "Miners clashed with guards outside Riften.".into(),
+            primary_actor_id: None,
+            primary_actor_name: Some("Brynjolf".into()),
+            secondary_actor_id: None,
+            secondary_actor_name: None,
+            significance: 0.85,
+            game_time_hours: 10.0,
+            metadata: std::collections::HashMap::new(),
+        };
+        let out_a1 = runtime
+            .consequence_director
+            .evaluate_signal(&sig_a1, None, None, false)
+            .await
+            .unwrap();
+        let plan_a1 = match out_a1 {
+            consequence_engine::EvaluationOutcome::Triggered { plan, .. } => plan,
+            other => panic!("Expected Arc A Part 1 to trigger, got {other:?}"),
+        };
+
+        // 2. Immediate SAME-ARC follow-up (mine_conflict @ riften) MUST be deferred by per_arc_cooldown_secs
+        //    and emit pacing:arc_cooldown_deferred!
+        let sig_a2 = consequence_engine::InboundWorldSignal {
+            signal_id: "sig_m26_3_mine_2".into(),
+            ..sig_a1.clone()
+        };
+        let out_a2 = runtime
+            .consequence_director
+            .evaluate_signal(&sig_a2, None, None, false)
+            .await
+            .unwrap();
+        match out_a2 {
+            consequence_engine::EvaluationOutcome::Skipped { reason } => {
+                assert!(
+                    reason.contains("per_arc_cooldown_active"),
+                    "Same-arc repeat must be deferred by per_arc_cooldown_secs, got: {reason}"
+                );
+            }
+            other => panic!("Expected same-arc repeat to be skipped, got {other:?}"),
+        }
+
+        // 3. Independent Arc B in a DIFFERENT hold (Whiterun) MUST proceed immediately!
+        let sig_b1 = consequence_engine::InboundWorldSignal {
+            signal_id: "sig_m26_3_whiterun_1".into(),
+            game_id: "skyrim".into(),
+            event_kind: "legendary_forging".into(),
+            category: "craft".into(),
+            location_id: "whiterun".into(),
+            location_name: "Whiterun".into(),
+            summary: "Eorlund forged a skyforge blade in Whiterun.".into(),
+            primary_actor_id: None,
+            primary_actor_name: Some("Eorlund Gray-Mane".into()),
+            secondary_actor_id: None,
+            secondary_actor_name: None,
+            significance: 0.85,
+            game_time_hours: 10.1,
+            metadata: std::collections::HashMap::new(),
+        };
+        let out_b1 = runtime
+            .consequence_director
+            .evaluate_signal(&sig_b1, None, None, false)
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_b1, consequence_engine::EvaluationOutcome::Triggered { .. }),
+            "Independent hold/arc must proceed immediately even while Arc A is on per-arc cooldown"
+        );
+
+        // Verify BindNativeQuestSlot was auto-pushed AND SpawnCourierNote has Russian part suffix "ч.1".
+        let mut saw_auto_bind = false;
+        let mut saw_part1_ru = false;
+        while let Ok(env) = cmd_rx.try_recv() {
+            match env.body {
+                GameCommand::BindNativeQuestSlot { quest_id, .. }
+                    if quest_id == format!("quest_{}", plan_a1.consequence_id) =>
+                {
+                    saw_auto_bind = true;
+                }
+                GameCommand::SpawnCourierNote { title, .. } if title.ends_with(" ч.1") => {
+                    saw_part1_ru = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_auto_bind, "ConsequenceDirector contract must auto-push BindNativeQuestSlot");
+        assert!(saw_part1_ru, "Russian courier letter must carry chronological suffix ' ч.1'");
+
+        // 4. Verify autonomous timeout resolution (after +24h deadline) pushes CompleteNativeQuestSlot
+        //    AND avoids "Left unanswered" / "inaction" guilt-tripping!
+        let resolved = runtime
+            .consequence_director
+            .run_cascade_cycle(40.0, false)
+            .await
+            .unwrap()
+            .expect("Expired arc must resolve autonomously on cascade cycle");
+        assert!(
+            !resolved.aftermath_summary.to_lowercase().contains("left unanswered")
+                && !resolved.aftermath_summary.to_lowercase().contains("inaction"),
+            "Autonomous resolution must not blame player inaction: {}",
+            resolved.aftermath_summary
+        );
+        let mut saw_auto_complete = false;
+        while let Ok(env) = cmd_rx.try_recv() {
+            if let GameCommand::CompleteNativeQuestSlot { .. } = env.body {
+                saw_auto_complete = true;
+            }
+        }
+        assert!(
+            saw_auto_complete,
+            "Autonomous arc timeout resolution must automatically push CompleteNativeQuestSlot"
+        );
+
+        // 5. Verify distinct-arc courier batching (batch_size = 2):
+        //    Queue 3 letters: 2 from Arc X, 1 from Arc Y, 1 from Arc Z -> flush pops 2 distinct arcs (X + Y),
+        //    leaving duplicate Arc X + Arc Z queued for next visit!
+        {
+            let mut gate = runtime.courier_gate.lock().unwrap();
+            gate.cooldown_secs = 0;
+            gate.batch_size = 2;
+            gate.last_sent_at = None;
+            gate.queued.clear();
+            let mk = |qid: &str, t: &str| GameCommand::SpawnCourierNote {
+                request_id: Some(format!("req_{qid}")),
+                quest_id: qid.into(),
+                sender: "Courier".into(),
+                title: t.into(),
+                body: "Body".into(),
+                target_location_id: "whiterun".into(),
+            };
+            gate.queued.push((41.0, "arc_x".into(), mk("qx1", "Arc X ч.1")));
+            gate.queued.push((41.1, "arc_x".into(), mk("qx2", "Arc X ч.2")));
+            gate.queued.push((41.2, "arc_y".into(), mk("qy1", "Arc Y ч.1")));
+            gate.queued.push((41.3, "arc_z".into(), mk("qz1", "Arc Z ч.1")));
+        }
+        let flushed = runtime.game_stream_adapter.flush_due_couriers().await;
+        assert_eq!(flushed, 2, "Batch flush must dispatch exactly batch_size=2 distinct-arc letters");
+        let remaining = runtime.courier_gate.lock().unwrap().queued.len();
+        assert_eq!(remaining, 2, "Duplicate-arc and overflow letters must remain queued for next visit");
+    }
+
+    #[test]
+    fn m26_4_skse_base_form_id_and_backup_courier_ack_protocol() {
+        // 1. Deserialize SKSE PerceptionPoller wire JSON containing base_form_id.
+        let wire_snap = r#"{
+            "type": "perception_snapshot",
+            "payload": {
+                "game_time_hours": 14.5,
+                "location_id": "riverwood",
+                "is_interior": false,
+                "observations": [{
+                    "npc_id": "0x00013489",
+                    "base_form_id": "0x0001347C",
+                    "npc_name": "Gerdur",
+                    "location_id": "riverwood",
+                    "is_interior": false,
+                    "can_see_player": true,
+                    "can_hear_player": true,
+                    "detection_level": 85,
+                    "distance_to_player_meters": 4.2
+                }]
+            }
+        }"#;
+        let ev: GameEvent = serde_json::from_str(wire_snap).expect("must deserialize perception_snapshot with base_form_id");
+        match ev {
+            GameEvent::PerceptionSnapshot { observations, .. } => {
+                assert_eq!(observations.len(), 1);
+                assert_eq!(observations[0].npc_id, "0x00013489");
+                assert_eq!(observations[0].base_form_id.as_deref(), Some("0x0001347C"));
+            }
+            other => panic!("unexpected event variant: {other:?}"),
+        }
+
+        // 2. Deserialize SKSE spawn_courier_note command_ack containing backup_courier_spawned,
+        //    courier_mortal, and drop_safe_model.
+        let wire_ack = r#"{
+            "type": "command_ack",
+            "payload": {
+                "request_id": "req_courier_m26_4",
+                "command": "spawn_courier_note",
+                "success": true,
+                "detail": "Dispatched mortal backup courier",
+                "data": {
+                    "courier_id": "0xFF001234",
+                    "backup_courier_spawned": true,
+                    "courier_mortal": true,
+                    "drop_safe_model": "Clutter\\Books\\Note01.nif"
+                }
+            }
+        }"#;
+        let ack_ev: GameEvent = serde_json::from_str(wire_ack).expect("must deserialize backup courier command_ack");
+        match ack_ev {
+            GameEvent::CommandAck { command, success, data, .. } => {
+                assert_eq!(command, "spawn_courier_note");
+                assert!(success);
+                assert_eq!(data.get("backup_courier_spawned"), Some(&serde_json::json!(true)));
+                assert_eq!(data.get("courier_mortal"), Some(&serde_json::json!(true)));
+                assert_eq!(
+                    data.get("drop_safe_model").and_then(|v| v.as_str()),
+                    Some(r"Clutter\Books\Note01.nif")
+                );
+            }
+            other => panic!("unexpected event variant: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn m27_1_dual_layer_worldsim_and_tamriel_geopolitics_callbacks() {
+        let runtime = build_runtime();
+        let _ = runtime.ensure_head(1.0).await.unwrap();
+
+        // Disable LLM director so world ticks are fast and 100% deterministic.
+        let mut pol = runtime.consequence_director.policy();
+        pol.enabled = false;
+        runtime.consequence_director.update_policy(pol);
+
+        // 1. Run 5 forced starvation-free world_sim ticks -> 5 distinct settlements covered.
+        let mut visited = std::collections::HashSet::new();
+        for i in 0..5 {
+            let out = runtime
+                .run_world_sim_ticker_step(true)
+                .await
+                .unwrap()
+                .expect("world sim output");
+            visited.insert(out.event.location_id.clone());
+            let _ = i;
+        }
+        assert_eq!(
+            visited.len(),
+            5,
+            "5 consecutive ticks must visit 5 distinct Skyrim settlements without starvation: {visited:?}"
+        );
+
+        // 2. Run Tamriel macro geopolitics tick -> mutates Morrowind<->Skyrim relation & emits geopolitics:macro_event_emitted.
+        let geo_out = runtime
+            .trigger_geopolitics_tick(15.0)
+            .await
+            .unwrap()
+            .expect("geopolitics output");
+        assert_eq!(geo_out.event.event_kind, "ebony_ash_yam_trade_scandal");
+        assert!(geo_out.entry_holds.contains(&"windhelm".to_string()));
+        assert!(geo_out.relation_after.tension > 30);
+    }
+
+    #[tokio::test]
+    async fn m27_2_blast_radius_decisions_end_to_end_and_live_callback() {
+        let runtime = build_runtime();
+        let _ = runtime.ensure_head(12.0).await.unwrap();
+        let mut pol = runtime.consequence_director.policy();
+        pol.use_llm = false;
+        pol.cooldown_secs = 0;
+        pol.per_arc_cooldown_secs = 0;
+        runtime.consequence_director.update_policy(pol);
+
+        let sig = consequence_engine::InboundWorldSignal {
+            signal_id: "sig_m27_2_live".into(),
+            game_id: "skyrim".into(),
+            event_kind: "ebony_ash_yam_trade_scandal".into(),
+            category: "economy".into(),
+            location_id: "windhelm".into(),
+            location_name: "Windhelm".into(),
+            summary: "Great House Redoran seized untaxed ebony shipments bound for Windhelm.".into(),
+            primary_actor_id: None,
+            primary_actor_name: Some("Ulfric Stormcloak".into()),
+            secondary_actor_id: None,
+            secondary_actor_name: None,
+            significance: 0.85,
+            game_time_hours: 14.0,
+            metadata: std::collections::HashMap::new(),
+        };
+        let plan = match runtime
+            .consequence_director
+            .evaluate_signal(&sig, None, None, true)
+            .await
+            .unwrap()
+        {
+            consequence_engine::EvaluationOutcome::Triggered { plan, .. } => plan,
+            other => panic!("expected triggered plan, got {other:?}"),
+        };
+
+        let candidates = vec![
+            consequence_engine::DecisionCandidate {
+                actor_id: "0x0001414D".into(),
+                actor_name: "Ulfric Stormcloak".into(),
+                actor_scope: consequence_engine::ActorScope::InSkyrimNpc,
+                location_id: "windhelm".into(),
+                role: Some("Jarl".into()),
+                mood_score: 42,
+                motivations: vec!["Protect Windhelm docks".into()],
+            },
+            consequence_engine::DecisionCandidate {
+                actor_id: "macro_house_redoran".into(),
+                actor_name: "Great House Redoran".into(),
+                actor_scope: consequence_engine::ActorScope::MacroRuler,
+                location_id: "windhelm".into(),
+                role: Some("Trade Council".into()),
+                mood_score: 38,
+                motivations: vec!["Enforce Dunmer ebony tariffs".into()],
+            },
+        ];
+
+        let decisions = runtime
+            .consequence_director
+            .evaluate_blast_radius_decisions(&plan, &candidates)
+            .await
+            .unwrap();
+        assert_eq!(decisions.len(), 2);
+        assert!(decisions.iter().all(|d| d.commit_ref.is_some()));
+    }
+
+    #[tokio::test]
+    async fn m27_3_scoped_quest_choice_mood_and_fact_vs_rumor_propagation() {
+        let runtime = build_runtime();
+        let _ = runtime.ensure_head(10.0).await.unwrap();
+
+        // A Lovely Letter: Player sides with Faendal (0x00013480) over Sven (0x0001347F),
+        // informing Camilla Valerius (0x0001347B). Gerdur (0x0001347C) is an uninvolved bystander!
+        runtime
+            .process_game_event(GameEvent::QuestChoiceRecorded {
+                quest_id: "Favor110".into(),
+                branch_id: "sided_with_faendal".into(),
+                summary: "Player helped Faendal expose Sven's forged letter to Camilla.".into(),
+                involved_npcs: vec![
+                    domain::protocol::QuestChoiceParticipantImpact {
+                        npc_id: "0x00013480".into(), // Faendal
+                        mood_delta: 25,
+                        relationship_delta: 20.0,
+                        personal_note: "Grateful for winning Camilla's favor".into(),
+                    },
+                    domain::protocol::QuestChoiceParticipantImpact {
+                        npc_id: "0x0001347F".into(), // Sven
+                        mood_delta: -25,
+                        relationship_delta: -25.0,
+                        personal_note: "Humiliated after forged letter exposed".into(),
+                    },
+                ],
+                location_id: "riverwood".into(),
+                game_time_hours: 12.0,
+            })
+            .await
+            .unwrap();
+
+        let head = runtime.kg.head().await.unwrap().expect("head");
+        let faendal = runtime
+            .kg
+            .query_for_npc(&head, &"0x00013480".into(), 12.0)
+            .await
+            .unwrap();
+        let sven = runtime
+            .kg
+            .query_for_npc(&head, &"0x0001347F".into(), 12.0)
+            .await
+            .unwrap();
+        let gerdur = runtime
+            .kg
+            .query_for_npc(&head, &"0x0001347C".into(), 12.0)
+            .await
+            .unwrap();
+
+        assert_eq!(faendal.npc_profile.as_ref().unwrap().mood_score, 75);
+        assert_eq!(sven.npc_profile.as_ref().unwrap().mood_score, 25);
+        assert_eq!(gerdur.npc_profile.as_ref().unwrap().mood_score, 50);
+
+        // Strict INV-1: Faendal & Sven hold [FACT]; uninvolved bystander Gerdur knows NOTHING yet!
+        assert!(faendal.nodes.iter().any(|n| n.label.contains("Favor110")));
+        assert!(sven.nodes.iter().any(|n| n.label.contains("Favor110")));
+        assert!(
+            !gerdur.nodes.iter().any(|n| n.label.contains("Favor110")),
+            "uninvolved Riverwood bystander Gerdur must NOT know quest choice before rumor spread (INV-1)"
+        );
+
+        // Verify get_emotional_state MCP tool returns qualitative mood (no raw numbers).
+        use domain::WorldActionMCPPort;
+        let mcp = adapter_mcp_world::PortableWorldMcpAdapter::new(vec![]);
+        let scene = domain::SceneContext {
+            location_id: "riverwood".into(),
+            game_time_hours: 12.0,
+            weather: None,
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec![],
+            nearby_items: vec![],
+        };
+        let cmd = mcp
+            .validate_and_translate(
+                faendal.npc_profile.as_ref().unwrap(),
+                &scene,
+                &domain::ToolCall {
+                    id: "call_mood_1".into(),
+                    name: "get_emotional_state".into(),
+                    arguments: serde_json::json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        match cmd {
+            GameCommand::ExecuteWorldAction { args, .. } => {
+                let state = args
+                    .get("emotional_state")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                assert!(state.contains("content"), "expected qualitative happy mood, got: {state}");
+                assert!(!state.contains("75"), "must not expose raw number");
+            }
+            other => panic!("expected ExecuteMcpAction, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn m27_4_arrival_aware_visible_scene_and_player_jail_tracking() {
+        let runtime = build_runtime();
+        let _ = runtime.ensure_head(10.0).await.unwrap();
+        let mut cmd_rx = runtime.outbound_cmd_tx.subscribe();
+
+        // 1. Player is in Riverwood; stage a Visibility::Visible skirmish in Whiterun.
+        runtime
+            .process_game_event(GameEvent::LocationEntered {
+                location_id: "riverwood".into(),
+                game_time_hours: 10.0,
+            })
+            .await
+            .unwrap();
+        runtime.pending_scenarios.enqueue(
+            "whiterun",
+            10.2,
+            consequence_engine::GameDirective::SpawnSkirmish {
+                encounter_id: "enc_m27_4_brawl".into(),
+                location_id: "whiterun".into(),
+                side_a_archetype_id: "bandit".into(),
+                side_a_count: 2,
+                side_a_label: Some("Rowdy Brawlers".into()),
+                side_b_archetype_id: "whiterun_guard".into(),
+                side_b_count: 2,
+                side_b_label: Some("Whiterun Watch".into()),
+                summary: "Rowdy tavern brawl erupted in Whiterun".into(),
+            },
+        );
+        // Must stay queued while player is still in Riverwood!
+        assert_eq!(runtime.pending_scenarios.snapshot().get("whiterun").map(|v| v.len()), Some(1));
+        while cmd_rx.try_recv().is_ok() {}
+
+        // 2. Player arrives in Whiterun -> immediately materializes SpawnSkirmish & emits scene:arrival_materialized!
+        runtime
+            .process_game_event(GameEvent::LocationEntered {
+                location_id: "whiterun".into(),
+                game_time_hours: 11.0,
+            })
+            .await
+            .unwrap();
+        assert!(runtime.pending_scenarios.snapshot().is_empty());
+        let mut saw_skirmish = false;
+        while let Ok(env) = cmd_rx.try_recv() {
+            if matches!(env.body, GameCommand::SpawnSkirmish { .. }) {
+                saw_skirmish = true;
+            }
+        }
+        assert!(saw_skirmish, "LocationEntered(whiterun) must materialize staged SpawnSkirmish command");
+
+        // 3. PlayerJailEvent: Jailed -> ServedTime -> Escaped, emitting crime:jail_event_recorded & [FACT] grants.
+        runtime
+            .process_game_event(GameEvent::PlayerJailEvent {
+                kind: domain::protocol::JailEventKind::ServedTime,
+                hold_id: "whiterun".into(),
+                bounty_paid: 0,
+                days_jailed: 3,
+                witnesses: vec!["0x00013BA3".into()],
+                game_time_hours: 14.0,
+            })
+            .await
+            .unwrap();
+        runtime
+            .process_game_event(GameEvent::PlayerJailEvent {
+                kind: domain::protocol::JailEventKind::Escaped,
+                hold_id: "markarth".into(),
+                bounty_paid: 0,
+                days_jailed: 1,
+                witnesses: vec!["0x0001338B".into()],
+                game_time_hours: 16.0,
+            })
+            .await
+            .unwrap();
+
+        let head = runtime.kg.head().await.unwrap().expect("head");
+        let guard_view = runtime
+            .kg
+            .query_for_npc(&head, &"0x00013BA3".into(), 14.0)
+            .await
+            .unwrap();
+        assert!(
+            guard_view.nodes.iter().any(|n| n.label.contains("player_served_sentence")),
+            "direct witness must hold [FACT] grant for player honest sentence completion"
+        );
+    }
+
+    #[tokio::test]
+    async fn m28_3_spatial_audio_command_serialization_and_callback() {
+        let runtime = build_runtime();
+        let mut rx = runtime.subscribe_outbound_commands();
+
+        let speak_cmd = GameCommand::NpcSpeak {
+            npc_id: "0x0002BF9E".into(),
+            text: "Watch the skies, traveler.".into(),
+            audio_path: Some("C:\\Temp\\skyrim_ai_tts\\ralof_01.wav".into()),
+            voice_profile: Some(domain::VoiceProfile {
+                voice_id: "mvp_male".into(),
+                race: "Nord".into(),
+                gender: "Male".into(),
+                pitch: 1.0,
+                clone_reference_path: None,
+            }),
+            duration_ms: 1850,
+        };
+        let speak_json = serde_json::to_string(&speak_cmd).unwrap();
+        assert!(speak_json.contains("\"type\":\"npc_speak\""));
+        assert!(speak_json.contains("\"audio_path\":\"C:\\\\Temp\\\\skyrim_ai_tts\\\\ralof_01.wav\""));
+
+        let ambient_cmd = GameCommand::NpcSpeakAmbient {
+            request_id: "req_amb_m28_3".into(),
+            voice_profile: None,
+            npc_id: "0x00013480".into(),
+            npc_name: "Faendal".into(),
+            text: "A quiet day in Riverwood.".into(),
+            audio_path: Some("C:\\Temp\\skyrim_ai_tts\\faendal_01.wav".into()),
+            duration_ms: 1400,
+            spatial_3d: true,
+        };
+        let ambient_json = serde_json::to_string(&ambient_cmd).unwrap();
+        assert!(ambient_json.contains("\"type\":\"npc_speak_ambient\""));
+        assert!(ambient_json.contains("\"audio_path\":\"C:\\\\Temp\\\\skyrim_ai_tts\\\\faendal_01.wav\""));
+        assert!(ambient_json.contains("\"spatial_3d\":true"));
+
+        let r1 = runtime.push_game_command(speak_cmd).await;
+        let r2 = runtime.push_game_command(ambient_cmd).await;
+        assert_eq!(r1, 1);
+        assert_eq!(r2, 1);
+        let env1 = rx.try_recv().unwrap();
+        let env2 = rx.try_recv().unwrap();
+        assert!(matches!(env1.body, GameCommand::NpcSpeak { audio_path: Some(_), .. }));
+        assert!(matches!(env2.body, GameCommand::NpcSpeakAmbient { audio_path: Some(_), spatial_3d: true, .. }));
+    }
+
+    #[tokio::test]
+    async fn m32_2_daily_rumor_cron_steps_whiterun_murder_day1_day2_day3_and_streams_road_pulses() {
+        let wp = Arc::new(load_world_pack());
+        let cb: Arc<dyn DebugCallbackPort> = Arc::new(EnvHttpDebugCallback::from_env());
+        let bus = Arc::new(KgActivityBus::new());
+        let mut bus_rx = bus.subscribe();
+        let raw_kg = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone())
+                .with_debug_callback(cb.clone()),
+        );
+        let kg: Arc<dyn KnowledgeGraphPort> = Arc::new(
+            domain::ObservingKnowledgeGraph::new(raw_kg, bus.clone())
+                .with_debug_callback(cb.clone()),
+        );
+        let mcp = Arc::new(PortableWorldMcpAdapter::new(wp.supported_tools.clone()));
+        let orch = Arc::new(
+            AgentOrchestrator::new(
+                wp.clone(),
+                kg.clone(),
+                Arc::new(domain::DailyHopPropagator),
+                Arc::new(MockLlmAdapter),
+                Arc::new(ProfileStubTtsAdapter),
+                mcp,
+            )
+            .with_debug_callback(cb.clone()),
+        );
+        let runtime = Arc::new(
+            SidecarRuntime::new(wp, kg, orch, cb)
+                .with_kg_activity_bus(bus)
+                .with_rumor_propagation_mode(domain::RumorPropagationMode::DailyCron),
+        );
+        let mut cmd_rx = runtime.subscribe_outbound_commands();
+
+        // Day 0 (t = 10.0h): witnessed murder by player in Whiterun.
+        runtime
+            .process_game_event(GameEvent::ActorDeath {
+                victim_id: "0x0001A683".into(),
+                victim_name: "Nazeem".into(),
+                killer_id: "player".into(),
+                location_id: "whiterun".into(),
+                game_time_hours: 10.0,
+                witnesses: vec!["0x0001A677".into()],
+            })
+            .await
+            .unwrap();
+
+        // Push SetTimescale dev command (journal#626).
+        while cmd_rx.try_recv().is_ok() {}
+        let pushed = runtime
+            .push_game_command(GameCommand::SetTimescale {
+                request_id: "req_ts_m32".into(),
+                timescale: 3600.0,
+            })
+            .await;
+        assert_eq!(pushed, 1);
+        let ts_env = cmd_rx.try_recv().unwrap();
+        assert!(matches!(ts_env.body, GameCommand::SetTimescale { timescale, .. } if (timescale - 3600.0).abs() < 0.1));
+
+        // Still Day 0 (t = 22.0h): no daily cron tick yet.
+        let t0 = runtime.run_daily_rumor_cron_if_needed(22.0).await.unwrap();
+        assert!(t0.is_empty(), "cron must not fire before Day +1 boundary");
+
+        // Drain Day 0 KG pulses.
+        while bus_rx.try_recv().is_ok() {}
+
+        // Day +1 (t = 24.0h): Hop-1 neighbors of Whiterun (including Riverwood) light up with road edge.
+        let t1 = runtime.run_daily_rumor_cron_if_needed(24.0).await.unwrap();
+        assert_eq!(t1.len(), 1);
+        assert_eq!(t1[0].day_index, 1);
+        assert!(t1[0].reached_locations.contains(&"riverwood".to_string()));
+        assert!(t1[0].reached_locations.contains(&"windhelm".to_string()));
+        assert!(!t1[0].reached_locations.contains(&"solitude".to_string()));
+        assert!(
+            t1[0].road_hops.contains(&("whiterun".to_string(), "riverwood".to_string())),
+            "expected road hop (whiterun -> riverwood), got {:?}",
+            t1[0].road_hops
+        );
+
+        let mut saw_road_pulse = false;
+        while let Ok(ev) = bus_rx.try_recv() {
+            if ev.op == domain::KgActivityOp::Write
+                && ev.edge_pairs.contains(&("whiterun".to_string(), "riverwood".to_string()))
+            {
+                saw_road_pulse = true;
+            }
+        }
+        assert!(saw_road_pulse, "expected KgActivityBus Write pulse with (whiterun, riverwood) road edge on Day +1");
+
+        // Day +2 (t = 48.0h): Hop-2 settlements (Solitude, Markarth, Raven Rock).
+        let t2 = runtime.run_daily_rumor_cron_if_needed(48.0).await.unwrap();
+        assert_eq!(t2.len(), 1);
+        assert_eq!(t2[0].day_index, 2);
+        assert!(t2[0].reached_locations.contains(&"solitude".to_string()));
+        assert!(t2[0].reached_locations.contains(&"markarth".to_string()));
+        assert!(t2[0].reached_locations.contains(&"raven_rock".to_string()));
+        assert!(!t2[0].reached_locations.contains(&"falkreath".to_string()));
+
+        // Day +3 (t = 72.0h): Hop-3 settlements (Falkreath, Tel Mithryn).
+        let t3 = runtime.run_daily_rumor_cron_if_needed(72.0).await.unwrap();
+        assert_eq!(t3.len(), 1);
+        assert_eq!(t3[0].day_index, 3);
+        assert!(t3[0].reached_locations.contains(&"falkreath".to_string()));
+        assert!(t3[0].reached_locations.contains(&"tel_mithryn".to_string()));
+    }
+
+    #[tokio::test]
+    async fn m34_1_persistent_per_npc_chat_history_and_dialogue_priority_pause() {
+        let wp = Arc::new(load_world_pack());
+        let cb: Arc<dyn DebugCallbackPort> = Arc::new(EnvHttpDebugCallback::from_env());
+        let kg = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone()),
+        );
+        let sessions = Arc::new(domain::NpcConversationStore::in_memory(24));
+        let mcp = Arc::new(PortableWorldMcpAdapter::new(wp.supported_tools.clone()));
+        let orch = Arc::new(
+            AgentOrchestrator::new(
+                wp.clone(),
+                kg.clone(),
+                Arc::new(domain::DailyHopPropagator),
+                Arc::new(MockLlmAdapter),
+                Arc::new(ProfileStubTtsAdapter),
+                mcp,
+            )
+            .with_npc_sessions(sessions.clone())
+            .with_debug_callback(cb.clone()),
+        );
+        let runtime = Arc::new(SidecarRuntime::new(wp.clone(), kg.clone(), orch.clone(), cb.clone()));
+
+        // 1. Talk to Irileth (NPC A), then switch to Belethor (NPC B), then return to Irileth.
+        let _ = runtime
+            .open_active_dialogue("0x00013BB8".into(), "Irileth".into(), "whiterun".into(), 10.0)
+            .await;
+        assert!(runtime.is_player_in_active_dialogue());
+
+        // Background AI life tick must pause while player is in active dialogue!
+        runtime.arm_life_loop("m34_save", "c0").await;
+        let paused = runtime.run_ai_life_tick(false).await.unwrap();
+        assert!(!paused.ran);
+        assert_eq!(paused.reason, "paused_for_active_player_dialogue");
+
+        let _ = runtime.append_active_dialogue_turn(
+            "0x00013BB8",
+            "Irileth",
+            "whiterun",
+            "Как дела в Драконьем Пределе?",
+            "speech",
+            "Всё под контролем, ярл в безопасности.",
+            None,
+            10.1,
+        );
+        sessions.append_turns(
+            "0x00013BB8",
+            "c0",
+            10.1,
+            vec![
+                domain::LlmMessage::User {
+                    content: "Как дела в Драконьем Пределе?".into(),
+                },
+                domain::LlmMessage::Assistant {
+                    content: Some("Всё под контролем, ярл в безопасности.".into()),
+                    tool_calls: vec![],
+                },
+            ],
+        );
+
+        let b_sess = runtime
+            .open_active_dialogue("0x00013BA1".into(), "Belethor".into(), "whiterun".into(), 10.5)
+            .await;
+        assert!(b_sess.messages.is_empty());
+
+        let a_back = runtime
+            .open_active_dialogue("0x00013BB8".into(), "Irileth".into(), "whiterun".into(), 11.0)
+            .await;
+        assert_eq!(a_back.messages.len(), 2);
+        assert_eq!(a_back.messages[0].text, "Как дела в Драконьем Пределе?");
+        assert_eq!(a_back.messages[1].text, "Всё под контролем, ярл в безопасности.");
+
+        // 2. Simulate sidecar restart (fresh SidecarRuntime sharing the same durable NpcConversationStore).
+        let fresh_runtime = Arc::new(SidecarRuntime::new(wp, kg, orch, cb));
+        let hydrated = fresh_runtime
+            .open_active_dialogue("0x00013BB8".into(), "Irileth".into(), "whiterun".into(), 12.0)
+            .await;
+        assert_eq!(hydrated.messages.len(), 2, "fresh runtime must hydrate chat history from NpcConversationStore");
+        assert_eq!(hydrated.messages[0].sender, "player");
+        assert_eq!(hydrated.messages[1].sender, "npc");
+    }
+
+    #[tokio::test]
+    async fn m35_4_opening_courier_letters_binds_and_advances_native_quest_slots() {
+        let wp = Arc::new(load_world_pack());
+        let cb: Arc<dyn DebugCallbackPort> = Arc::new(EnvHttpDebugCallback::from_env());
+        let kg: Arc<dyn KnowledgeGraphPort> = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone())
+                .with_debug_callback(cb.clone()),
+        );
+        let mcp = Arc::new(PortableWorldMcpAdapter::new(wp.supported_tools.clone()));
+        let orch = Arc::new(
+            AgentOrchestrator::new(
+                wp.clone(),
+                kg.clone(),
+                Arc::new(domain::DailyHopPropagator),
+                Arc::new(MockLlmAdapter),
+                Arc::new(ProfileStubTtsAdapter),
+                mcp,
+            )
+            .with_debug_callback(cb.clone()),
+        );
+        let rt = Arc::new(SidecarRuntime::new(wp, kg, orch, cb));
+
+        // 1. Opening a regular vanilla book must NOT bind a native quest slot.
+        let vanilla = rt
+            .process_game_event(GameEvent::BookOpened {
+                form_id: "0x0001AFC5".into(),
+                title: "The Lusty Argonian Maid".into(),
+                is_custom_courier_note: false,
+                game_time_hours: 10.0,
+            })
+            .await
+            .expect("vanilla book ok");
+        assert!(
+            !vanilla.iter().any(|c| matches!(c, GameCommand::BindNativeQuestSlot { .. })),
+            "vanilla book must not bind a native quest slot"
+        );
+
+        // 2. Opening courier letter Part 1 binds a new native quest slot (stage 10).
+        let p1 = rt
+            .process_game_event(GameEvent::BookOpened {
+                form_id: "0xFF001101".into(),
+                title: "Вести из Морфала ч.1".into(),
+                is_custom_courier_note: true,
+                game_time_hours: 10.5,
+            })
+            .await
+            .expect("courier letter p1 ok");
+        let bound_slot = p1
+            .iter()
+            .find_map(|c| match c {
+                GameCommand::BindNativeQuestSlot {
+                    slot_index, title, ..
+                } => Some((*slot_index, title.clone())),
+                _ => None,
+            })
+            .expect("expected BindNativeQuestSlot on opening courier letter ч.1");
+        assert_eq!(bound_slot.0, 0);
+        assert_eq!(bound_slot.1, "Вести из Морфала");
+
+        // 3. Re-opening the same letter ч.1 is idempotent (no duplicate bind or advance).
+        let p1_again = rt
+            .process_game_event(GameEvent::BookOpened {
+                form_id: "0xFF001101".into(),
+                title: "Вести из Морфала ч.1".into(),
+                is_custom_courier_note: true,
+                game_time_hours: 10.6,
+            })
+            .await
+            .expect("re-open p1 ok");
+        assert!(p1_again.is_empty(), "re-opening identical letter must be a no-op");
+
+        // 4. Opening follow-up letter ч.2 advances the SAME native quest slot to stage 20.
+        let p2 = rt
+            .process_game_event(GameEvent::BookOpened {
+                form_id: "0xFF001102".into(),
+                title: "Вести из Морфала ч.2".into(),
+                is_custom_courier_note: true,
+                game_time_hours: 11.0,
+            })
+            .await
+            .expect("courier letter p2 ok");
+        let adv = p2
+            .iter()
+            .find_map(|c| match c {
+                GameCommand::AdvanceNativeQuestSlot {
+                    slot_index,
+                    stage_index,
+                    ..
+                } => Some((*slot_index, *stage_index)),
+                _ => None,
+            })
+            .expect("expected AdvanceNativeQuestSlot on opening follow-up letter ч.2");
+        assert_eq!(adv, (0, 20));
+    }
+
+    #[tokio::test]
+    async fn m36_2_private_quest_stage_zero_witnesses_isolated_from_city_npcs() {
+        let wp = Arc::new(load_world_pack());
+        let cb: Arc<dyn DebugCallbackPort> = Arc::new(EnvHttpDebugCallback::from_env());
+        let kg: Arc<dyn KnowledgeGraphPort> = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone())
+                .with_debug_callback(cb.clone()),
+        );
+        let mcp = Arc::new(PortableWorldMcpAdapter::new(wp.supported_tools.clone()));
+        let orch = Arc::new(
+            AgentOrchestrator::new(
+                wp.clone(),
+                kg.clone(),
+                Arc::new(domain::DailyHopPropagator),
+                Arc::new(MockLlmAdapter),
+                Arc::new(ProfileStubTtsAdapter),
+                mcp,
+            )
+            .with_debug_callback(cb.clone()),
+        );
+        let rt = Arc::new(SidecarRuntime::new(wp, kg.clone(), orch, cb));
+
+        // 1. Private dungeon quest completion (Bleak Falls Barrow) with ZERO witnesses.
+        rt.process_game_event(GameEvent::QuestStageChanged {
+            quest_id: "0x000D0800".into(),
+            stage: 100,
+            location_id: "whiterun".into(),
+            game_time_hours: 15.0,
+            summary: "Quest 'Bleak Falls Barrow' (0x000D0800) advanced to stage 100".into(),
+            witnesses: vec![],
+            quest_name: Some("Bleak Falls Barrow".into()),
+            quest_type: Some("MainQuest".into()),
+            is_completed: true,
+        })
+        .await
+        .expect("quest stage ok");
+
+        let head = rt.ensure_head(15.0).await.unwrap();
+        let events = kg.list_world_events(&head).await.unwrap();
+        let ev = events
+            .iter()
+            .find(|e| e.id == "ev_quest_0x000D0800_100")
+            .expect("quest event recorded");
+        assert_eq!(
+            ev.propagation_radius,
+            PropagationRadius::WitnessesOnly,
+            "unmapped quest stage must be strictly WitnessesOnly (INV-1)"
+        );
+        assert!(
+            !ev.summary.to_ascii_lowercase().contains("quest")
+                && !ev.summary.to_ascii_lowercase().contains("stage"),
+            "event summary must use in-world phrasing, got: {}",
+            ev.summary
+        );
+
+        // 2. Whiterun merchant Belethor (0x00013BA1) must remain 100% blind to Bleak Falls Barrow.
+        let belethor_view = kg
+            .query_for_npc(&head, &"0x00013BA1".into(), 15.0)
+            .await
+            .unwrap();
+        assert!(
+            !belethor_view
+                .nodes
+                .iter()
+                .any(|n| n.id == "ev_quest_0x000D0800_100" || n.summary.contains("Bleak Falls Barrow")),
+            "INV-1 violation: Belethor learned about zero-witness Bleak Falls Barrow!"
+        );
+    }
+}
+
+/// Normalizes a courier letter title by stripping chronological part suffixes
+/// (`ч.1`, `ч.2`, `P.1`, `P.2`, etc.) so follow-up letters map to the same native quest arc.
+fn normalize_courier_arc_title(raw: &str) -> (String, String) {
+    let mut s = raw.trim().to_string();
+    for sep in [" — ", " - ", " (", " "] {
+        if let Some(idx) = s.rfind(sep) {
+            let tail = s[idx + sep.len()..]
+                .trim()
+                .trim_end_matches(')')
+                .to_lowercase();
+            let is_part = (tail.starts_with("p.") && tail[2..].chars().all(|c| c.is_ascii_digit()) && tail.len() > 2)
+                || (tail.starts_with("ч.") && tail["ч.".len()..].chars().all(|c| c.is_ascii_digit()) && tail.len() > "ч.".len());
+            if is_part {
+                s = s[..idx].trim().to_string();
+                break;
+            }
+        }
+    }
+    if s.is_empty() {
+        s = raw.trim().to_string();
+    }
+    let key = s.to_lowercase();
+    (s, key)
 }

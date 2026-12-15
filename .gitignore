@@ -42,6 +42,9 @@
 
 # Rust build artifacts
 core/target/
+core/target-*/
+core/target_release_staging/
+dist/
 
 # Local runtime SQLite Knowledge Graph DB & per-session audit logs
 *.db
@@ -50,7 +53,7 @@ core/target/
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
-data/sessions/
+data/
 core/data/sessions/
 
 # Local extracted third-party mod tools

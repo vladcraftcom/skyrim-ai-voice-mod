@@ -42,6 +42,9 @@ pub struct TrackedQuest {
     /// Semantic tag -> runtime handle (e.g. FormID hex) bound when spawned in-world.
     #[serde(default)]
     pub bound_handles: HashMap<String, String>,
+    /// Assigned native Skyrim ESP quest slot index (`0..16`, M24-4 / M24-5 #460).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_slot: Option<u8>,
 }
 
 /// Transition emitted by `QuestLifecycleEngine` for host adapters to dispatch spawns,
@@ -70,6 +73,16 @@ pub enum QuestTransitionEvent {
         to_stage_summary: String,
         on_enter_spawns: Vec<GameDirective>,
     },
+    /// M24-4 (#464): Non-linear DAG branch transition chosen by player action/dialogue.
+    StageBranched {
+        quest_id: String,
+        title: String,
+        from_stage_id: String,
+        to_stage_id: String,
+        choice_label: String,
+        to_stage_summary: String,
+        on_enter_spawns: Vec<GameDirective>,
+    },
     Completed {
         quest_id: String,
         title: String,
@@ -90,11 +103,75 @@ pub struct QuestLifecycleEngine {
     order: Vec<String>,
     /// Global semantic tag (lowercase) -> runtime handle (e.g. spawned FormID / letter FormID).
     global_handles: HashMap<String, String>,
+    /// 16-slot native Skyrim QUST pool allocation bitmap (`SkyrimAI_QuestSlot_00..15`, #460).
+    slot_in_use: [bool; 16],
 }
 
 impl QuestLifecycleEngine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn allocate_native_slot(slot_in_use: &mut [bool; 16]) -> Option<u8> {
+        for (idx, used) in slot_in_use.iter_mut().enumerate() {
+            if !*used {
+                *used = true;
+                return Some(idx as u8);
+            }
+        }
+        None
+    }
+
+    fn release_native_slot(slot_in_use: &mut [bool; 16], slot: Option<u8>) {
+        if let Some(idx) = slot
+            && (idx as usize) < slot_in_use.len()
+        {
+            slot_in_use[idx as usize] = false;
+        }
+    }
+
+    /// Returns the assigned native quest slot (`0..16`) for `quest_id`, if active/bound.
+    pub fn native_slot_for(&self, quest_id: &str) -> Option<u8> {
+        self.quests.get(quest_id).and_then(|q| q.native_slot)
+    }
+
+    /// Explicitly advances an active quest along a matching `QuestBranchEdge` (M24-4, #464).
+    pub fn advance_branch(
+        &mut self,
+        quest_id: &str,
+        choice_keyword: &str,
+    ) -> Option<QuestTransitionEvent> {
+        let tracked = self.quests.get_mut(quest_id)?;
+        let QuestLifecycleStatus::Active { stage_index } = tracked.status else {
+            return None;
+        };
+        let stage = tracked.blueprint.stages.get(stage_index)?;
+        let kw_lower = choice_keyword.trim().to_ascii_lowercase();
+        let edge = stage.branches.iter().find(|b| {
+            b.trigger_keyword.eq_ignore_ascii_case(&kw_lower)
+                || kw_lower.contains(&b.trigger_keyword.to_ascii_lowercase())
+        })?;
+        let target_idx = tracked
+            .blueprint
+            .stages
+            .iter()
+            .position(|s| s.stage_id == edge.next_stage_id)?;
+        let from_stage_id = stage.stage_id.clone();
+        let choice_label = edge.choice_label.clone();
+        let target_stage = &tracked.blueprint.stages[target_idx];
+        let ev = QuestTransitionEvent::StageBranched {
+            quest_id: tracked.blueprint.quest_id.clone(),
+            title: tracked.blueprint.title.clone(),
+            from_stage_id,
+            to_stage_id: target_stage.stage_id.clone(),
+            choice_label,
+            to_stage_summary: target_stage.summary.clone(),
+            on_enter_spawns: target_stage.on_enter_spawns.clone(),
+        };
+        tracked.status = QuestLifecycleStatus::Active {
+            stage_index: target_idx,
+        };
+        Some(ev)
     }
 
     /// Registers a new `QuestBlueprint`.
@@ -126,10 +203,15 @@ impl QuestLifecycleEngine {
             activated_game_time: None,
             completed_game_time: None,
             bound_handles: HashMap::new(),
+            native_slot: None,
         };
 
         if immediate {
+            tracked.native_slot = Self::allocate_native_slot(&mut self.slot_in_use);
             Self::activate_tracked(&mut tracked, game_time_hours, &mut events);
+            if matches!(tracked.status, QuestLifecycleStatus::Completed) {
+                Self::release_native_slot(&mut self.slot_in_use, tracked.native_slot);
+            }
         }
 
         if !self.quests.contains_key(&quest_id) {
@@ -188,6 +270,9 @@ impl QuestLifecycleEngine {
             }
             | GameEvent::ItemAcquired {
                 game_time_hours, ..
+            }
+            | GameEvent::ActorArrivedAtLocation {
+                game_time_hours, ..
             } => (*game_time_hours).max(current_game_time),
             _ => current_game_time,
         };
@@ -215,6 +300,7 @@ impl QuestLifecycleEngine {
                     reason: reason.clone(),
                 };
                 tracked.completed_game_time = Some(effective_time);
+                Self::release_native_slot(&mut self.slot_in_use, tracked.native_slot);
                 transitions.push(QuestTransitionEvent::Failed {
                     quest_id: tracked.blueprint.quest_id.clone(),
                     title: tracked.blueprint.title.clone(),
@@ -232,20 +318,59 @@ impl QuestLifecycleEngine {
                     event,
                     &handles_snapshot,
                 ) {
+                    if tracked.native_slot.is_none() {
+                        tracked.native_slot = Self::allocate_native_slot(&mut self.slot_in_use);
+                    }
                     Self::activate_tracked(tracked, effective_time, &mut transitions);
                 }
                 continue;
             }
 
-            // 3. Active stage objective check.
+            // 3. Active stage objective & DAG branch check.
             if let QuestLifecycleStatus::Active { stage_index } = tracked.status {
                 let Some(stage) = tracked.blueprint.stages.get(stage_index) else {
                     continue;
                 };
+                // Check non-linear DAG branch edges on PlayerUtterance first (M24-4, #464).
+                if !stage.branches.is_empty()
+                    && let GameEvent::PlayerUtterance { text, .. } = event
+                {
+                    let lower = text.to_ascii_lowercase();
+                    if let Some(edge) = stage
+                        .branches
+                        .iter()
+                        .find(|b| lower.contains(&b.trigger_keyword.to_ascii_lowercase()))
+                        && let Some(target_idx) = tracked
+                            .blueprint
+                            .stages
+                            .iter()
+                            .position(|s| s.stage_id == edge.next_stage_id)
+                    {
+                        let from_stage_id = stage.stage_id.clone();
+                        let choice_label = edge.choice_label.clone();
+                        let next_stage = &tracked.blueprint.stages[target_idx];
+                        tracked.status = QuestLifecycleStatus::Active {
+                            stage_index: target_idx,
+                        };
+                        transitions.push(QuestTransitionEvent::StageBranched {
+                            quest_id: tracked.blueprint.quest_id.clone(),
+                            title: tracked.blueprint.title.clone(),
+                            from_stage_id,
+                            to_stage_id: next_stage.stage_id.clone(),
+                            choice_label,
+                            to_stage_summary: next_stage.summary.clone(),
+                            on_enter_spawns: next_stage.on_enter_spawns.clone(),
+                        });
+                        continue;
+                    }
+                }
                 if Self::matches_objective(&stage.objective, event, &handles_snapshot) {
                     let from_stage_id = stage.stage_id.clone();
+                    let is_terminal_stage = stage.is_terminal;
                     let next_idx = stage_index + 1;
-                    if let Some(next_stage) = tracked.blueprint.stages.get(next_idx) {
+                    if !is_terminal_stage
+                        && let Some(next_stage) = tracked.blueprint.stages.get(next_idx)
+                    {
                         tracked.status = QuestLifecycleStatus::Active {
                             stage_index: next_idx,
                         };
@@ -260,6 +385,7 @@ impl QuestLifecycleEngine {
                     } else {
                         tracked.status = QuestLifecycleStatus::Completed;
                         tracked.completed_game_time = Some(effective_time);
+                        Self::release_native_slot(&mut self.slot_in_use, tracked.native_slot);
                         transitions.push(QuestTransitionEvent::Completed {
                             quest_id: tracked.blueprint.quest_id.clone(),
                             title: tracked.blueprint.title.clone(),
@@ -552,6 +678,27 @@ impl QuestLifecycleEngine {
                 },
             ) => actual_loc.eq_ignore_ascii_case(location_id),
             (
+                QuestObjectiveRule::EscortToLocation {
+                    actor_tag,
+                    actor_name,
+                    destination_location_id,
+                },
+                GameEvent::ActorArrivedAtLocation {
+                    actor_id,
+                    actor_name: actual_name,
+                    location_id: actual_loc,
+                    ..
+                },
+            ) => {
+                actual_loc.eq_ignore_ascii_case(destination_location_id)
+                    && (Self::matches_handle(
+                        actor_tag,
+                        actor_id,
+                        Some(actual_name.as_str()),
+                        handles,
+                    ) || actual_name.eq_ignore_ascii_case(actor_name))
+            }
+            (
                 QuestObjectiveRule::ClearSkirmish {
                     skirmish_tag,
                     location_id,
@@ -651,6 +798,10 @@ mod tests {
                 body: "Read this sealed order to accept the hunt.".into(),
                 target_location_id: "riverwood".into(),
                 reward_currency: 300,
+
+                arc_id: None,
+
+                part_number: 1,
             }],
             stages: vec![
                 QuestStageSpec {
@@ -668,6 +819,8 @@ mod tests {
                         hostile_to_player: true,
                         faction_tag: Some("bandit".into()),
                     }],
+                    branches: vec![],
+                    is_terminal: false,
                 },
                 QuestStageSpec {
                     stage_id: "s2_kill".into(),
@@ -677,6 +830,8 @@ mod tests {
                         target_name: "Ironjaw".into(),
                     },
                     on_enter_spawns: vec![],
+                    branches: vec![],
+                    is_terminal: false,
                 },
                 QuestStageSpec {
                     stage_id: "s3_report".into(),
@@ -687,6 +842,8 @@ mod tests {
                         location_id: Some("whiterun".into()),
                     },
                     on_enter_spawns: vec![],
+                    branches: vec![],
+                    is_terminal: true,
                 },
             ],
             failure_rules: vec![
@@ -706,12 +863,14 @@ mod tests {
                 reward_item_tag: None,
                 reputation_delta: 15.0,
                 aftermath_summary: "Riverwood is safe after Ironjaw's defeat.".into(),
+                reward_directives: vec![],
             },
             on_failure: QuestOutcomeSpec {
                 reward_currency: 0,
                 reward_item_tag: None,
                 reputation_delta: -10.0,
                 aftermath_summary: "The Riverwood bandit contract failed.".into(),
+                reward_directives: vec![],
             },
             source_quest_id: None,
         }

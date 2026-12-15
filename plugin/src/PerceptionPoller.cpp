@@ -119,6 +119,24 @@ void PerceptionPoller::PollOnMainThread() {
         gameHours = static_cast<double>(cal->GetHoursPassed());
     }
 
+    // M32-2 (journal#625, journal#626): Immediately notify sidecar when in-game calendar crosses
+    // a 24h day boundary (or advances >= 1.0 in-game hour) so Daily Rumor Cron ticks promptly
+    // even under high timescale (`set timescale to N`) or when no NPCs are nearby.
+    if (gameHours > 0.0) {
+        static std::int64_t s_lastSentGameDay = -1;
+        static double s_lastSentGameHours = -1.0;
+        const std::int64_t curDay = static_cast<std::int64_t>(std::floor(gameHours / 24.0));
+        if (s_lastSentGameDay < 0 || curDay < s_lastSentGameDay) {
+            // First poll or reloaded an earlier save.
+            s_lastSentGameDay = curDay;
+            s_lastSentGameHours = gameHours;
+        } else if (curDay > s_lastSentGameDay || (gameHours - s_lastSentGameHours) >= 1.0) {
+            s_lastSentGameDay = curDay;
+            s_lastSentGameHours = gameHours;
+            SidecarClient::GetSingleton()->SendGameTimeAdvanced(gameHours);
+        }
+    }
+
     // Authentic WICourier ForceGreet arrival watchdog:
     // After WICourier (0x00039FB7) spawns out-of-sight and sprints up to ForceGreet range (<= 4.6m)
     // via vanilla PACK 0x00039FC0 with pending letters (WICourierItemCount >= 1), if vanilla
@@ -276,9 +294,17 @@ void PerceptionPoller::PollOnMainThread() {
         if (!firstObs) arr << ",";
         firstObs = false;
 
+        std::string baseFormId;
+        if (auto* actorBase = npc->GetActorBase()) {
+            baseFormId = WitnessResolver::FormatFormId(actorBase->GetFormID());
+        }
+
         arr << "{"
-            << "\"npc_id\":\"" << EscapeJsonStr(npcId) << "\","
-            << "\"npc_name\":\"" << EscapeJsonStr(npcName) << "\","
+            << "\"npc_id\":\"" << EscapeJsonStr(npcId) << "\",";
+        if (!baseFormId.empty()) {
+            arr << "\"base_form_id\":\"" << EscapeJsonStr(baseFormId) << "\",";
+        }
+        arr << "\"npc_name\":\"" << EscapeJsonStr(npcName) << "\","
             << "\"location_id\":\"" << EscapeJsonStr(locationId) << "\","
             << "\"is_interior\":" << (isInterior ? "true" : "false") << ","
             << "\"can_see_player\":" << (canSeePlayer ? "true" : "false") << ","

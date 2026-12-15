@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+adapter-tts = { path = "../adapter-tts" }
 async-trait.workspace = true
 axum.workspace = true
 chrono.workspace = true
@@ -24,5 +25,4 @@ uuid.workspace = true
 adapter-kg-sqlite = { path = "../adapter-kg-sqlite" }
 adapter-llm = { path = "../adapter-llm" }
 adapter-mcp-world = { path = "../adapter-mcp-world" }
-adapter-tts = { path = "../adapter-tts" }
 tokio-tungstenite.workspace = true

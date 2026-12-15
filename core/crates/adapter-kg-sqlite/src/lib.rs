@@ -560,6 +560,24 @@ impl SqliteKnowledgeGraph {
                     }
                 }
             }
+            GraphDelta::AdjustNpcMood {
+                npc_id,
+                delta,
+                reason: _,
+            } => {
+                if let Some(npc) = state.npcs.get_mut(&npc_id) {
+                    let next = (npc.mood_score as i16 + delta).clamp(0, 100) as u8;
+                    npc.mood_score = next;
+                    if let Some(node) = state.nodes.get_mut(&npc_id) {
+                        node.metadata
+                            .insert("mood_score".to_string(), serde_json::json!(next));
+                        node.metadata.insert(
+                            "emotional_state".to_string(),
+                            serde_json::json!(domain::describe_mood_qualitative(next)),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -579,6 +597,7 @@ impl SqliteKnowledgeGraph {
             GraphDelta::MarkActorDead { .. } => "mark_actor_dead",
             GraphDelta::MarkPlayerDead { .. } => "mark_player_dead",
             GraphDelta::AdjustDirectedRelationship { .. } => "adjust_directed_relationship",
+            GraphDelta::AdjustNpcMood { .. } => "adjust_npc_mood",
         }
     }
 
@@ -1137,6 +1156,7 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
                 quest_archetypes: vec![],
                 is_dead: true,
                 birthsign: None,
+                mood_score: 50,
             }));
         }
         Ok(None)
@@ -1323,6 +1343,7 @@ mod tests {
                     quest_archetypes: vec!["bounty".into()],
                     is_dead: false,
                     birthsign: None,
+                    mood_score: 50,
                 },
                 NpcProfile {
                     id: "riften_guard".into(),
@@ -1345,6 +1366,7 @@ mod tests {
                     quest_archetypes: vec![],
                     is_dead: false,
                     birthsign: None,
+                    mood_score: 50,
                 },
             ],
             global_lore: vec![GraphNode {
@@ -2249,6 +2271,7 @@ mod tests {
                         provenance: Some(domain::EpistemicProvenance::RumorViaRoad {
                             origin_location: "riverwood".into(),
                             hops: 1,
+                            from_location: None,
                         }),
                     }),
                 ],
@@ -2280,7 +2303,8 @@ mod tests {
             g_road.provenance,
             Some(domain::EpistemicProvenance::RumorViaRoad {
                 origin_location: "riverwood".into(),
-                hops: 1
+                hops: 1,
+                from_location: None,
             })
         );
     }

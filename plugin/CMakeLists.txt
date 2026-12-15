@@ -106,6 +106,7 @@ set(SOURCES
     src/WorldEventListener.cpp
     src/PerceptionPoller.cpp
     src/GameCommandExecutor.cpp
+    src/SpatialAudioPlayer.cpp
 )
 
 set(HEADERS
@@ -121,6 +122,7 @@ set(HEADERS
     src/WorldEventListener.h
     src/PerceptionPoller.h
     src/GameCommandExecutor.h
+    src/SpatialAudioPlayer.h
 )
 
 # Создаём плагин
@@ -130,6 +132,7 @@ target_link_libraries(${PROJECT_NAME}
     PRIVATE
         CommonLibSSE::CommonLibSSE
         winhttp
+        xaudio2
 )
 
 # Настройки компиляции

@@ -119,6 +119,28 @@ impl SkyrimArchetypeRegistry {
                 display_name: "Necromancer".into(),
                 faction_hint: Some("necromancers".into()),
             },
+            // M24-4 (#463): Rural livestock & escort archetypes for lost_livestock_herding
+            ArchetypeEntry {
+                key: "livestock_goat".into(),
+                kind: "actor".into(),
+                form_id: "0x00023AB7".into(), // EncGoatDomestic
+                display_name: "Domestic Goat".into(),
+                faction_hint: Some("livestock".into()),
+            },
+            ArchetypeEntry {
+                key: "livestock_cow".into(),
+                kind: "actor".into(),
+                form_id: "0x00023A8C".into(), // EncCowDomestic
+                display_name: "Farm Cow".into(),
+                faction_hint: Some("livestock".into()),
+            },
+            ArchetypeEntry {
+                key: "stray_dog".into(),
+                kind: "actor".into(),
+                form_id: "0x00023A92".into(), // EncDog
+                display_name: "Stray Dog".into(),
+                faction_hint: Some("livestock".into()),
+            },
             // --- Items & Weapons (Skyrim.esm base TESBoundObject FormIDs) ---
             ArchetypeEntry {
                 key: "skyforge_sword".into(),
@@ -160,6 +182,57 @@ impl SkyrimArchetypeRegistry {
                 kind: "item".into(),
                 form_id: "0x0001398C".into(), // Orcish Battleaxe
                 display_name: "Orcish Battleaxe".into(),
+                faction_hint: None,
+            },
+            // M24-1 (#450): Diverse vanilla Skyrim.esm weapon pool so consequences & rewards
+            // never all share the same weapon 3D model.
+            ArchetypeEntry {
+                key: "silver_sword".into(),
+                kind: "item".into(),
+                form_id: "0x0010AA19".into(), // Silver Sword
+                display_name: "Silver Sword".into(),
+                faction_hint: None,
+            },
+            ArchetypeEntry {
+                key: "dwarven_war_axe".into(),
+                kind: "item".into(),
+                form_id: "0x00013993".into(), // Dwarven War Axe
+                display_name: "Dwarven War Axe".into(),
+                faction_hint: None,
+            },
+            ArchetypeEntry {
+                key: "elven_sword".into(),
+                kind: "item".into(),
+                form_id: "0x00013999".into(), // Elven Sword
+                display_name: "Elven Sword".into(),
+                faction_hint: None,
+            },
+            ArchetypeEntry {
+                key: "glass_sword".into(),
+                kind: "item".into(),
+                form_id: "0x000139A9".into(), // Glass Sword
+                display_name: "Glass Sword".into(),
+                faction_hint: None,
+            },
+            ArchetypeEntry {
+                key: "ebony_sword".into(),
+                kind: "item".into(),
+                form_id: "0x000139B1".into(), // Ebony Sword
+                display_name: "Ebony Sword".into(),
+                faction_hint: None,
+            },
+            ArchetypeEntry {
+                key: "ebony_mace".into(),
+                kind: "item".into(),
+                form_id: "0x000139B0".into(), // Ebony Mace
+                display_name: "Ebony Mace".into(),
+                faction_hint: None,
+            },
+            ArchetypeEntry {
+                key: "daedric_dagger".into(),
+                kind: "item".into(),
+                form_id: "0x000139B6".into(), // Daedric Dagger
+                display_name: "Daedric Dagger".into(),
                 faction_hint: None,
             },
             ArchetypeEntry {
@@ -225,6 +298,78 @@ impl SkyrimArchetypeRegistry {
         }
         // Fallback to Skyforge Steel Sword
         "0x0009F25D".to_string()
+    }
+
+    /// M24-4 (#462, #463): Resolves a semantic spell key to a verified vanilla `Skyrim.esm`
+    /// `SPELL` FormID and display name (NO procedural custom spells).
+    pub fn resolve_spell(&self, key_or_hex: &str) -> (String, String) {
+        let trimmed = key_or_hex.trim();
+        if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
+            return (trimmed.to_string(), trimmed.to_string());
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "flames" => ("0x00012FCD".into(), "Flames".into()),
+            "healing" => ("0x00012FCC".into(), "Healing".into()),
+            "conjure_familiar" => ("0x000640B6".into(), "Conjure Familiar".into()),
+            "raise_zombie" => ("0x00065BD7".into(), "Raise Zombie".into()),
+            "candlelight" => ("0x00043324".into(), "Candlelight".into()),
+            "oakflesh" => ("0x0005AD5C".into(), "Oakflesh".into()),
+            "muffle" => ("0x0008F3EB".into(), "Muffle".into()),
+            "clairvoyance" => ("0x00021143".into(), "Clairvoyance".into()),
+            "calm" => ("0x0004DEE9".into(), "Calm".into()),
+            "courage" => ("0x0004DEE8".into(), "Courage".into()),
+            "firebolt" => ("0x00012FD0".into(), "Firebolt".into()),
+            "ice_spike" => ("0x0002B96C".into(), "Ice Spike".into()),
+            "lightning_bolt" => ("0x0002DD2A".into(), "Lightning Bolt".into()),
+            "fast_healing" => ("0x0002F3B8".into(), "Fast Healing".into()),
+            "detect_life" => ("0x000211EE".into(), "Detect Life".into()),
+            "transmute" => ("0x00109111".into(), "Transmute Mineral Ore".into()),
+            _ => ("0x00043324".into(), "Candlelight".into()),
+        }
+    }
+
+    /// M24-4 (#462, #463): Resolves a semantic shout key to a verified vanilla `Skyrim.esm`
+    /// `SHOUT` FormID and display name.
+    pub fn resolve_shout(&self, key_or_hex: &str) -> (String, String) {
+        let trimmed = key_or_hex.trim();
+        if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
+            return (trimmed.to_string(), trimmed.to_string());
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "unrelenting_force" => ("0x00013E07".into(), "Unrelenting Force".into()),
+            "whirlwind_sprint" => ("0x0002F7BA".into(), "Whirlwind Sprint".into()),
+            "fire_breath" => ("0x0003F9EA".into(), "Fire Breath".into()),
+            "aura_whisper" => ("0x00060294".into(), "Aura Whisper".into()),
+            "kyne_peace" | "kynes_peace" => ("0x0006029A".into(), "Kyne's Peace".into()),
+            "animal_allegiance" => ("0x00060292".into(), "Animal Allegiance".into()),
+            "clear_skies" => ("0x0003CD34".into(), "Clear Skies".into()),
+            _ => ("0x0006029A".into(), "Kyne's Peace".into()),
+        }
+    }
+
+    /// M24-4 (#462): Normalizes a skill name to one of Skyrim's 18 vanilla ActorValue skills.
+    pub fn normalize_skill(skill: &str) -> &'static str {
+        match skill.trim().to_ascii_lowercase().replace([' ', '_', '-'], "").as_str() {
+            "onehanded" => "OneHanded",
+            "twohanded" => "TwoHanded",
+            "archery" | "marksman" => "Archery",
+            "block" => "Block",
+            "smithing" => "Smithing",
+            "heavyarmor" => "HeavyArmor",
+            "lightarmor" => "LightArmor",
+            "pickpocket" => "Pickpocket",
+            "lockpicking" => "Lockpicking",
+            "sneak" | "stealth" => "Sneak",
+            "alchemy" => "Alchemy",
+            "speech" | "speechcraft" => "Speech",
+            "alteration" => "Alteration",
+            "conjuration" => "Conjuration",
+            "destruction" => "Destruction",
+            "illusion" => "Illusion",
+            "restoration" => "Restoration",
+            "enchanting" => "Enchanting",
+            _ => "Speech",
+        }
     }
 
     /// Compact menu string injected into `SkyrimLlmDirectorAdapter` prompt so LLM only picks valid keys.

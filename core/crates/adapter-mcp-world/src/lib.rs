@@ -171,11 +171,15 @@ impl PortableWorldMcpAdapter {
                     "required": ["title", "template"]
                 }),
             ),
+            "get_emotional_state" => (
+                "Inspect your own current qualitative emotional well-being / mood (never raw percentages).",
+                serde_json::json!({ "type": "object", "properties": {}, "required": [] }),
+            ),
             _ => return None,
         };
 
         let kind = match name {
-            "perceive_surroundings" | "get_relationship" | "list_callbacks" => ToolKind::Query,
+            "perceive_surroundings" | "get_relationship" | "list_callbacks" | "get_emotional_state" => ToolKind::Query,
             _ => ToolKind::Action,
         };
 
@@ -191,11 +195,20 @@ impl PortableWorldMcpAdapter {
 #[async_trait]
 impl WorldActionMCPPort for PortableWorldMcpAdapter {
     fn eligible_tools(&self, npc: &NpcProfile, _scene: &SceneContext) -> Vec<ToolDefinition> {
-        npc.capabilities
+        let mut tools: Vec<ToolDefinition> = npc
+            .capabilities
             .iter()
             .filter(|cap| self.supported_tools.is_empty() || self.supported_tools.contains(cap.as_str()))
             .filter_map(|cap| Self::catalog_definition(cap))
-            .collect()
+            .collect();
+        if (self.supported_tools.is_empty() || self.supported_tools.contains("get_emotional_state"))
+            && !tools.iter().any(|t| t.name == "get_emotional_state")
+        {
+            if let Some(def) = Self::catalog_definition("get_emotional_state") {
+                tools.push(def);
+            }
+        }
+        tools
     }
 
     async fn validate_and_translate(
@@ -204,6 +217,18 @@ impl WorldActionMCPPort for PortableWorldMcpAdapter {
         _scene: &SceneContext,
         call: &ToolCall,
     ) -> DomainResult<GameCommand> {
+        if call.name == "get_emotional_state" {
+            let qualitative = domain::describe_mood_qualitative(npc.mood_score);
+            return Ok(GameCommand::ExecuteWorldAction {
+                request_id: call.id.clone(),
+                npc_id: npc.id.clone(),
+                tool_name: "get_emotional_state".into(),
+                args: serde_json::json!({
+                    "npc_name": npc.name,
+                    "emotional_state": qualitative,
+                }),
+            });
+        }
         if !self.supported_tools.is_empty() && !self.supported_tools.contains(&call.name) {
             return Err(DomainError::ActionRejected(format!(
                 "tool '{}' is not supported by active WorldPack",
@@ -388,6 +413,7 @@ mod tests {
             quest_archetypes: vec![],
             is_dead: false,
             birthsign: None,
+            mood_score: 50,
         }
     }
 
