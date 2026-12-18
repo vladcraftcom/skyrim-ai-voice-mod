@@ -121,14 +121,49 @@ namespace {
 
     RE::TESNPC* ResolveSpawnableNpc(RE::TESDataHandler* dataHandler, const std::string& hex, const std::string& labelHint) {
         if (!dataHandler) return nullptr;
+        auto isSafeVisibleNpc = [](RE::TESNPC* npc) -> bool {
+            if (!npc || !npc->GetRace()) return false;
+            if (npc->IsGhost()) return false;
+            if (npc->IsUnique()) return false;
+            // Reject invisible/test/dummy races or templates without a skin/outfit when humanoid
+            const char* edid = npc->GetFormEditorID();
+            if (edid) {
+                std::string e = edid;
+                std::transform(e.begin(), e.end(), e.begin(), ::tolower);
+                if (e.find("ghost") != std::string::npos ||
+                    e.find("dummy") != std::string::npos ||
+                    e.find("test") != std::string::npos ||
+                    e.find("invisible") != std::string::npos ||
+                    e.find("marker") != std::string::npos) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
         RE::FormID fid = ParseHexFormId(hex);
         if (fid != 0) {
-            if (auto* npc = RE::TESForm::LookupByID<RE::TESNPC>(fid)) {
+            if (auto* npc = RE::TESForm::LookupByID<RE::TESNPC>(fid); npc && isSafeVisibleNpc(npc)) {
                 return npc;
             }
         }
         std::string lowerHint = labelHint;
         std::transform(lowerHint.begin(), lowerHint.end(), lowerHint.begin(), ::tolower);
+
+        // M38-3 (journal#701, #704): Prefer verified, fully-clothed vanilla combatant FormIDs
+        // so spawned skirmishers NEVER resolve to invisible/ghost/template forms.
+        RE::FormID preferredId = 0;
+        if (lowerHint.find("stormcloak") != std::string::npos) preferredId = 0x0002BF9E;      // Sons of Skyrim Soldier
+        else if (lowerHint.find("imperial") != std::string::npos || lowerHint.find("legion") != std::string::npos) preferredId = 0x0002BF9F; // Imperial Soldier
+        else if (lowerHint.find("bandit") != std::string::npos) preferredId = 0x00037CDF;     // Bandit
+        else if (lowerHint.find("wolf") != std::string::npos) preferredId = 0x00023AB7;       // Wolf
+        else if (lowerHint.find("troll") != std::string::npos) preferredId = 0x00023ABA;      // Frost Troll
+        if (preferredId != 0) {
+            if (auto* npc = RE::TESForm::LookupByID<RE::TESNPC>(preferredId); npc && isSafeVisibleNpc(npc)) {
+                return npc;
+            }
+        }
+
         std::string keyword = lowerHint;
         if (lowerHint.find("troll") != std::string::npos) keyword = "troll";
         else if (lowerHint.find("orc") != std::string::npos) keyword = "orc";
@@ -144,7 +179,9 @@ namespace {
 
         RE::TESNPC* banditFallback = nullptr;
         for (auto* npc : dataHandler->GetFormArray<RE::TESNPC>()) {
-            if (!npc || !npc->GetName() || npc->GetName()[0] == '\0') continue;
+            if (!isSafeVisibleNpc(npc)) continue;
+            if (!npc->GetName() || npc->GetName()[0] == '\0') continue;
+            if (!npc->defaultOutfit && !npc->skin) continue;
             std::string n = npc->GetName();
             std::transform(n.begin(), n.end(), n.begin(), ::tolower);
             if (!keyword.empty() && n.find(keyword) != std::string::npos) {
@@ -344,12 +381,32 @@ bool GameCommandExecutor::DispatchCommandJson(const std::string& json) {
         ExecuteMoveNpcToPlayer(json);
         return true;
     }
+    if (json.find("\"type\":\"approach_actor\"") != std::string::npos) {
+        ExecuteApproachActor(json);
+        return true;
+    }
     if (json.find("\"type\":\"set_god_mode\"") != std::string::npos) {
         ExecuteSetGodMode(json);
         return true;
     }
     if (json.find("\"type\":\"set_timescale\"") != std::string::npos) {
         ExecuteSetTimescale(json);
+        return true;
+    }
+    if (json.find("\"type\":\"execute_world_action\"") != std::string::npos) {
+        ExecuteWorldAction(json);
+        return true;
+    }
+    if (json.find("\"type\":\"npc_audio_stream_start\"") != std::string::npos) {
+        ExecuteNpcAudioStreamStart(json);
+        return true;
+    }
+    if (json.find("\"type\":\"npc_audio_stream_chunk\"") != std::string::npos) {
+        ExecuteNpcAudioStreamChunk(json);
+        return true;
+    }
+    if (json.find("\"type\":\"npc_audio_stream_end\"") != std::string::npos) {
+        ExecuteNpcAudioStreamEnd(json);
         return true;
     }
     if (json.find("\"type\":\"set_player_state\"") != std::string::npos) {
@@ -773,25 +830,49 @@ void GameCommandExecutor::ExecuteSpawnCourierNote(const std::string& json) {
             return count;
         };
 
+        auto truncateUtf8 = [](const std::string& s, size_t maxChars) -> std::string {
+            size_t chars = 0;
+            size_t bytePos = 0;
+            while (bytePos < s.size() && chars < maxChars) {
+                unsigned char c = static_cast<unsigned char>(s[bytePos]);
+                size_t step = (c < 0x80) ? 1 : ((c & 0xE0) == 0xC0 ? 2 : ((c & 0xF0) == 0xE0 ? 3 : 4));
+                if (bytePos + step > s.size()) break;
+                bytePos += step;
+                ++chars;
+            }
+            if (bytePos >= s.size()) return s;
+            std::string cut = s.substr(0, bytePos);
+            size_t lastSpace = cut.find_last_of(" \n\t");
+            if (lastSpace != std::string::npos && lastSpace > bytePos / 2) {
+                cut.resize(lastSpace);
+            }
+            return cut + "...";
+        };
+
         const bool isCyrillic =
             containsCyrillic(title) || containsCyrillic(resolvedBody) || containsCyrillic(sender);
+        // Keep body concise enough that the bottom-right crimson wax seal NEVER overflows onto Page 2.
+        std::string displayBody = (utf8CharCount(resolvedBody) > 260)
+            ? truncateUtf8(resolvedBody, 255)
+            : resolvedBody;
         std::string fullLetter = title;
         if (!sender.empty()) {
             fullLetter += (isCyrillic ? "\nОт: " : "\nFrom: ") + sender;
         }
-        if (!resolvedBody.empty()) {
-            fullLetter += "\n\n" + resolvedBody;
+        if (!displayBody.empty()) {
+            fullLetter += "\n\n" + displayBody;
         }
-        // Skyrim BookMenu single-sheet note UV mapping stretches Scaleform height by ~1.14x
-        // relative to width (128x128 rendered as 258x294px, w/h=0.878). Keep width/height ~= 1.14
-        // so the crimson wax seal always renders 1:1 round, ~2x larger for prominent visual
-        // presence while staying cleanly on Page 1.
-        const size_t charCount = utf8CharCount(title) + utf8CharCount(sender) + utf8CharCount(resolvedBody);
+        // Bottom-right crimson wax seal with adaptive sizing (keeping 1.14x width/height ratio
+        // to compensate for Skyrim BookMenu's vertical stretch so it renders 1:1 round on Page 1).
+        const size_t charCount = utf8CharCount(title) + utf8CharCount(sender) + utf8CharCount(displayBody);
         int sealW = 228;
         int sealH = 200;
-        if (charCount > 180) {
-            sealW = 200;
-            sealH = 176;
+        if (charCount > 220) {
+            sealW = 160;
+            sealH = 140;
+        } else if (charCount > 160) {
+            sealW = 194;
+            sealH = 170;
         }
         fullLetter += "\n<p align='right'><img src='img://Textures/Interface/Books/SkyrimAIVoiceMod_Seal.dds' width='" +
             std::to_string(sealW) + "' height='" + std::to_string(sealH) + "'></p>";
@@ -1597,9 +1678,8 @@ void GameCommandExecutor::ExecuteNpcSpeak(const std::string& json) {
         const RE::FormID formId = ParseActorFormIdSafe(npcId);
         bool audioPlayed = false;
         if (!audioPath.empty()) {
-            audioPlayed = SpatialAudioPlayer::GetSingleton()->PlayWavForActor(formId, audioPath, true, true);
-        }
-        if (!text.empty()) {
+            audioPlayed = SpatialAudioPlayer::GetSingleton()->PlayWavForActor(formId, audioPath, true, true, text);
+        } else if (!text.empty()) {
             RE::SendHUDMessage::ShowHUDMessage(text.c_str());
         }
         WriteExecLog("NpcSpeak ok: npc=" + npcId + " audio=" + audioPath + " played=" + (audioPlayed ? "true" : "false"));
@@ -1639,10 +1719,12 @@ void GameCommandExecutor::ExecuteNpcSpeakAmbient(const std::string& json) {
         const RE::FormID formId = ParseActorFormIdSafe(npcId);
         bool audioPlayed = false;
         if (!audioPath.empty()) {
-            audioPlayed = SpatialAudioPlayer::GetSingleton()->PlayWavForActor(formId, audioPath, true, false);
+            audioPlayed = SpatialAudioPlayer::GetSingleton()->PlayWavForActor(formId, audioPath, true, false, text);
+        } else {
+            std::string line = npcName + " (mutters): " + text;
+            RE::SendHUDMessage::ShowHUDMessage(line.c_str());
         }
         std::string line = npcName + " (mutters): " + text;
-        RE::SendHUDMessage::ShowHUDMessage(line.c_str());
         WriteExecLog("NpcSpeakAmbient ok: " + line + " audio=" + audioPath + " played=" + (audioPlayed ? "true" : "false"));
         SidecarClient::GetSingleton()->SendCommandAck(
             reqId,
@@ -1777,6 +1859,152 @@ void GameCommandExecutor::ExecuteMoveNpcToPlayer(const std::string& json) {
             true,
             "Moved " + npcName + " in front of player",
             "{\"npc_id\":\"" + EscapeJsonVal(npcId) + "\",\"npc_name\":\"" + EscapeJsonVal(npcName) + "\"}"
+        );
+    });
+}
+
+void GameCommandExecutor::ExecuteApproachActor(const std::string& json) {
+    std::string reqId = ExtractJsonString(json, "request_id");
+    std::string npcId = ExtractJsonString(json, "npc_id");
+    std::string targetId = ExtractJsonString(json, "target_actor_id");
+    float walkSpeed = static_cast<float>(ExtractJsonNumber(json, "walk_speed", 0.75));
+    float stopDistMeters = static_cast<float>(ExtractJsonNumber(json, "stop_distance_m", 2.5));
+    if (walkSpeed < 0.25f) walkSpeed = 0.25f;
+    if (walkSpeed > 1.0f) walkSpeed = 1.0f;
+    if (stopDistMeters < 1.2f) stopDistMeters = 1.2f;
+    if (stopDistMeters > 8.0f) stopDistMeters = 8.0f;
+
+    auto* taskIfc = SKSE::GetTaskInterface();
+    if (!taskIfc) {
+        SidecarClient::GetSingleton()->SendCommandAck(
+            reqId, "approach_actor", false, "SKSE TaskInterface unavailable", "{}");
+        return;
+    }
+
+    taskIfc->AddTask([reqId, npcId, targetId, walkSpeed, stopDistMeters]() {
+        RE::FormID nfid = ParseHexFormId(npcId);
+        auto* nform = nfid ? RE::TESForm::LookupByID(nfid) : nullptr;
+        auto* npc = nform ? nform->As<RE::Actor>() : nullptr;
+        RE::Actor* target = ResolveActorByIdOrPlayer(targetId);
+
+        if (!npc || !target) {
+            SidecarClient::GetSingleton()->SendCommandAck(
+                reqId, "approach_actor", false,
+                "Actor not found (npc=" + npcId + ", target=" + targetId + ")", "{}");
+            return;
+        }
+        if (npc->IsDead() || target->IsDead()) {
+            SidecarClient::GetSingleton()->SendCommandAck(
+                reqId, "approach_actor", false, "Cannot approach dead actor", "{}");
+            return;
+        }
+
+        const char* rawNpcName = npc->GetName();
+        const char* rawTargetName = target->GetName();
+        std::string npcName = (rawNpcName && rawNpcName[0] != '\0') ? rawNpcName : npcId;
+        std::string targetName = (rawTargetName && rawTargetName[0] != '\0') ? rawTargetName : targetId;
+
+        struct ApproachActorCallback : public RE::BSScript::IStackCallbackFunctor {
+            std::string reqId;
+            RE::FormID npcFormId;
+            RE::FormID targetFormId;
+            std::string npcName;
+            std::string targetName;
+            ApproachActorCallback(std::string r, RE::FormID n, RE::FormID t, std::string nn, std::string tn)
+                : reqId(std::move(r)), npcFormId(n), targetFormId(t), npcName(std::move(nn)), targetName(std::move(tn)) {}
+            void operator()(RE::BSScript::Variable) override {
+                auto r = reqId;
+                auto nf = npcFormId;
+                auto tf = targetFormId;
+                auto nn = npcName;
+                auto tn = targetName;
+                if (auto* ti = SKSE::GetTaskInterface()) {
+                    ti->AddTask([r, nf, tf, nn, tn]() {
+                        auto* a = RE::TESForm::LookupByID<RE::Actor>(nf);
+                        auto* b = RE::TESForm::LookupByID<RE::Actor>(tf);
+                        if (a && b && !a->IsDead() && !b->IsDead()) {
+                            const auto aPos = a->GetPosition();
+                            const auto bPos = b->GetPosition();
+                            const float dx = bPos.x - aPos.x;
+                            const float dy = bPos.y - aPos.y;
+                            if (dx * dx + dy * dy > 1.0f) {
+                                a->SetAngle(RE::NiPoint3{ 0.0f, 0.0f, std::atan2(dx, dy) });
+                                b->SetAngle(RE::NiPoint3{ 0.0f, 0.0f, std::atan2(-dx, -dy) });
+                            }
+                        }
+                        WriteExecLog("ApproachActorCallback arrived: " + nn + " -> " + tn);
+                        SidecarClient::GetSingleton()->SendCommandAck(
+                            r,
+                            "approach_actor",
+                            true,
+                            nn + " walked to " + tn,
+                            "{\"npc_name\":\"" + EscapeJsonVal(nn) + "\",\"target_name\":\"" + EscapeJsonVal(tn) + "\",\"mode\":\"navmesh_walk\"}"
+                        );
+                    });
+                }
+            }
+            void SetObject(const RE::BSTSmartPointer<RE::BSScript::Object>&) override {}
+        };
+
+        bool dispatchedWalk = false;
+        const bool sameCell = (npc->GetParentCell() != nullptr && npc->GetParentCell() == target->GetParentCell());
+        if (sameCell) {
+            if (auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton()) {
+                if (auto* policy = vm->GetObjectHandlePolicy()) {
+                    auto handle = policy->GetHandleForObject(static_cast<RE::VMTypeID>(RE::FormType::ActorCharacter), npc);
+                    if (handle != policy->EmptyHandle()) {
+                        RE::BSTSmartPointer<RE::BSScript::Object> actorObj;
+                        if (!vm->FindBoundObject(handle, "Actor", actorObj) || !actorObj) {
+                            if (vm->CreateObject("Actor", actorObj) && actorObj) {
+                                if (auto* bindPolicy = vm->GetObjectBindPolicy()) {
+                                    bindPolicy->BindObject(actorObj, handle);
+                                }
+                            }
+                        }
+                        if (actorObj) {
+                            RE::TESObjectREFR* targetRef = target;
+                            float speedArg = walkSpeed;
+                            auto* args = RE::MakeFunctionArguments(std::move(targetRef), std::move(speedArg));
+                            RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb(
+                                new ApproachActorCallback(reqId, npc->GetFormID(), target->GetFormID(), npcName, targetName));
+                            dispatchedWalk = vm->DispatchMethodCall(actorObj, "PathToReference", args, cb);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (dispatchedWalk) {
+            WriteExecLog("ApproachActor: dispatched PathToReference " + npcName + " -> " + targetName);
+            return;
+        }
+
+        // Cross-cell or PathToReference fallback: move near target on navmesh and face each other
+        npc->MoveTo(target);
+        const auto tPos = target->GetPosition();
+        const float tYaw = target->GetAngleZ();
+        const float offsetUnits = stopDistMeters * WitnessResolver::kUnitsPerMeter;
+        RE::NiPoint3 pos{
+            tPos.x + std::sin(tYaw) * offsetUnits,
+            tPos.y + std::cos(tYaw) * offsetUnits,
+            tPos.z
+        };
+        npc->SetPosition(pos, true);
+        npc->MoveToNearestNavmesh();
+        const auto nPos = npc->GetPosition();
+        const float dx = tPos.x - nPos.x;
+        const float dy = tPos.y - nPos.y;
+        if (dx * dx + dy * dy > 1.0f) {
+            npc->SetAngle(RE::NiPoint3{ 0.0f, 0.0f, std::atan2(dx, dy) });
+            target->SetAngle(RE::NiPoint3{ 0.0f, 0.0f, std::atan2(-dx, -dy) });
+        }
+        WriteExecLog("ApproachActor fallback MoveTo ok: " + npcName + " -> " + targetName);
+        SidecarClient::GetSingleton()->SendCommandAck(
+            reqId,
+            "approach_actor",
+            true,
+            npcName + " approached " + targetName + " (fallback)",
+            "{\"npc_name\":\"" + EscapeJsonVal(npcName) + "\",\"target_name\":\"" + EscapeJsonVal(targetName) + "\",\"mode\":\"moveto_fallback\"}"
         );
     });
 }
@@ -2395,6 +2623,28 @@ void GameCommandExecutor::ExecuteSpawnSkirmish(const std::string& json) {
 
         auto* cell = player->GetParentCell();
         auto* world = player->GetWorldspace();
+
+        // M38-3 (journal#701, #704): NEVER spawn hostile skirmishes inside interiors or peaceful
+        // walled cities (Whiterun, Solitude, Windhelm, Riften, Markarth markets) right on top of
+        // guards and civilians!
+        const bool isInterior = cell->IsInteriorCell();
+        std::string worldEdid = (world && world->GetFormEditorID()) ? world->GetFormEditorID() : "";
+        std::string worldLower = worldEdid;
+        std::transform(worldLower.begin(), worldLower.end(), worldLower.begin(), ::tolower);
+        const bool isWalledCity =
+            worldLower == "whiterunworld" ||
+            worldLower == "solitudeworld" ||
+            worldLower == "windhelmworld" ||
+            worldLower == "riftenworld" ||
+            worldLower == "markarthworld";
+        if (isInterior || isWalledCity) {
+            SidecarClient::GetSingleton()->SendCommandAck(
+                reqId, "spawn_skirmish", true,
+                "Skipped skirmish inside peaceful city/interior (" + (worldEdid.empty() ? "interior" : worldEdid) + ")",
+                "{\"skipped_peaceful_city\":true,\"world\":\"" + EscapeJsonVal(worldEdid) + "\"}");
+            return;
+        }
+
         const auto pPos = player->GetPosition();
         const float heading = player->GetAngleZ();
         const float fwdX = std::sin(heading);
@@ -2428,6 +2678,9 @@ void GameCommandExecutor::ExecuteSpawnSkirmish(const std::string& json) {
                         ref->SetDisplayName(RE::BSFixedString(label.c_str()), true);
                     }
                     if (auto* actor = ref->As<RE::Actor>()) {
+                        // M38-3: Ensure newly spawned combatant is enabled with 3D mesh loaded!
+                        actor->Enable(false);
+                        actor->Load3D(false);
                         actors.push_back(actor);
                     }
                     ids.push_back(WitnessResolver::FormatFormId(ref->GetFormID()));
@@ -3346,4 +3599,189 @@ void GameCommandExecutor::ExecuteSetUniversalMortality(const std::string& json) 
             "{\"enabled\":" + std::string(enabled ? "true" : "false") +
                 ",\"affected_npcs\":" + std::to_string(affected) + "}");
     });
+}
+
+void GameCommandExecutor::ExecuteWorldAction(const std::string& json) {
+    std::string reqId = ExtractJsonString(json, "request_id");
+    std::string npcIdStr = ExtractJsonString(json, "npc_id");
+    std::string toolName = ExtractJsonString(json, "tool_name");
+    std::string reason = ExtractJsonString(json, "reason");
+    int amount = static_cast<int>(ExtractJsonNumber(json, "amount", 60.0));
+    bool violent = ExtractJsonBool(json, "violent", false);
+
+    auto* taskIfc = SKSE::GetTaskInterface();
+    if (!taskIfc) {
+        return;
+    }
+
+    taskIfc->AddTask([reqId, npcIdStr, toolName, reason, amount, violent]() {
+        auto* player = RE::PlayerCharacter::GetSingleton();
+        if (!player) return;
+
+        RE::Actor* actor = nullptr;
+        RE::FormID npcFid = ParseHexFormId(npcIdStr);
+        if (npcFid != 0) {
+            actor = RE::TESForm::LookupByID<RE::Actor>(npcFid);
+        }
+
+        if (toolName == "report_crime") {
+            const int clamped = std::clamp(amount, 20, 1000);
+            RE::TESFaction* crimeFaction = actor ? actor->GetCrimeFaction() : nullptr;
+            if (!crimeFaction) {
+                // Resolve current Hold Crime Faction from worldspace/cell name (default Whiterun 0x000267EA)
+                RE::FormID holdFactionId = 0x000267EA;
+                std::string wsName;
+                if (auto* ws = player->GetWorldspace(); ws && ws->GetFormEditorID()) {
+                    wsName = ws->GetFormEditorID();
+                } else if (auto* cell = player->GetParentCell(); cell && cell->GetFormEditorID()) {
+                    wsName = cell->GetFormEditorID();
+                }
+                std::string low = wsName;
+                std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (low.find("windhelm") != std::string::npos || low.find("eastmarch") != std::string::npos) holdFactionId = 0x000267E3;
+                else if (low.find("solitude") != std::string::npos || low.find("haafingar") != std::string::npos) holdFactionId = 0x00029DB0;
+                else if (low.find("riften") != std::string::npos || low.find("rift") != std::string::npos) holdFactionId = 0x000267EB;
+                else if (low.find("markarth") != std::string::npos || low.find("reach") != std::string::npos) holdFactionId = 0x0002816C;
+                else if (low.find("falkreath") != std::string::npos) holdFactionId = 0x00028170;
+                else if (low.find("morthal") != std::string::npos || low.find("hjaalmarch") != std::string::npos) holdFactionId = 0x0002816D;
+                else if (low.find("dawnstar") != std::string::npos || low.find("pale") != std::string::npos) holdFactionId = 0x0002816E;
+                else if (low.find("winterhold") != std::string::npos) holdFactionId = 0x0002816F;
+                crimeFaction = RE::TESForm::LookupByID<RE::TESFaction>(holdFactionId);
+            }
+            if (crimeFaction) {
+                crimeFaction->ModCrimeGold(clamped, violent);
+                const int totalBounty = crimeFaction->GetCrimeGold();
+                std::string hud = "[РОЗЫСК +" + std::to_string(clamped) + " септимов]";
+                if (!reason.empty()) hud += " " + reason;
+                RE::SendHUDMessage::ShowHUDMessage(hud.c_str());
+
+                // Fixes journal#729: Alert nearby living Hold Guards in the same cell / within ~65m
+                // so they immediately rush to the player's location (e.g. into Dragonsreach) instead
+                // of standing idle in adjacent rooms while bounty accumulates!
+                int alertedGuards = 0;
+                if (auto* procLists = RE::ProcessLists::GetSingleton()) {
+                    const auto playerPos = player->GetPosition();
+                    auto* playerCell = player->GetParentCell();
+                    for (const auto& handle : procLists->highActorHandles) {
+                        auto guardPtr = handle.get();
+                        auto* guard = guardPtr.get();
+                        if (!guard || guard == player || guard->IsDead() || guard->IsDisabled()) continue;
+                        if (playerCell && guard->GetParentCell() != playerCell) continue;
+                        const bool sameFaction = (guard->GetCrimeFaction() == crimeFaction) || guard->IsInFaction(crimeFaction);
+                        std::string gName = (guard->GetName() && guard->GetName()[0] != '\0') ? std::string(guard->GetName()) : std::string();
+                        std::string gLow = gName;
+                        std::transform(gLow.begin(), gLow.end(), gLow.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                        const bool looksLikeGuard = (gLow.find("guard") != std::string::npos || gLow.find("страж") != std::string::npos);
+                        if (!sameFaction && !looksLikeGuard) continue;
+                        const float dist = guard->GetPosition().GetDistance(playerPos);
+                        if (dist > 4550.0f) continue; // ~65m
+                        if (violent || clamped >= 250 || totalBounty >= 500) {
+                            guard->StartCombat(player);
+                        } else {
+                            guard->EvaluatePackage(false, false);
+                            guard->StartCombat(player);
+                        }
+                        alertedGuards++;
+                        if (alertedGuards >= 4) break;
+                    }
+                }
+                WriteExecLog("ExecuteWorldAction: report_crime ModCrimeGold(" + std::to_string(clamped) +
+                             ", violent=" + (violent ? "true" : "false") + ", total=" + std::to_string(totalBounty) +
+                             ", alerted_guards=" + std::to_string(alertedGuards) + ") reason=" + reason);
+            }
+            return;
+        }
+
+        if (toolName == "attack_target") {
+            if (actor && !actor->IsDead() && actor != player) {
+                // If this actor is a Hold Guard with 0 crime gold, add a violent disturbance bounty
+                // so Skyrim's guard AI does not immediately cancel combat on the next tick.
+                if (auto* cf = actor->GetCrimeFaction(); cf && cf->GetCrimeGold() == 0) {
+                    cf->ModCrimeGold(60, true);
+                }
+                actor->StartCombat(player);
+                std::string npcName = (actor->GetName() && actor->GetName()[0] != '\0')
+                    ? std::string(actor->GetName())
+                    : npcIdStr;
+                std::string hud = "[ВРАЖДА] " + npcName + " бросается в бой!";
+                RE::SendHUDMessage::ShowHUDMessage(hud.c_str());
+                WriteExecLog("ExecuteWorldAction: attack_target StartCombat(player) by " + npcName);
+            }
+            return;
+        }
+    });
+}
+
+namespace {
+    std::vector<uint8_t> DecodeBase64Pcm(const std::string& b64) {
+        static const int8_t kTable[256] = {
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+            52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+            -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+            15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+            -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+            41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+            -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+        };
+        std::vector<uint8_t> out;
+        out.reserve((b64.size() * 3) / 4);
+        int val = 0, valb = -8;
+        for (unsigned char c : b64) {
+            if (c == '=') break;
+            int8_t d = kTable[c];
+            if (d == -1) continue;
+            val = (val << 6) + d;
+            valb += 6;
+            if (valb >= 0) {
+                out.push_back(static_cast<uint8_t>((val >> valb) & 0xFF));
+                valb -= 8;
+            }
+        }
+        return out;
+    }
+}
+
+void GameCommandExecutor::ExecuteNpcAudioStreamStart(const std::string& json) {
+    std::string streamId = ExtractJsonString(json, "stream_id");
+    std::string npcIdStr = ExtractJsonString(json, "npc_id");
+    uint32_t sampleRate = static_cast<uint32_t>(ExtractJsonNumber(json, "sample_rate", 24000.0));
+    bool priority = ExtractJsonBool(json, "priority", true);
+    RE::FormID fid = ParseHexFormId(npcIdStr);
+
+    if (auto* taskIfc = SKSE::GetTaskInterface()) {
+        taskIfc->AddTask([streamId, fid, sampleRate, priority]() {
+            SpatialAudioPlayer::GetSingleton()->BeginStream(streamId, fid, sampleRate, true, priority);
+        });
+    } else {
+        SpatialAudioPlayer::GetSingleton()->BeginStream(streamId, fid, sampleRate, true, priority);
+    }
+}
+
+void GameCommandExecutor::ExecuteNpcAudioStreamChunk(const std::string& json) {
+    std::string streamId = ExtractJsonString(json, "stream_id");
+    std::string pcmB64 = ExtractJsonString(json, "pcm_b64");
+    if (streamId.empty() || pcmB64.empty()) return;
+    auto pcm = DecodeBase64Pcm(pcmB64);
+    if (!pcm.empty()) {
+        SpatialAudioPlayer::GetSingleton()->PushStreamChunk(streamId, std::move(pcm));
+    }
+}
+
+void GameCommandExecutor::ExecuteNpcAudioStreamEnd(const std::string& json) {
+    std::string streamId = ExtractJsonString(json, "stream_id");
+    std::string npcName = ExtractJsonString(json, "npc_name");
+    std::string transcript = ExtractJsonString(json, "transcript");
+    SpatialAudioPlayer::GetSingleton()->EndStream(streamId, transcript);
+    if (!transcript.empty()) {
+        WriteExecLog("NpcAudioStreamEnd ok: " + npcName + ": " + transcript);
+    }
 }

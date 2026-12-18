@@ -106,6 +106,25 @@ pub fn parse_interact_narration(text: &str) -> ParsedInteractAction {
     }
 }
 
+/// Execution speed lane for dual-speed LLM routing (M37-2, journal#687, #689).
+/// - `Live`: 1-on-1 live NPC dialogue, MCP tool loop, public crowd channel, and group turns (fast/Realtime API).
+/// - `Background`: Worldview opinion synthesis, radiant banter, proactive callbacks, memory scribe (standard API).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmLane {
+    Live,
+    Background,
+}
+
+impl LlmLane {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LlmLane::Live => "live",
+            LlmLane::Background => "background",
+        }
+    }
+}
+
 pub struct AgentOrchestrator {
     world_pack: Arc<WorldPack>,
     kg: Arc<dyn KnowledgeGraphPort>,
@@ -113,6 +132,9 @@ pub struct AgentOrchestrator {
     simulator: Arc<dyn SimulationPolicyPort>,
     memory_extractor: Arc<dyn MemoryExtractorPort>,
     llm: Arc<dyn LLMPort>,
+    /// M37-2 (journal#687, #689): Optional dedicated fast/Realtime LLM for interactive live
+    /// dialogues & public crowd channel; falls back to `llm` when unset.
+    live_llm: Option<Arc<dyn LLMPort>>,
     tts: Arc<dyn TTSPort>,
     mcp: Arc<dyn WorldActionMCPPort>,
     vision: Option<Arc<dyn VisionPort>>,
@@ -148,6 +170,7 @@ impl AgentOrchestrator {
             simulator: Arc::new(DefaultWorldSimulationEngine),
             memory_extractor: Arc::new(RuleBasedMemoryExtractor),
             llm,
+            live_llm: None,
             tts,
             mcp,
             vision: None,
@@ -210,6 +233,32 @@ impl AgentOrchestrator {
 
     pub fn llm(&self) -> Arc<dyn LLMPort> {
         Arc::clone(&self.llm)
+    }
+
+    /// Configures a dedicated fast/Realtime LLM adapter for interactive live dialogues and
+    /// public crowd replies (`LlmLane::Live`), while keeping `self.llm` for background cognition
+    /// (`LlmLane::Background`), sharing the exact same per-NPC `NpcConversationStore` history (M37-2).
+    pub fn with_live_llm(mut self, live_llm: Arc<dyn LLMPort>) -> Self {
+        self.live_llm = Some(live_llm);
+        self
+    }
+
+    /// Returns the active LLM for `LlmLane::Live` (or falls back to `self.llm`).
+    pub fn live_llm(&self) -> Arc<dyn LLMPort> {
+        self.live_llm
+            .as_ref()
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::clone(&self.llm))
+    }
+
+    fn llm_for_lane(&self, lane: LlmLane) -> &dyn LLMPort {
+        match lane {
+            LlmLane::Live => self
+                .live_llm
+                .as_deref()
+                .unwrap_or_else(|| self.llm.as_ref()),
+            LlmLane::Background => self.llm.as_ref(),
+        }
     }
 
     pub fn with_live_perception(mut self, store: Arc<LivePerceptionStore>) -> Self {
@@ -335,9 +384,23 @@ impl AgentOrchestrator {
         let mut opinions = Vec::new();
         let mut commands = Vec::new();
 
+        let shared_history = self.npc_sessions.build_history_messages(&npc.id);
+        let shared_conv_id = self
+            .npc_sessions
+            .get_thread(&npc.id)
+            .map(|t| t.conversation_id);
+        let shared_state_aug = if shared_history.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "[UNIFIED NPC CONVERSATION CONTEXT]: You have {} prior conversation message(s) with the player in this thread. Factor what was just discussed into your internal opinion.",
+                shared_history.len()
+            )
+        };
+
         for ev in undigested {
             let (sys_dir, user_msg) = build_worldview_synthesis_prompt(&npc, &ev);
-            let model = self.llm.active_model();
+            let model = self.llm_for_lane(LlmLane::Background).active_model();
             let lang_code = self.language_tracker.effective().effective_code;
             let lang_dir = self.language_tracker.prompt_directive();
             let glossary_hint = crate::glossary::prompt_glossary_snippet(&lang_code);
@@ -352,6 +415,18 @@ impl AgentOrchestrator {
                     npc.name, lang_dir, glossary_hint
                 )
             };
+            self.debug_cb
+                .emit(
+                    "llm:lane_routed",
+                    serde_json::json!({
+                        "lane": LlmLane::Background.as_str(),
+                        "npc_id": npc.id,
+                        "model": model,
+                        "shared_history_len": shared_history.len(),
+                        "conversation_id": shared_conv_id,
+                    }),
+                )
+                .await;
             let req = LlmRequest {
                 npc: npc.clone(),
                 knowledge: knowledge.clone(),
@@ -360,14 +435,11 @@ impl AgentOrchestrator {
                 system_directives: sys_dir.clone(),
                 available_tools: vec![],
                 vision_context: None,
-                history_messages: vec![],
+                history_messages: shared_history.clone(),
                 turn_messages: vec![],
-                state_augmentation: String::new(),
+                state_augmentation: shared_state_aug.clone(),
                 rendered_system_prompt: Some(lean_wv_system),
-                conversation_id: self
-                    .npc_sessions
-                    .get_thread(&npc.id)
-                    .map(|t| t.conversation_id),
+                conversation_id: shared_conv_id.clone(),
             };
             let (mut opinion, prompt_tokens, completion_tokens, estimated_usd) =
                 match execute_with_contract::<RawWorldviewJson>(
@@ -645,9 +717,20 @@ impl AgentOrchestrator {
         Ok(new_model)
     }
 
-    /// Invokes `LLMPort::generate`, records any reported token usage in `AiCostTracker`,
-    /// and emits `telemetry:usage_recorded` (journal#153).
-    async fn invoke_llm(&self, mut req: LlmRequest, npc_id: &str) -> DomainResult<LlmResponse> {
+    /// Invokes `LLMPort::generate` on the Background lane (default for background helpers).
+    async fn invoke_llm(&self, req: LlmRequest, npc_id: &str) -> DomainResult<LlmResponse> {
+        self.invoke_llm_on_lane(LlmLane::Background, req, npc_id).await
+    }
+
+    /// Invokes `LLMPort::generate` on the requested `LlmLane` (`Live` vs `Background`),
+    /// injects universal language directives, emits `llm:lane_routed`, records token usage
+    /// in `AiCostTracker`, and emits `telemetry:usage_recorded` (journal#153, M37-2 #689).
+    async fn invoke_llm_on_lane(
+        &self,
+        lane: LlmLane,
+        mut req: LlmRequest,
+        npc_id: &str,
+    ) -> DomainResult<LlmResponse> {
         // M21-1: Universal language directive injection across ALL AgentOrchestrator LLM calls
         // (dialogue, PASM tool loop, radiant banter, worldview synthesis, ambient, proactive callbacks).
         let lang_dir = self.language_tracker.prompt_directive();
@@ -663,8 +746,21 @@ impl AgentOrchestrator {
             rendered.push_str("\n\n");
             rendered.push_str(&lang_dir);
         }
-        let model = self.llm.active_model();
-        let resp = self.llm.generate(req).await?;
+        let target_llm = self.llm_for_lane(lane);
+        let model = target_llm.active_model();
+        self.debug_cb
+            .emit(
+                "llm:lane_routed",
+                serde_json::json!({
+                    "lane": lane.as_str(),
+                    "npc_id": npc_id,
+                    "model": model,
+                    "shared_history_len": req.history_messages.len(),
+                    "conversation_id": req.conversation_id,
+                }),
+            )
+            .await;
+        let resp = target_llm.generate(req).await?;
         if let Some(usage) = resp.usage {
             let (delta_usd, snap) = self.cost_tracker.record_usage(&model, usage);
             self.debug_cb
@@ -1698,6 +1794,294 @@ impl AgentOrchestrator {
         })
     }
 
+    /// M50-4 (journal#891, journal#892, journal#893): Game-agnostic targeted NPC-to-NPC
+    /// social claim verification dialogue.
+    ///
+    /// Executed by the standalone behavioral-primitives layer after the game adapter
+    /// physically walks `asker_id` over to `target_id` (`GameCommand::ApproachActor`):
+    /// - Turn 1 (`asker` -> `target`): Asker asks the concrete claim question aloud in-character.
+    /// - Turn 2 (`target` -> `asker`, with MCP tools): Target consults their own fresh per-NPC KG
+    ///   and living persona, replies aloud, AND may invoke real follow-up MCP tools (e.g.,
+    ///   `adjust_relationship` on the player or `report_crime`).
+    /// - Turn 3 (`asker` closing): Brief 1-sentence natural reaction from Asker.
+    /// - Commits the verified outcome as a `[FACT]` KG node visible ONLY to physical witnesses
+    ///   (`asker_id`, `target_id`, and `witnesses`), preserving strict `INV-1` anti-hivemind.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_npc_verification_dialogue(
+        &self,
+        commit_id: &CommitId,
+        asker_id: &EntityId,
+        target_id: &EntityId,
+        request: &crate::behavior_protocols::SocialVerificationRequest,
+        location_id: &EntityId,
+        witnesses: &[EntityId],
+        current_game_time: f64,
+    ) -> DomainResult<crate::behavior_protocols::SocialVerificationOutcome> {
+        let asker = self
+            .kg
+            .get_npc(commit_id, asker_id)
+            .await?
+            .ok_or_else(|| DomainError::EntityNotFound(asker_id.clone()))?;
+        let target = self
+            .kg
+            .get_npc(commit_id, target_id)
+            .await?
+            .ok_or_else(|| DomainError::EntityNotFound(target_id.clone()))?;
+        self.guard_alive_for_ai(commit_id, &asker, "social_verification")
+            .await?;
+        self.guard_alive_for_ai(commit_id, &target, "social_verification")
+            .await?;
+
+        let view_asker = self
+            .kg
+            .query_for_npc(commit_id, asker_id, current_game_time)
+            .await?;
+        let view_target = self
+            .kg
+            .query_for_npc(commit_id, target_id, current_game_time)
+            .await?;
+
+        let mut physical_witnesses = witnesses.to_vec();
+        if !physical_witnesses.contains(asker_id) {
+            physical_witnesses.push(asker_id.clone());
+        }
+        if !physical_witnesses.contains(target_id) {
+            physical_witnesses.push(target_id.clone());
+        }
+
+        let scene = SceneContext {
+            location_id: location_id.clone(),
+            weather: None,
+            game_time_hours: current_game_time,
+            player_activity: Some("watching two NPCs verify a claim".into()),
+            npc_activity: Some("social_claim_verification".into()),
+            nearby_npcs: physical_witnesses.clone(),
+            nearby_items: vec![],
+        };
+
+        let lang_directive = self.language_tracker.prompt_directive();
+
+        // Turn 1: Asker approaches Target and asks the claim question aloud in-character.
+        let asker_dir = format!(
+            "You just walked over to {} to verify a claim the player made: '{}'. Ask them directly in 1-2 natural spoken sentences. Stay 100% in-character and NEVER mention tools or mechanics.\n{}",
+            target.name, request.claim_summary, lang_directive
+        );
+        let asker_prompt = self
+            .prompt_engine
+            .compose(&asker, &view_asker, &scene, &asker_dir, None);
+        let resp_asker_q = self
+            .llm
+            .generate(LlmRequest {
+                npc: asker.clone(),
+                knowledge: view_asker.clone(),
+                scene: scene.clone(),
+                user_message: format!(
+                    "Ask {} directly: {}",
+                    target.name, request.question_to_ask
+                ),
+                system_directives: asker_dir,
+                available_tools: vec![],
+                vision_context: None,
+                history_messages: vec![],
+                turn_messages: vec![],
+                state_augmentation: String::new(),
+                rendered_system_prompt: Some(asker_prompt.full_text),
+                conversation_id: None,
+            })
+            .await?;
+        let asker_question_line = if resp_asker_q.reply_text.trim().is_empty() {
+            request.question_to_ask.clone()
+        } else {
+            resp_asker_q.reply_text.trim().to_string()
+        };
+
+        // Turn 2: Target consults their own fresh per-NPC KG + persona, replies aloud,
+        // and may execute real follow-up MCP tools (e.g., adjust_relationship / report_crime).
+        let target_tools: Vec<ToolDefinition> = self
+            .mcp
+            .eligible_tools(&target, &scene)
+            .into_iter()
+            .filter(|t| t.name != crate::behavior_protocols::TOOL_VERIFY_CLAIM_WITH_NPC)
+            .collect();
+        let target_dir = format!(
+            "{} just walked up to you to verify a claim attributed to you by the player: '{}'. \
+             Check your own memory/knowledge above and answer {} honestly in 1-3 punchy spoken sentences. \
+             If the player lied about you or caused trouble, silently call `adjust_relationship` (negative delta on \"player\") or `report_crime` if severe — NEVER narrate tool calls aloud.\n{}",
+            asker.name, request.claim_summary, asker.name, lang_directive
+        );
+        let target_prompt = self
+            .prompt_engine
+            .compose(&target, &view_target, &scene, &target_dir, None);
+        let resp_target = self
+            .llm
+            .generate(LlmRequest {
+                npc: target.clone(),
+                knowledge: view_target.clone(),
+                scene: scene.clone(),
+                user_message: format!("{} asks you: \"{}\"", asker.name, asker_question_line),
+                system_directives: target_dir,
+                available_tools: target_tools,
+                vision_context: None,
+                history_messages: vec![],
+                turn_messages: vec![],
+                state_augmentation: String::new(),
+                rendered_system_prompt: Some(target_prompt.full_text),
+                conversation_id: None,
+            })
+            .await?;
+        let target_reply_line = resp_target.reply_text.trim().to_string();
+
+        // Execute any follow-up MCP tools chosen by Target (e.g., adjust_relationship on player)
+        let mut extra_deltas: Vec<GraphDelta> = Vec::new();
+        let mut target_commands: Vec<GameCommand> = Vec::new();
+        for call in &resp_target.tool_calls {
+            if call.name == "adjust_relationship" {
+                let (maybe_delta, _) = self
+                    .execute_adjust_relationship(commit_id, &target, current_game_time, call)
+                    .await;
+                if let Some(d) = maybe_delta {
+                    extra_deltas.push(d);
+                }
+            } else if let Ok(cmd) = self.mcp.validate_and_translate(&target, &scene, call).await {
+                target_commands.push(cmd);
+            }
+        }
+
+        // Turn 3: Brief natural closing reaction from Asker (1 short sentence).
+        let closing_dir = format!(
+            "{} just answered your question. React naturally in 1 short spoken sentence (relief, anger at the player for lying, or shock). Stay 100% in-character.\n{}",
+            target.name, lang_directive
+        );
+        let closing_prompt = self
+            .prompt_engine
+            .compose(&asker, &view_asker, &scene, &closing_dir, None);
+        let resp_closing = self
+            .llm
+            .generate(LlmRequest {
+                npc: asker.clone(),
+                knowledge: view_asker,
+                scene: scene.clone(),
+                user_message: format!("{} replied: \"{}\"", target.name, target_reply_line),
+                system_directives: closing_dir,
+                available_tools: vec![],
+                vision_context: None,
+                history_messages: vec![],
+                turn_messages: vec![],
+                state_augmentation: String::new(),
+                rendered_system_prompt: Some(closing_prompt.full_text),
+                conversation_id: None,
+            })
+            .await?;
+        let asker_closing_line = resp_closing.reply_text.trim().to_string();
+
+        // Commit verified [FACT] node scoped strictly to physical witnesses (INV-1 preserved).
+        let fact_node_id = format!("fact_verify_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let mut patches = extra_deltas;
+        patches.push(GraphDelta::UpsertNode(GraphNode {
+            id: fact_node_id.clone(),
+            kind: NodeKind::Event,
+            label: format!("Verified with {}: {}", target.name, request.claim_summary),
+            summary: format!(
+                "{} asked {} about '{}'. {} answered: \"{}\"",
+                asker.name, target.name, request.claim_summary, target.name, target_reply_line
+            ),
+            game_time: current_game_time,
+            metadata: HashMap::from([
+                ("verification_asker".into(), serde_json::json!(asker.id)),
+                ("verification_target".into(), serde_json::json!(target.id)),
+                ("claim_summary".into(), serde_json::json!(request.claim_summary)),
+            ]),
+        }));
+        for wit in &physical_witnesses {
+            patches.push(GraphDelta::GrantAcl(AclGrant {
+                node_id: fact_node_id.clone(),
+                scope: AclScope::Npc(wit.clone()),
+                known_since_game_time: current_game_time,
+                certainty: 1.0,
+                distortion_note: None,
+                provenance: Some(crate::model::EpistemicProvenance::SawFirsthand),
+            }));
+        }
+        let next_commit = self
+            .kg
+            .append_commit(
+                commit_id,
+                current_game_time,
+                format!("Social verification: {} -> {}", asker.name, target.name),
+                None,
+                patches,
+            )
+            .await?;
+
+        // Synthesize TTS WAVs for all 3 spoken verification turns so the game adapter + RVC
+        // layer can play the full NPC-to-NPC exchange in serialized 3D spatial audio.
+        let asker_prof = self.tts.resolve_voice_profile(&asker);
+        let target_prof = self.tts.resolve_voice_profile(&target);
+        let mut spoken_commands = Vec::new();
+        for (speaker, prof, line) in [
+            (&asker, &asker_prof, asker_question_line.as_str()),
+            (&target, &target_prof, target_reply_line.as_str()),
+            (&asker, &asker_prof, asker_closing_line.as_str()),
+        ] {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (audio_path, duration_ms, voice_profile) =
+                match self.tts.synthesize(trimmed, prof).await {
+                    Ok(res) => (res.audio_path, res.duration_ms, Some(res.voice_profile)),
+                    Err(_) => (
+                        None,
+                        ((trimmed.chars().count() as u64) * 55).clamp(1800, 9000),
+                        Some(prof.clone()),
+                    ),
+                };
+            spoken_commands.push(GameCommand::NpcSpeakAmbient {
+                request_id: format!("req_verify_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                npc_id: speaker.id.clone(),
+                npc_name: speaker.name.clone(),
+                text: trimmed.to_string(),
+                voice_profile,
+                audio_path,
+                duration_ms,
+                spatial_3d: true,
+            });
+        }
+
+        self.debug_cb
+            .emit(
+                "voice:social_verification_completed",
+                serde_json::json!({
+                    "commit_id": next_commit,
+                    "asker_id": asker.id,
+                    "asker_name": asker.name,
+                    "target_id": target.id,
+                    "target_name": target.name,
+                    "claim_summary": request.claim_summary,
+                    "spoken_turns": spoken_commands.len(),
+                    "tool_calls_count": resp_target.tool_calls.len(),
+                    "witnesses_count": physical_witnesses.len(),
+                }),
+            )
+            .await;
+
+        Ok(crate::behavior_protocols::SocialVerificationOutcome {
+            commit_id: next_commit,
+            asker_id: asker.id,
+            asker_name: asker.name,
+            target_id: target.id,
+            target_name: target.name,
+            claim_summary: request.claim_summary.clone(),
+            asker_question_line,
+            target_reply_line,
+            asker_closing_line,
+            spoken_commands,
+            target_tool_calls: resp_target.tool_calls,
+            target_commands,
+            fact_node_id,
+        })
+    }
+
     /// Executes a read-only `ToolKind::Query` MCP tool (journal#160) before the NPC speaks,
     /// returning its JSON observation string and emitting `mcp:query_executed`.
     async fn execute_query_tool(
@@ -2287,7 +2671,9 @@ impl AgentOrchestrator {
         self.callback_scheduler
             .record_interaction(npc_id, current_wall_ms());
 
-        // 1. Reuse pre-warmed context if commit_id matches, otherwise fetch live.
+        // 1. M41-1 (journal#754): Unconditionally query a fresh ACL-filtered Knowledge Graph
+        // subgraph before EVERY NPC reply (never serve stale cached KG knowledge across
+        // game_time advances or mid-conversation commits).
         let cached = self
             .prewarm_cache
             .write()
@@ -2295,11 +2681,11 @@ impl AgentOrchestrator {
             .and_then(|mut c| c.remove(npc_id))
             .filter(|ctx| &ctx.commit_id == commit_id);
 
-        let (used_prewarm, npc, knowledge, eligible_tools) = match cached {
+        let (used_prewarm, npc, eligible_tools) = match cached {
             Some(ctx) => {
                 self.guard_alive_for_ai(commit_id, &ctx.npc, "player_input")
                     .await?;
-                (true, ctx.npc, ctx.knowledge, ctx.eligible_tools)
+                (true, ctx.npc, ctx.eligible_tools)
             }
             None => {
                 let npc = self
@@ -2309,27 +2695,46 @@ impl AgentOrchestrator {
                     .ok_or_else(|| DomainError::EntityNotFound(npc_id.clone()))?;
                 self.guard_alive_for_ai(commit_id, &npc, "player_input")
                     .await?;
-                let knowledge = self
-                    .kg
-                    .query_for_npc(commit_id, npc_id, scene.game_time_hours)
-                    .await?;
-                if let Some(rep) = &knowledge.reputation {
-                    self.debug_cb
-                        .emit(
-                            "reputation:evaluated",
-                            serde_json::json!({
-                                "commit_id": commit_id,
-                                "npc_id": npc_id,
-                                "game_time": scene.game_time_hours,
-                                "reputation": rep,
-                            }),
-                        )
-                        .await;
-                }
                 let eligible_tools = self.mcp.eligible_tools(&npc, scene);
-                (false, npc, knowledge, eligible_tools)
+                (false, npc, eligible_tools)
             }
         };
+
+        let knowledge = self
+            .kg
+            .query_for_npc(commit_id, npc_id, scene.game_time_hours)
+            .await?;
+        self.dialogue_fsm
+            .record_kg_refresh(npc_id, commit_id, knowledge.nodes.len());
+        let lane_label = if self.live_llm.is_some() {
+            "live_realtime"
+        } else {
+            "standard"
+        };
+        self.debug_cb
+            .emit(
+                "dialogue:kg_refreshed_pre_reply",
+                serde_json::json!({
+                    "npc_id": npc_id,
+                    "commit_id": commit_id,
+                    "nodes_count": knowledge.nodes.len(),
+                    "lane": lane_label,
+                }),
+            )
+            .await;
+        if let Some(rep) = &knowledge.reputation {
+            self.debug_cb
+                .emit(
+                    "reputation:evaluated",
+                    serde_json::json!({
+                        "commit_id": commit_id,
+                        "npc_id": npc_id,
+                        "game_time": scene.game_time_hours,
+                        "reputation": rep,
+                    }),
+                )
+                .await;
+        }
 
         // 2. Optional VisionPort description.
         let vision_context = match &self.vision {
@@ -2338,10 +2743,24 @@ impl AgentOrchestrator {
         };
 
         // 3. Build prompt according to input mode (Speech vs Action-Narration Interact).
+        let is_guard = is_hold_guard(&npc);
         let (user_message, mode_directive) = match mode {
             InputMode::Speech => (
                 text.to_string(),
-                "Respond in-character using ONLY facts present in your knowledge subgraph. Never invent knowledge from distant cities unless it appears in your subgraph.",
+                if is_guard {
+                    "You are a vivid, hardened medieval Skyrim Hold Guard with a sharp tongue and real personality. Respect your epistemic boundary for unseen distant news, while speaking freely with Tamriel folklore, rough barracks humor, and strong opinions. \
+                     - To law-abiding Skyrim citizens: be gruff, grounded, and natural (1-3 spoken sentences). NEVER give sterile dead-end brush-offs ('держи себя в руках', 'будь спокоен', 'всё спокойно') and NEVER tack a robotic follow-up question onto every reply. \
+                     - To lawbreakers, hecklers, troublemakers, anyone who insults you, the guards, the city, or the Jarl, or anyone who threatens violence or confesses to murder/regicide: \
+                       ZERO political correctness, ZERO bureaucratic lines like 'ты задержан по закону Вайтрана' or 'я вынужден ухудшить отношения'. \
+                       React with raw medieval grit and execute tools SILENTLY without narrating them aloud: \
+                       (1) call `adjust_relationship` (-10 to -15); \
+                       (2) call `report_crime` (60-150 gold for insults/hooliganism, 500-1000 gold + violent=true for threats or murder confession); \
+                       (3) call `attack_target(target_id=\"player\")` on direct threats or murder confession."
+                } else {
+                    "You are a vivid, flawed, opinionated living resident of Skyrim — NEVER a polite AI assistant, therapist, or tour guide. \
+                     - NATURAL SPEECH: Speak in 1-3 punchy, human spoken sentences true to your character card. NEVER kill a scene with sterile filler ('держи себя в руках', 'будь спокоен', 'могу я чем-то помочь?'), and NEVER force a generic follow-up question at the end of every reply. React emotionally and concretely to what the player actually says. \
+                     - SILENT CONSEQUENCES (NEVER NARRATE TOOLS ALOUD): If the player insults you, your city, the Jarl, or threatens violence, express anger or disgust strictly in-character while silently calling `adjust_relationship` (-5 to -15), `report_crime` (when warranted), or `attack_target(target_id=\"player\")` on lethal threats."
+                },
             ),
             InputMode::Interact => {
                 let parsed = parse_interact_narration(text);
@@ -2453,6 +2872,7 @@ impl AgentOrchestrator {
         let mut commands: Vec<GameCommand> = Vec::new();
         let mut directed_relationship_deltas: Vec<GraphDelta> = Vec::new();
         let mut spoken_reply: Option<String> = None;
+        let mut native_audio: Option<(String, u64)> = None;
         let mut executed_tool_keys: HashSet<String> = HashSet::new();
         let mut executed_side_effect_tools: usize = 0;
         let mut relationship_delta: Option<f32> = None;
@@ -2509,6 +2929,16 @@ impl AgentOrchestrator {
                 eligible_tools.clone()
             };
 
+            let step_state_augmentation = if is_guard {
+                format!(
+                    "{state_augmentation}\n[HOLD GUARD DOCTRINE — EVERY TURN]: Normal & lively with law-abiding citizens (trade sharp remarks, patrol stories, or pointed questions — NEVER dry 'держи себя в руках' / 'излагай как есть'). Against ANY lawbreaker, insulter, heckler, or confessed killer: ZERO politeness, ZERO arrest speeches ('ты задержан по закону...'). React with maximum brutality, raw medieval insults ('Ах ты мразь, тебе конец!', 'Ах ты мразь, сейчас сдохнешь!', 'Поплатишься за свои слова!', 'Сапогами забьём!'), and IMMEDIATELY invoke `adjust_relationship` (-10..-15), `report_crime` (60-1000 gold), and `attack_target(target_id=\"player\")`."
+                )
+            } else {
+                format!(
+                    "{state_augmentation}\n[LIVING CONVERSATION — EVERY TURN]: NEVER give dry, passive, or generic brush-offs ('держи себя в руках', 'будь спокоен', 'излагай как есть'). Actively propel the dialogue forward in 2-4 vivid spoken sentences: react with real character, add a Tamriel allegory, short personal anecdote, or sharp wit, and toss back a probing question, challenge, or fresh angle so the scene evolves!"
+                )
+            };
+
             let request = LlmRequest {
                 npc: npc.clone(),
                 knowledge: knowledge.clone(),
@@ -2519,12 +2949,19 @@ impl AgentOrchestrator {
                 vision_context: vision_context.clone(),
                 history_messages: history_messages.clone(),
                 turn_messages: turn_messages.clone(),
-                state_augmentation: state_augmentation.clone(),
+                state_augmentation: step_state_augmentation,
                 rendered_system_prompt: Some(rendered_prompt.full_text.clone()),
                 conversation_id: Some(conversation_id.clone()),
             };
 
-            let llm_resp = self.invoke_llm(request, &npc.id).await?;
+            let llm_resp = self
+                .invoke_llm_on_lane(LlmLane::Live, request, &npc.id)
+                .await?;
+            if native_audio.is_none() {
+                if let Some(aud) = self.live_llm().take_last_native_audio(&npc.id) {
+                    native_audio = Some(aud);
+                }
+            }
             if let Some(usage) = llm_resp.usage {
                 trace_prompt_tokens = trace_prompt_tokens.saturating_add(usage.prompt_tokens);
                 trace_completion_tokens =
@@ -2584,6 +3021,19 @@ impl AgentOrchestrator {
                             )
                             .await;
                         if let Some(d) = rel_delta {
+                            if let GraphDelta::AdjustDirectedRelationship { delta, reason, .. } = &d {
+                                let sign = if *delta >= 0.0 { "+" } else { "" };
+                                commands.push(GameCommand::ShowNotification {
+                                    text: format!(
+                                        "[{}] {} ({}{:.0}): {}",
+                                        if *delta < 0.0 { "Мнение ухудшилось" } else { "Мнение улучшилось" },
+                                        npc.name,
+                                        sign,
+                                        delta,
+                                        reason
+                                    ),
+                                });
+                            }
                             directed_relationship_deltas.push(d);
                         }
                         self.debug_cb
@@ -2724,6 +3174,19 @@ impl AgentOrchestrator {
                             )
                             .await;
                         if let Some(d) = rel_delta {
+                            if let GraphDelta::AdjustDirectedRelationship { delta, reason, .. } = &d {
+                                let sign = if *delta >= 0.0 { "+" } else { "" };
+                                commands.push(GameCommand::ShowNotification {
+                                    text: format!(
+                                        "[{}] {} ({}{:.0}): {}",
+                                        if *delta < 0.0 { "Мнение ухудшилось" } else { "Мнение улучшилось" },
+                                        npc.name,
+                                        sign,
+                                        delta,
+                                        reason
+                                    ),
+                                });
+                            }
                             directed_relationship_deltas.push(d);
                         }
                         self.debug_cb
@@ -2896,19 +3359,24 @@ impl AgentOrchestrator {
         self.dialogue_fsm.complete_turn(npc_id);
         let final_reply_text = spoken_reply.unwrap_or_else(|| "...".to_string());
 
-        // 6. Synthesize TTS / text speak command.
+        // 6. Synthesize TTS / text speak command (reuse native Realtime audio directly if already streamed!).
         let voice_profile = self.tts.resolve_voice_profile(&npc);
-        let tts_res = self
-            .tts
-            .synthesize(&final_reply_text, &voice_profile)
-            .await?;
+        let (audio_path, duration_ms, resolved_profile) = if let Some((path, dur)) = native_audio {
+            (Some(path), dur, voice_profile)
+        } else {
+            let tts_res = self
+                .tts
+                .synthesize(&final_reply_text, &voice_profile)
+                .await?;
+            (tts_res.audio_path, tts_res.duration_ms, tts_res.voice_profile)
+        };
 
         commands.push(GameCommand::NpcSpeak {
             npc_id: npc.id.clone(),
             text: final_reply_text.clone(),
-            audio_path: tts_res.audio_path,
-            duration_ms: tts_res.duration_ms,
-            voice_profile: Some(tts_res.voice_profile),
+            audio_path,
+            duration_ms,
+            voice_profile: Some(resolved_profile),
         });
 
         // 7. Record episodic dialogue memory + relationship/personality drift as a DAG commit.
@@ -3076,6 +3544,223 @@ impl AgentOrchestrator {
 
         Ok(outcomes)
     }
+
+    /// M39-2 (journal#723, #725): Builds a complete ACL-scoped `LlmRequest` for a live streaming
+    /// voice turn (reusing `PromptTemplateEngine`, `LanguageTracker`, `is_hold_guard`, and
+    /// `WorldActionMCPPort::eligible_tools` with zero duplicated business logic).
+    pub async fn build_streaming_voice_request(
+        &self,
+        commit_id: &CommitId,
+        npc_id: &EntityId,
+        scene: &SceneContext,
+    ) -> DomainResult<(NpcProfile, LlmRequest)> {
+        let npc = self
+            .kg
+            .get_npc(commit_id, npc_id)
+            .await?
+            .ok_or_else(|| DomainError::EntityNotFound(npc_id.clone()))?;
+        self.guard_alive_for_ai(commit_id, &npc, "streaming_voice_turn")
+            .await?;
+
+        let knowledge = self
+            .kg
+            .query_for_npc(commit_id, npc_id, scene.game_time_hours)
+            .await?;
+        self.dialogue_fsm
+            .record_kg_refresh(npc_id, commit_id, knowledge.nodes.len());
+        self.debug_cb
+            .emit(
+                "dialogue:kg_refreshed_pre_reply",
+                serde_json::json!({
+                    "npc_id": npc_id,
+                    "commit_id": commit_id,
+                    "nodes_count": knowledge.nodes.len(),
+                    "lane": "streaming_voice",
+                }),
+            )
+            .await;
+        let eligible_tools = self.mcp.eligible_tools(&npc, scene);
+        let budget = self.token_budget.get();
+        let (knowledge, _) = trim_knowledge_nodes(&knowledge, budget.max_context_chars);
+
+        let is_guard = is_hold_guard(&npc);
+        let lang_directive = self.language_tracker.prompt_directive();
+        let base_directive = if is_guard {
+            "You are a vivid, hardened medieval Skyrim Hold Guard. Gruff and natural with law-abiding citizens (1-3 spoken sentences, no robotic follow-up questions). \
+             Against lawbreakers, insulters, hecklers, or confessed killers: ZERO political correctness, ZERO tool narration ('ухудшить отношения' is FORBIDDEN aloud). \
+             React rawly in-character and silently invoke `adjust_relationship` (-10..-15), `report_crime` (60-1000 gold, violent=true), and `attack_target(target_id=\"player\")` on lethal threats."
+        } else {
+            "You are a vivid, flawed, opinionated living resident of Skyrim — NEVER a polite AI assistant or therapist. \
+             Reply in 1-3 natural, punchy spoken sentences true to your character card. Do NOT force a follow-up question on every turn and NEVER narrate tool calls or relationship scores aloud. \
+             If the player tells you shocking personal news not in your memory, react naturally like a human (shock, anger, worry, disbelief) rather than robotically dismissing it as unverified rumors. \
+             On serious threats or murder confession, silently call `adjust_relationship`, `report_crime`, and `attack_target(target_id=\"player\")`."
+        };
+        let system_directives = format!("{base_directive}\n{lang_directive}");
+
+        let anomaly_tag = self
+            .live_perception
+            .get_fresh(npc_id)
+            .and_then(|live_obs| format_anomaly_tag(&live_obs));
+
+        let rendered_prompt = self.prompt_engine.compose(
+            &npc,
+            &knowledge,
+            scene,
+            &system_directives,
+            anomaly_tag.as_deref(),
+        );
+        let (npc_thread, _) = self.npc_sessions.get_or_create_thread(
+            npc_id,
+            commit_id,
+            scene.game_time_hours,
+        );
+        let history_messages = self.npc_sessions.build_history_messages(npc_id);
+
+        let knowledge_nodes_len = knowledge.nodes.len();
+        let req = LlmRequest {
+            npc: npc.clone(),
+            knowledge,
+            scene: scene.clone(),
+            user_message: String::new(),
+            system_directives,
+            available_tools: eligible_tools,
+            vision_context: None,
+            history_messages,
+            turn_messages: vec![],
+            state_augmentation: if is_guard {
+                format!(
+                    "[PASM FRESH KG: commit={}, nodes={}] [HOLD GUARD DOCTRINE — EVERY TURN]: Brutal zero-tolerance to lawbreakers/insulters; invoke `adjust_relationship`, `report_crime`, and `attack_target(target_id=\"player\")` immediately.",
+                    &commit_id[..commit_id.len().min(8)],
+                    knowledge_nodes_len
+                )
+            } else {
+                format!(
+                    "[PASM FRESH KG: commit={}, nodes={}] [LIVING CONVERSATION — EVERY TURN]: Stay 100% in-character in 1-3 natural spoken sentences; NEVER narrate tools or relationship changes aloud; react naturally to player claims.",
+                    &commit_id[..commit_id.len().min(8)],
+                    knowledge_nodes_len
+                )
+            },
+            rendered_system_prompt: Some(rendered_prompt.full_text),
+            conversation_id: Some(npc_thread.conversation_id),
+        };
+        Ok((npc, req))
+    }
+
+    /// M39-2 (journal#723, #725): Validates & translates MCP tool calls returned from a live
+    /// streaming voice turn, applies `adjust_relationship` via the P-4 Gatekeeper, and commits
+    /// the episodic dialogue turn + durable per-NPC history to the KG DAG.
+    pub async fn commit_streaming_voice_turn(
+        &self,
+        commit_id: &CommitId,
+        npc: &NpcProfile,
+        scene: &SceneContext,
+        user_transcript: &str,
+        reply_text: &str,
+        tool_calls: &[ToolCall],
+    ) -> DomainResult<(CommitId, Vec<GameCommand>)> {
+        let mut commands: Vec<GameCommand> = Vec::new();
+        let mut deltas: Vec<GraphDelta> = Vec::new();
+
+        for call in tool_calls {
+            if call.name == "adjust_relationship" {
+                let (rel_delta, _) = self
+                    .execute_adjust_relationship(
+                        commit_id,
+                        npc,
+                        scene.game_time_hours,
+                        call,
+                    )
+                    .await;
+                if let Some(d) = rel_delta {
+                    if let GraphDelta::AdjustDirectedRelationship { delta, reason, .. } = &d {
+                        let sign = if *delta >= 0.0 { "+" } else { "" };
+                        commands.push(GameCommand::ShowNotification {
+                            text: format!(
+                                "[{}] {} ({}{:.0}): {}",
+                                if *delta < 0.0 { "Мнение ухудшилось" } else { "Мнение улучшилось" },
+                                npc.name,
+                                sign,
+                                delta,
+                                reason
+                            ),
+                        });
+                    }
+                    deltas.push(d);
+                }
+                continue;
+            }
+            if let Ok(cmd) = self.mcp.validate_and_translate(npc, scene, call).await {
+                self.debug_cb
+                    .emit(
+                        "mcp:action_dispatched",
+                        serde_json::json!({
+                            "npc_id": npc.id,
+                            "tool": call.name,
+                            "args": call.arguments,
+                        }),
+                    )
+                    .await;
+                commands.push(cmd);
+            }
+        }
+
+        let user_text = if user_transcript.trim().is_empty() {
+            "(voice)".to_string()
+        } else {
+            user_transcript.trim().to_string()
+        };
+        let npc_reply = if reply_text.trim().is_empty() {
+            "...".to_string()
+        } else {
+            reply_text.trim().to_string()
+        };
+
+        let turn_id = format!("dlg_stream_{}", Uuid::new_v4());
+        deltas.push(GraphDelta::UpsertNode(GraphNode {
+            id: turn_id.clone(),
+            kind: NodeKind::Event,
+            label: "dialogue_turn".into(),
+            summary: format!("Player: {} | {}: {}", user_text, npc.name, npc_reply),
+            game_time: scene.game_time_hours,
+            metadata: HashMap::new(),
+        }));
+        deltas.push(GraphDelta::GrantAcl(AclGrant {
+            node_id: turn_id,
+            scope: AclScope::Npc(npc.id.clone()),
+            known_since_game_time: scene.game_time_hours,
+            certainty: 1.0,
+            distortion_note: None,
+            provenance: Some(crate::EpistemicProvenance::SawFirsthand),
+        }));
+
+        let new_commit_id = self
+            .kg
+            .append_commit(
+                commit_id,
+                scene.game_time_hours,
+                format!("Streaming voice turn with {}", npc.name),
+                None,
+                deltas,
+            )
+            .await?;
+
+        self.npc_sessions.append_turns(
+            &npc.id,
+            &new_commit_id,
+            scene.game_time_hours,
+            vec![
+                LlmMessage::User {
+                    content: user_text,
+                },
+                LlmMessage::Assistant {
+                    content: Some(npc_reply),
+                    tool_calls: tool_calls.to_vec(),
+                },
+            ],
+        );
+
+        Ok((new_commit_id, commands))
+    }
 }
 
 fn npcs_trust_each_other(a: &NpcProfile, b: &NpcProfile) -> bool {
@@ -3085,4 +3770,25 @@ fn npcs_trust_each_other(a: &NpcProfile, b: &NpcProfile) -> bool {
         return true;
     }
     a.factions.iter().any(|f| b.factions.contains(f))
+}
+
+/// Detects whether an NPC is a Hold Guard / City Watch / Soldier so law-enforcement
+/// directives enforce brutal, zero-tolerance treatment of lawbreakers while remaining
+/// fair to law-abiding citizens.
+pub(crate) fn is_hold_guard(npc: &NpcProfile) -> bool {
+    let name = npc.name.to_lowercase();
+    if name.contains("guard") || name.contains("страж") || name.contains("watch") {
+        return true;
+    }
+    let lore = npc.base_lore.to_lowercase();
+    if lore.contains("hold guard") || lore.contains("city guard") || lore.contains("стражник") {
+        return true;
+    }
+    npc.traits
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("guard") || t.to_lowercase().contains("guard"))
+        || npc
+            .factions
+            .iter()
+            .any(|f| f.to_lowercase().contains("guard"))
 }

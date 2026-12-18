@@ -532,6 +532,34 @@ impl ConsequenceDirector {
             )
             .await;
 
+        let part_num = plan.cascade_depth.saturating_add(1);
+        let arc_resolved = plan
+            .game_directives
+            .iter()
+            .any(|d| matches!(d, GameDirective::CompleteQuest { .. }));
+        let item_name_for_cb = plan
+            .knowledge_writes
+            .iter()
+            .find_map(|w| match w {
+                KnowledgeWriteIntent::SettlementAftermath { metadata, .. } => metadata
+                    .get("custom_item_name")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                _ => None,
+            })
+            .unwrap_or_default();
+        self.telemetry
+            .emit(
+                "director:arc_stage_evolved",
+                serde_json::json!({
+                    "arc_id": plan.parent_consequence_id.as_deref().unwrap_or(&plan.consequence_id),
+                    "part_number": part_num,
+                    "item_name": item_name_for_cb,
+                    "resolved": arc_resolved,
+                }),
+            )
+            .await;
+
         if plan.cascade_depth > 0 {
             self.telemetry
                 .emit(
@@ -758,14 +786,20 @@ impl ConsequenceDirector {
         llm_draft: Option<crate::model::LlmConsequenceDraft>,
     ) -> ConsequencePlan {
         let uid = &Uuid::new_v4().simple().to_string()[..8];
+        let is_ru = std::env::var("SKYRIM_AI_LANGUAGE")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase().starts_with("ru"))
+            .unwrap_or(false);
         let actor_label = primary_actor_name
             .clone()
-            .unwrap_or_else(|| "a local figure".to_string());
+            .unwrap_or_else(|| if is_ru { "местный житель".to_string() } else { "a local figure".to_string() });
         // M35-2 (journal#650): Courier letters are purely informational public notices/broadsheets
         // distributed to all travelers and mercenaries — NEVER personalized with the player's name.
         let _ = player_name;
         let player_label = if self.catalog.game_id == "stalker2" {
-            "All Stalkers"
+            if is_ru { "Всем сталкерам" } else { "All Stalkers" }
+        } else if is_ru {
+            "Всем путникам и наёмникам"
         } else {
             "All Travelers and Mercenaries"
         };
@@ -779,7 +813,25 @@ impl ConsequenceDirector {
         };
 
         let generated_by_llm = llm_draft.is_some();
-        let default_item_name = render(&tmpl.item_custom_name_template);
+        let part_number = signal.cascade_depth().saturating_add(1);
+        let item_seed = root_arc_override
+            .as_deref()
+            .unwrap_or(signal.signal_id.as_str());
+        let (diverse_item_tmpl, diverse_form_id, diverse_lore_tmpl) =
+            if self.catalog.game_id.eq_ignore_ascii_case("skyrim") {
+                crate::catalogs::pick_diverse_item_spec(
+                    &tmpl.id,
+                    &format!("{location_name}|{item_seed}"),
+                    is_ru,
+                )
+            } else {
+                (
+                    tmpl.item_custom_name_template.as_str(),
+                    tmpl.item_base_archetype_id.as_str(),
+                    tmpl.item_lore_template.as_str(),
+                )
+            };
+        let default_item_name = render(diverse_item_tmpl);
         let item_name = llm_draft
             .as_ref()
             .and_then(|d| d.custom_item_name.clone())
@@ -788,11 +840,32 @@ impl ConsequenceDirector {
 
         let render_with_item = |s: &str| render(s).replace("{item}", &item_name);
 
+        let fallback_aftermath = if is_ru {
+            match part_number {
+                1 => render_with_item(&tmpl.aftermath_summary_template),
+                2 => format!(
+                    "Ситуация в {location_name} обострилась: «{item_name}» всё ещё не забрали, и соперники уже на подходе."
+                ),
+                _ => format!(
+                    "Дело вокруг «{item_name}» в {location_name} завершилось без участия наёмников — сторонние охотники опередили всех."
+                ),
+            }
+        } else {
+            match part_number {
+                1 => render_with_item(&tmpl.aftermath_summary_template),
+                2 => format!(
+                    "Tensions rise in {location_name}: '{item_name}' remains unclaimed and rival hunters are closing in."
+                ),
+                _ => format!(
+                    "The affair around '{item_name}' in {location_name} concluded autonomously — rival claimants beat all mercenaries to it."
+                ),
+            }
+        };
         let aftermath_summary = llm_draft
             .as_ref()
             .map(|d| d.aftermath_summary.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| render_with_item(&tmpl.aftermath_summary_template));
+            .unwrap_or(fallback_aftermath);
 
         let local_memory = llm_draft
             .as_ref()
@@ -810,11 +883,39 @@ impl ConsequenceDirector {
             .and_then(|d| d.contract_title.clone())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| render_with_item(&tmpl.contract_title_template));
+        let escalated_reward = tmpl.reward_currency + (tmpl.reward_currency / 4);
+        let fallback_contract_body = if is_ru {
+            match part_number {
+                1 => render_with_item(&tmpl.contract_body_template),
+                2 => format!(
+                    "{player_label}! Прошло время, но в {location_name} никто так и не взялся за «{item_name}». \
+                     Слухи разошлись по всему владению, и к {actor_label} уже стягиваются соперники и наёмники. \
+                     Награда повышена до {escalated_reward} септимов — действуйте, пока не поздно."
+                ),
+                _ => format!(
+                    "{player_label}! Контракт по «{item_name}» в {location_name} официально ЗАКРЫТ. \
+                     Поскольку никто не явился вовремя, сторонняя группа наёмников уже перехватила добычу и закрыла вопрос с {actor_label}. \
+                     Награда снята, объявление более не действительно."
+                ),
+            }
+        } else {
+            match part_number {
+                1 => render_with_item(&tmpl.contract_body_template),
+                2 => format!(
+                    "{player_label}! Days have passed and '{item_name}' in {location_name} is still unclaimed. \
+                     Rival collectors are closing in on {actor_label}. The bounty has been raised to {escalated_reward} septims — act soon."
+                ),
+                _ => format!(
+                    "{player_label}! The contract for '{item_name}' in {location_name} is now CLOSED. \
+                     A rival party intervened while the notice went unanswered and settled matters with {actor_label}. No further bounty will be paid."
+                ),
+            }
+        };
         let raw_contract_body = llm_draft
             .as_ref()
             .and_then(|d| d.contract_body.clone())
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| render_with_item(&tmpl.contract_body_template));
+            .unwrap_or(fallback_contract_body);
         // M35-2 (journal#650): Strip player_name if an LLM accidentally echoes it.
         let strip_player_name = |text: String| -> String {
             if let Some(pn) = player_name.map(str::trim).filter(|s| s.len() >= 2) {
@@ -838,12 +939,12 @@ impl ConsequenceDirector {
             .as_ref()
             .and_then(|d| d.base_archetype_id.clone())
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| tmpl.item_base_archetype_id.clone());
+            .unwrap_or_else(|| diverse_form_id.to_string());
         let item_lore = llm_draft
             .as_ref()
             .and_then(|d| d.custom_item_lore.clone())
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| render_with_item(&tmpl.item_lore_template));
+            .unwrap_or_else(|| render_with_item(diverse_lore_tmpl));
         let power_multiplier = llm_draft
             .as_ref()
             .and_then(|d| d.power_multiplier)
@@ -897,7 +998,6 @@ impl ConsequenceDirector {
         let arc_base_title = arc_base_title_override
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| contract_title.clone());
-        let part_number = signal.cascade_depth().saturating_add(1);
         let canonical_quest_id = format!("quest_{root_arc_id}");
 
         let mut game_directives = Vec::new();
@@ -913,10 +1013,10 @@ impl ConsequenceDirector {
                 part_number,
             });
         }
-        // M26-3 (journal#528, #519): Automatically advance or complete the native Skyrim quest
-        // as an existing world arc progresses or resolves off-screen.
+        // M26-3 / M40-3 (journal#528, #519, #735): Automatically advance or autonomously resolve
+        // the native Skyrim quest as an existing world arc progresses (`part_number >= 3` closes!).
         if signal.cascade_depth() > 0 {
-            if signal.event_kind == "ignored_contract_fallout" {
+            if signal.event_kind == "ignored_contract_fallout" || part_number >= 3 {
                 game_directives.push(GameDirective::CompleteQuest {
                     quest_id: canonical_quest_id.clone(),
                     outcome: "resolved_autonomously".into(),

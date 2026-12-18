@@ -164,6 +164,7 @@ pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
         .route("/api/awareness", get(awareness_list_handler))
         .route("/api/awareness/{npc_id}", get(awareness_one_handler))
         .route("/api/dev/status", get(dev_status_handler))
+        .route("/api/llm/status", get(llm_status_handler))
         .route("/api/dev/command", post(dev_command_handler))
         .route("/api/dev/set-timescale", post(dev_set_timescale_handler))
         .route("/api/dev/overlay", post(dev_overlay_handler))
@@ -180,6 +181,7 @@ pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
         .route("/api/dialogue/active", get(dialogue_active_handler))
         .route("/api/dialogue/utterance", post(dialogue_utterance_handler))
         .route("/api/dialogue/public", post(dialogue_public_handler))
+        .route("/api/dialogue/voice_audio", post(dialogue_voice_audio_handler))
         .route("/api/dialogue/branching", get(dialogue_branching_list_handler))
         .route(
             "/api/dialogue/branching/select",
@@ -1451,12 +1453,14 @@ pub struct DevStatusResponse {
     pub head_commit_id: Option<String>,
     pub recent_acks: Vec<CommandAckRecord>,
     pub npc_llm: adapter_transport_ws::LlmEndpointInfo,
+    pub live_llm: adapter_transport_ws::LlmEndpointInfo,
     pub director_llm: adapter_transport_ws::LlmEndpointInfo,
 }
 
 async fn dev_status_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
     let head = rt.kg.head().await.ok().flatten();
     let (npc_llm, director_llm) = rt.llm_info();
+    let live_llm = rt.live_llm_info();
     (
         StatusCode::OK,
         Json(DevStatusResponse {
@@ -1464,8 +1468,25 @@ async fn dev_status_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoR
             head_commit_id: head,
             recent_acks: rt.recent_command_acks(),
             npc_llm,
+            live_llm,
             director_llm,
         }),
+    )
+        .into_response()
+}
+
+/// M37-3 (journal#687, #690): Dedicated dual-speed & dual-role LLM status endpoint.
+async fn llm_status_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
+    let (npc_llm, director_llm) = rt.llm_info();
+    let live_llm = rt.live_llm_info();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "npc_llm": npc_llm,
+            "live_llm": live_llm,
+            "director_llm": director_llm,
+        })),
     )
         .into_response()
 }
@@ -2131,6 +2152,284 @@ async fn dialogue_public_handler(
             })),
         )
             .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+fn build_stt_multipart_body(
+    boundary: &str,
+    wav_bytes: &[u8],
+    model: &str,
+    language_hint: Option<&str>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(wav_bytes.len() + 512);
+    out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    out.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"file\"; filename=\"ptt.wav\"\r\nContent-Type: audio/wav\r\n\r\n",
+    );
+    out.extend_from_slice(wav_bytes);
+    out.extend_from_slice(b"\r\n");
+
+    out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    out.extend_from_slice(b"Content-Disposition: form-data; name=\"model\"\r\n\r\n");
+    out.extend_from_slice(model.as_bytes());
+    out.extend_from_slice(b"\r\n");
+
+    if let Some(lang) = language_hint
+        && !lang.trim().is_empty()
+    {
+        out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        out.extend_from_slice(b"Content-Disposition: form-data; name=\"language\"\r\n\r\n");
+        out.extend_from_slice(lang.trim().as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+
+    out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    out
+}
+
+async fn transcribe_ptt_wav(
+    wav_bytes: &[u8],
+    language_hint: Option<&str>,
+) -> Result<String, String> {
+    let base_url = std::env::var("STT_BASE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
+    let primary_model = std::env::var("STT_MODEL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "gpt-4o-mini-transcribe".to_string());
+    let api_key = std::env::var("STT_API_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("LIVE_LLM_API_KEY").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| std::env::var("OPENAI_API_KEY").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| {
+            std::env::var("LLM_API_KEY")
+                .ok()
+                .filter(|s| s.trim().starts_with("sk-"))
+        });
+
+    let url = format!("{}/audio/transcriptions", base_url.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let models_to_try: Vec<String> = if primary_model == "whisper-1" {
+        vec![primary_model]
+    } else {
+        vec![primary_model, "whisper-1".to_string()]
+    };
+
+    let mut last_err = String::new();
+    for model in models_to_try {
+        let boundary = format!("----SkyrimAIPttBoundary{}", uuid::Uuid::new_v4().simple());
+        let multipart_bytes = build_stt_multipart_body(&boundary, wav_bytes, &model, language_hint);
+        let mut req = client
+            .post(&url)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(multipart_bytes);
+        if let Some(ref key) = api_key {
+            req = req.bearer_auth(key.trim());
+        }
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let raw = resp.text().await.unwrap_or_default();
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw)
+                    && let Some(t) = json.get("text").and_then(|v| v.as_str())
+                {
+                    return Ok(t.trim().to_string());
+                }
+                return Ok(raw.trim().to_string());
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                last_err = format!("STT HTTP {status} ({model}): {body}");
+                if status.as_u16() == 401 || status.as_u16() == 403 {
+                    break;
+                }
+            }
+            Err(e) => {
+                last_err = format!("STT request failed ({model}): {e}");
+                break;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// M38-1 (journal#700, #702): Receives raw 16kHz 16-bit mono WAV from PC Push-to-Talk
+/// (Hold V or DualSense Mic/Mute button), transcribes via OpenAI STT, and routes directly
+/// to the active 1-on-1 NPC dialogue (or Public Crowd Channel) on `LlmLane::Live`.
+async fn dialogue_voice_audio_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    if body.len() < 44 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "audio_too_short",
+                "bytes": body.len(),
+            })),
+        )
+            .into_response();
+    }
+
+    let active_session = rt.validated_active_dialogue().await;
+    rt.debug_cb
+        .emit(
+            "voice:ptt_audio_received",
+            serde_json::json!({
+                "bytes": body.len(),
+                "active_dialogue": active_session.is_some(),
+                "npc_id": active_session.as_ref().map(|s| s.npc_id.as_str()),
+            }),
+        )
+        .await;
+
+    // M39-2 (journal#723, #725): Ultra-low-latency streaming voice fast path — bypasses separate
+    // HTTP STT and blocking PASM Step 2, streaming PCM directly into OpenAI Realtime WS and
+    // forwarding 24kHz PCM chunks live to SKSE XAudio2 as soon as the first delta arrives!
+    if rt.has_streaming_voice() {
+        return match rt.handle_streaming_voice_turn(&body).await {
+            Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+            )
+                .into_response(),
+        };
+    }
+
+    let lang_code = rt.orchestrator.language_tracker().effective().effective_code;
+    let lang_hint = if lang_code.len() == 2 {
+        Some(lang_code.as_str())
+    } else {
+        None
+    };
+
+    let transcript = match transcribe_ptt_wav(&body, lang_hint).await {
+        Ok(t) => t,
+        Err(err) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": err,
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    if transcript.trim().is_empty() {
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "route": "empty",
+                "transcript": "",
+            })),
+        )
+            .into_response();
+    }
+
+    if let Some(sess) = active_session {
+        let game_time_hours = rt.current_game_time();
+        let ev = GameEvent::PlayerUtterance {
+            npc_id: sess.npc_id.clone(),
+            text: transcript.clone(),
+            mode: InputMode::Speech,
+            scene: SceneContext {
+                location_id: sess.location_id.clone(),
+                weather: Some("Clear".into()),
+                game_time_hours,
+                player_activity: None,
+                npc_activity: None,
+                nearby_npcs: vec![],
+                nearby_items: vec![],
+            },
+        };
+        match rt.process_game_event(ev).await {
+            Ok(cmds) => {
+                let mut reply_text = String::new();
+                for cmd in cmds {
+                    if let domain::GameCommand::NpcSpeak { ref text, .. } = cmd {
+                        reply_text = text.clone();
+                    }
+                    let _ = rt.push_game_command(cmd).await;
+                }
+                rt.debug_cb
+                    .emit(
+                        "voice:ptt_transcribed_and_routed",
+                        serde_json::json!({
+                            "route": "dialogue_1on1",
+                            "npc_id": sess.npc_id,
+                            "npc_name": sess.npc_name,
+                            "transcript": transcript,
+                            "reply_len": reply_text.len(),
+                        }),
+                    )
+                    .await;
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "route": "dialogue_1on1",
+                        "npc_id": sess.npc_id,
+                        "npc_name": sess.npc_name,
+                        "transcript": transcript,
+                        "reply_text": reply_text,
+                    })),
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    match rt.handle_public_crowd_utterance(&transcript, "speech").await {
+        Ok((public_channel, replies)) => {
+            rt.debug_cb
+                .emit(
+                    "voice:ptt_transcribed_and_routed",
+                    serde_json::json!({
+                        "route": "public_crowd",
+                        "transcript": transcript,
+                        "replies_count": replies.len(),
+                    }),
+                )
+                .await;
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "route": "public_crowd",
+                    "transcript": transcript,
+                    "replies_count": replies.len(),
+                    "public_channel": public_channel,
+                })),
+            )
+                .into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
@@ -4130,6 +4429,7 @@ mod tests {
                 domain::NpcLiveAwareness {
                     npc_id: "0x00013BA1".into(),
                     base_form_id: Some("0x00013BA1".into()),
+                    voice_type: None,
                     npc_name: "Belethor".into(),
                     location_id: "whiterun".into(),
                     is_interior: false,
@@ -4154,6 +4454,7 @@ mod tests {
                 domain::NpcLiveAwareness {
                     npc_id: "0x00013BAB".into(),
                     base_form_id: Some("0x00013BAB".into()),
+                    voice_type: None,
                     npc_name: "Ysolda".into(),
                     location_id: "whiterun".into(),
                     is_interior: false,
@@ -4209,5 +4510,651 @@ mod tests {
             }
         }
         assert!(ambient_count >= 1, "expected at least 1 NpcSpeakAmbient command");
+    }
+
+    #[tokio::test]
+    async fn m37_3_dual_speed_status_and_public_crowd_live_lane_e2e() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let live_hits = Arc::new(AtomicUsize::new(0));
+        let bg_hits = Arc::new(AtomicUsize::new(0));
+
+        let live_hits_srv = Arc::clone(&live_hits);
+        let live_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let c = Arc::clone(&live_hits_srv);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({
+                        "choices": [{ "message": { "role": "assistant", "content": "I heard you loud and clear in the square!" } }]
+                    }))
+                }
+            }),
+        );
+        let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(live_listener, live_app).await.unwrap() });
+
+        let bg_hits_srv = Arc::clone(&bg_hits);
+        let bg_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let c = Arc::clone(&bg_hits_srv);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({
+                        "choices": [{ "message": { "role": "assistant", "content": "{\"stance\":\"Noted the commotion in Whiterun.\",\"sentiment\":\"mixed\",\"spoken_thought\":null}" } }]
+                    }))
+                }
+            }),
+        );
+        let bg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bg_addr = bg_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(bg_listener, bg_app).await.unwrap() });
+
+        let wp = Arc::new(load_world_pack());
+        let debug_cb: Arc<dyn domain::DebugCallbackPort> =
+            Arc::new(adapter_transport_ws::EnvHttpDebugCallback::from_env());
+        let kg: Arc<dyn domain::KnowledgeGraphPort> = Arc::new(
+            adapter_kg_sqlite::SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone()),
+        );
+        let live_llm = Arc::new(adapter_llm::OpenAiCompatibleLlm::new(
+            format!("http://{live_addr}/v1"),
+            "gpt-realtime-mini",
+            None,
+        ));
+        let bg_llm = Arc::new(adapter_llm::OpenAiCompatibleLlm::new(
+            format!("http://{bg_addr}/v1"),
+            "gemma4:e2b",
+            None,
+        ));
+        let orch = Arc::new(
+            domain::AgentOrchestrator::new(
+                wp.clone(),
+                kg.clone(),
+                Arc::new(domain::GraphDistancePropagator),
+                bg_llm,
+                Arc::new(adapter_tts::ProfileStubTtsAdapter),
+                Arc::new(adapter_mcp_world::PortableWorldMcpAdapter::new(
+                    wp.supported_tools.clone(),
+                )),
+            )
+            .with_live_llm(live_llm)
+            .with_debug_callback(debug_cb.clone()),
+        );
+        let rt = Arc::new(SidecarRuntime::new(wp, kg, orch, debug_cb));
+        rt.set_llm_info(
+            adapter_transport_ws::LlmEndpointInfo {
+                provider: "ollama".into(),
+                model: "gemma4:e2b".into(),
+                base_url: Some(format!("http://{bg_addr}/v1")),
+            },
+            adapter_transport_ws::LlmEndpointInfo {
+                provider: "ollama".into(),
+                model: "gemma4:e2b".into(),
+                base_url: Some(format!("http://{bg_addr}/v1")),
+            },
+        )
+        .await;
+        rt.set_live_llm_info(adapter_transport_ws::LlmEndpointInfo {
+            provider: "openai-realtime".into(),
+            model: "gpt-realtime-mini".into(),
+            base_url: Some("wss://api.openai.com/v1/realtime".into()),
+        })
+        .await;
+
+        rt.process_game_event(domain::GameEvent::PerceptionSnapshot {
+            game_time_hours: 14.0,
+            location_id: "whiterun".into(),
+            is_interior: false,
+            observations: vec![domain::NpcLiveAwareness {
+                npc_id: "0x00013BA1".into(),
+                base_form_id: Some("0x00013BA1".into()),
+                voice_type: None,
+                npc_name: "Belethor".into(),
+                location_id: "whiterun".into(),
+                is_interior: false,
+                can_see_player: true,
+                can_hear_player: true,
+                detection_level: 80,
+                distance_to_player_meters: 4.5,
+                player_is_sneaking: false,
+                player_weapon_drawn: false,
+                player_in_combat: false,
+                npc_in_combat: false,
+                npc_weapon_drawn: false,
+                npc_health_pct: 1.0,
+                npc_activity: None,
+                seen_entities: vec![],
+                heard_signals: vec![],
+                nearby_living_npcs: vec![],
+                nearby_dead_npcs: vec![],
+                updated_game_time: 14.0,
+                updated_wall_ms: 0,
+            }],
+        })
+        .await
+        .unwrap();
+
+        let app = dashboard_router(rt.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+
+        // 1. Verify /api/llm/status reports both lanes cleanly.
+        let status: serde_json::Value = client
+            .get(format!("http://{addr}/api/llm/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status["live_llm"]["provider"], "openai-realtime");
+        assert_eq!(status["live_llm"]["model"], "gpt-realtime-mini");
+        assert_eq!(status["npc_llm"]["model"], "gemma4:e2b");
+
+        // 2. Public street crowd utterance MUST route through live_llm (NOT background_llm).
+        let resp = client
+            .post(format!("http://{addr}/api/dialogue/public"))
+            .json(&serde_json::json!({
+                "text": "Any news from the Whiterun market?",
+                "mode": "speech",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert!(live_hits.load(Ordering::SeqCst) >= 1, "public crowd shout must hit live_llm");
+        assert_eq!(bg_hits.load(Ordering::SeqCst), 0, "public crowd shout must NOT hit background_llm");
+    }
+
+    #[tokio::test]
+    async fn m38_1_voice_audio_ptt_endpoint_transcribes_and_routes_to_npc_and_crowd() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let stt_hits = Arc::new(AtomicUsize::new(0));
+        let stt_hits_srv = Arc::clone(&stt_hits);
+        let stt_app = Router::new().route(
+            "/v1/audio/transcriptions",
+            post(move |body: axum::body::Bytes| {
+                let c = Arc::clone(&stt_hits_srv);
+                async move {
+                    let idx = c.fetch_add(1, Ordering::SeqCst);
+                    let raw = String::from_utf8_lossy(&body);
+                    assert!(raw.contains("ptt.wav"), "multipart must include ptt.wav");
+                    let text = if idx == 0 {
+                        "Привет, Амрен! Как дела в Вайтране?"
+                    } else {
+                        "Эй, стражники, всё спокойно на рынке?"
+                    };
+                    Json(serde_json::json!({ "text": text }))
+                }
+            }),
+        );
+        let stt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stt_addr = stt_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(stt_listener, stt_app).await.unwrap() });
+
+        unsafe {
+            std::env::set_var("STT_BASE_URL", format!("http://{stt_addr}/v1"));
+            std::env::set_var("STT_MODEL", "gpt-4o-mini-transcribe");
+            std::env::set_var("STT_API_KEY", "sk-test-stt");
+        }
+
+        let live_hits = Arc::new(AtomicUsize::new(0));
+        let live_hits_srv = Arc::clone(&live_hits);
+        let live_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let c = Arc::clone(&live_hits_srv);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({
+                        "choices": [{ "message": { "role": "assistant", "content": "Всё тихо, путник!" } }]
+                    }))
+                }
+            }),
+        );
+        let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(live_listener, live_app).await.unwrap() });
+
+        let wp = Arc::new(load_world_pack());
+        let debug_cb: Arc<dyn domain::DebugCallbackPort> =
+            Arc::new(adapter_transport_ws::EnvHttpDebugCallback::from_env());
+        let kg: Arc<dyn domain::KnowledgeGraphPort> = Arc::new(
+            adapter_kg_sqlite::SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone()),
+        );
+        let live_llm = Arc::new(adapter_llm::OpenAiCompatibleLlm::new(
+            format!("http://{live_addr}/v1"),
+            "gpt-realtime-mini",
+            None,
+        ));
+        let orch = Arc::new(
+            domain::AgentOrchestrator::new(
+                wp.clone(),
+                kg.clone(),
+                Arc::new(domain::GraphDistancePropagator),
+                Arc::new(adapter_llm::MockLlmAdapter),
+                Arc::new(adapter_tts::ProfileStubTtsAdapter),
+                Arc::new(adapter_mcp_world::PortableWorldMcpAdapter::new(
+                    wp.supported_tools.clone(),
+                )),
+            )
+            .with_live_llm(live_llm)
+            .with_debug_callback(debug_cb.clone()),
+        );
+        let rt = Arc::new(SidecarRuntime::new(wp, kg, orch, debug_cb));
+
+        let app = dashboard_router(rt.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+
+        let mut fake_wav = vec![0u8; 204];
+        fake_wav[0..4].copy_from_slice(b"RIFF");
+        fake_wav[8..12].copy_from_slice(b"WAVE");
+
+        rt.open_active_dialogue("0x00013BA1".into(), "Belethor".into(), "whiterun".into(), 12.0)
+            .await;
+        let r1: serde_json::Value = client
+            .post(format!("http://{addr}/api/dialogue/voice_audio"))
+            .header("Content-Type", "audio/wav")
+            .body(fake_wav.clone())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r1["ok"], true);
+        assert_eq!(r1["route"], "dialogue_1on1");
+        assert_eq!(r1["npc_id"], "0x00013BA1");
+        assert!(r1["transcript"].as_str().unwrap().contains("Амрен"));
+        assert_eq!(r1["reply_text"], "Всё тихо, путник!");
+
+        rt.close_active_dialogue(Some("0x00013BA1"), 12.1);
+        rt.process_game_event(domain::GameEvent::PerceptionSnapshot {
+            game_time_hours: 12.2,
+            location_id: "whiterun".into(),
+            is_interior: false,
+            observations: vec![domain::NpcLiveAwareness {
+                npc_id: "0x00013BA1".into(),
+                base_form_id: Some("0x00013BA1".into()),
+                voice_type: None,
+                npc_name: "Belethor".into(),
+                location_id: "whiterun".into(),
+                is_interior: false,
+                can_see_player: true,
+                can_hear_player: true,
+                detection_level: 80,
+                distance_to_player_meters: 4.0,
+                player_is_sneaking: false,
+                player_weapon_drawn: false,
+                player_in_combat: false,
+                npc_in_combat: false,
+                npc_weapon_drawn: false,
+                npc_health_pct: 1.0,
+                npc_activity: None,
+                seen_entities: vec![],
+                heard_signals: vec![],
+                nearby_living_npcs: vec![],
+                nearby_dead_npcs: vec![],
+                updated_game_time: 12.2,
+                updated_wall_ms: 0,
+            }],
+        })
+        .await
+        .unwrap();
+
+        let r2: serde_json::Value = client
+            .post(format!("http://{addr}/api/dialogue/voice_audio"))
+            .header("Content-Type", "audio/wav")
+            .body(fake_wav)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r2["ok"], true);
+        assert_eq!(r2["route"], "public_crowd");
+        assert!(r2["replies_count"].as_u64().unwrap() >= 1);
+        assert_eq!(stt_hits.load(Ordering::SeqCst), 2);
+        assert!(live_hits.load(Ordering::SeqCst) >= 2);
+
+        unsafe {
+            std::env::remove_var("STT_BASE_URL");
+            std::env::remove_var("STT_MODEL");
+            std::env::remove_var("STT_API_KEY");
+        }
+    }
+
+    #[tokio::test]
+    async fn m39_2_voice_audio_streaming_fast_path_pushes_chunks_and_dispatches_tools() {
+        use std::sync::Mutex as StdMutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RecordingCb(StdMutex<Vec<String>>);
+        #[async_trait::async_trait]
+        impl domain::DebugCallbackPort for RecordingCb {
+            async fn emit(&self, label: &str, _payload: serde_json::Value) {
+                self.0.lock().unwrap().push(label.to_string());
+            }
+        }
+
+        struct MockStreamingVoice {
+            calls: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl domain::StreamingVoicePort for MockStreamingVoice {
+            async fn stream_audio_turn(
+                &self,
+                _request: domain::LlmRequest,
+                _wav_or_pcm: &[u8],
+                on_chunk: Arc<dyn Fn(String) + Send + Sync>,
+            ) -> domain::DomainResult<domain::StreamingVoiceTurnOutcome> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                on_chunk("AQIDBA==".to_string());
+                on_chunk("BQYHCA==".to_string());
+                Ok(domain::StreamingVoiceTurnOutcome {
+                    user_transcript: "Стража — лохи!".into(),
+                    reply_text: "Ах ты мразь, тебе конец!".into(),
+                    tool_calls: vec![domain::ToolCall {
+                        id: "tc_stream_bounty".into(),
+                        name: "report_crime".into(),
+                        arguments: serde_json::json!({
+                            "amount": 100,
+                            "reason": "insulting guard",
+                            "violent": true
+                        }),
+                    }],
+                    usage: None,
+                    chunks_sent: 2,
+                    total_pcm_bytes: 8,
+                    ttfa_ms: Some(180),
+                    total_ms: 420,
+                })
+            }
+            fn active_model(&self) -> String {
+                "gpt-realtime-mini".into()
+            }
+        }
+
+        let wp_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("worlds")
+            .join("skyrim")
+            .join("world_pack.json");
+        let wp_raw = std::fs::read_to_string(&wp_path).unwrap();
+        let wp = Arc::new(serde_json::from_str::<WorldPack>(&wp_raw).unwrap());
+        let kg: Arc<dyn KnowledgeGraphPort> =
+            Arc::new(SqliteKnowledgeGraph::in_memory().unwrap().with_world_pack(wp.clone()));
+        let root = kg.init_from_world_pack(&wp, 12.0).await.unwrap();
+        let npc = wp.npcs[0].clone();
+        let cb = Arc::new(RecordingCb(StdMutex::new(Vec::new())));
+        let orch = Arc::new(
+            domain::AgentOrchestrator::new(
+                wp.clone(),
+                kg.clone(),
+                Arc::new(domain::GraphDistancePropagator),
+                Arc::new(adapter_llm::MockLlmAdapter),
+                Arc::new(adapter_tts::ProfileStubTtsAdapter),
+                Arc::new(adapter_mcp_world::PortableWorldMcpAdapter::new(
+                    wp.supported_tools.clone(),
+                )),
+            )
+            .with_debug_callback(cb.clone()),
+        );
+        let mock_stream = Arc::new(MockStreamingVoice {
+            calls: AtomicUsize::new(0),
+        });
+        let rt = Arc::new(
+            SidecarRuntime::new(wp, kg, orch, cb.clone())
+                .with_streaming_voice(mock_stream.clone()),
+        );
+        let mut cmd_rx = rt.subscribe_outbound_commands();
+
+        rt.process_game_event(GameEvent::DialogueStarted {
+            npc_id: npc.id.clone(),
+            npc_name: npc.name.clone(),
+            scene: domain::SceneContext {
+                location_id: npc.current_location.clone(),
+                weather: Some("Clear".into()),
+                game_time_hours: 12.1,
+                player_activity: None,
+                npc_activity: None,
+                nearby_npcs: vec![],
+                nearby_items: vec![],
+            },
+        })
+        .await
+        .unwrap();
+        let _ = root;
+
+        let app = dashboard_router(rt);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let fake_wav = vec![0u8; 256];
+        let resp: serde_json::Value = reqwest::Client::new()
+            .post(format!("http://{addr}/api/dialogue/voice_audio"))
+            .header("Content-Type", "audio/wav")
+            .body(fake_wav)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["route"], "dialogue_1on1_stream");
+        assert_eq!(resp["chunks_sent"], 2);
+        assert_eq!(mock_stream.calls.load(Ordering::SeqCst), 1);
+
+        let mut saw_start = false;
+        let mut chunk_count = 0usize;
+        let mut saw_end = false;
+        let mut saw_bounty_action = false;
+        while let Ok(env) = cmd_rx.try_recv() {
+            match env.body {
+                domain::GameCommand::NpcAudioStreamStart { priority, .. } => {
+                    assert!(priority, "player PTT stream must preempt stale ambient");
+                    saw_start = true;
+                }
+                domain::GameCommand::NpcAudioStreamChunk { .. } => chunk_count += 1,
+                domain::GameCommand::NpcAudioStreamEnd { .. } => saw_end = true,
+                domain::GameCommand::ExecuteWorldAction { ref tool_name, .. }
+                    if tool_name == "report_crime" =>
+                {
+                    saw_bounty_action = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_start, "expected NpcAudioStreamStart");
+        assert_eq!(chunk_count, 2, "expected 2 NpcAudioStreamChunk commands");
+        assert!(saw_end, "expected NpcAudioStreamEnd");
+        assert!(saw_bounty_action, "expected report_crime ExecuteWorldAction");
+
+        let labels = cb.0.lock().unwrap().clone();
+        assert!(labels.contains(&"voice:stream_started".to_string()));
+        assert!(labels.contains(&"voice:stream_first_chunk_pushed".to_string()));
+        assert!(labels.contains(&"voice:stream_completed".to_string()));
+    }
+
+    #[tokio::test]
+    async fn m42_3_streaming_voice_with_rvc_converter_transforms_pcm_and_emits_callbacks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MockStreamingVoice;
+        #[async_trait::async_trait]
+        impl domain::StreamingVoicePort for MockStreamingVoice {
+            async fn stream_audio_turn(
+                &self,
+                _request: domain::LlmRequest,
+                _wav_or_pcm: &[u8],
+                on_chunk: Arc<dyn Fn(String) + Send + Sync>,
+            ) -> domain::DomainResult<domain::StreamingVoiceTurnOutcome> {
+                // Base64 of [0x11, 0x11, 0x11] -> "ERER"
+                on_chunk("ERER".to_string());
+                on_chunk("ERER".to_string());
+                Ok(domain::StreamingVoiceTurnOutcome {
+                    user_transcript: "Привет, стражник!".into(),
+                    reply_text: "Всё спокойно в Вайтране.".into(),
+                    tool_calls: vec![],
+                    usage: None,
+                    chunks_sent: 2,
+                    total_pcm_bytes: 6,
+                    ttfa_ms: Some(120),
+                    total_ms: 260,
+                })
+            }
+            fn active_model(&self) -> String {
+                "gpt-realtime-mini".into()
+            }
+        }
+
+        struct MockRvcConverter {
+            cb: Arc<dyn domain::DebugCallbackPort>,
+            calls: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl domain::VoiceConverterPort for MockRvcConverter {
+            fn is_enabled(&self) -> bool {
+                true
+            }
+            fn endpoint_url(&self) -> Option<&str> {
+                Some("http://192.168.1.48:17426")
+            }
+            async fn convert_pcm_chunk(
+                &self,
+                npc_id: &str,
+                voice_type: &str,
+                lang: &str,
+                _sample_rate: u32,
+                pcm16_le: &[u8],
+            ) -> domain::DomainResult<Vec<u8>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.cb
+                    .emit(
+                        "voice:rvc_chunk_converted",
+                        serde_json::json!({
+                            "npc_id": npc_id,
+                            "voice_type": voice_type,
+                            "lang": lang,
+                            "passthrough": false,
+                        }),
+                    )
+                    .await;
+                // Transform [0x11, 0x11, 0x11] -> [0x7A, 0x7A, 0x7A] ("enp6" in base64)
+                Ok(vec![0x7Au8; pcm16_le.len()])
+            }
+            async fn convert_wav(
+                &self,
+                _npc_id: &str,
+                _voice_type: &str,
+                _lang: &str,
+                wav_bytes: &[u8],
+            ) -> domain::DomainResult<Vec<u8>> {
+                Ok(wav_bytes.to_vec())
+            }
+        }
+
+        struct CaptureCb(std::sync::Mutex<Vec<String>>);
+        #[async_trait::async_trait]
+        impl domain::DebugCallbackPort for CaptureCb {
+            async fn emit(&self, label: &str, _payload: serde_json::Value) {
+                self.0.lock().unwrap().push(label.to_string());
+            }
+        }
+
+        let wp_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("worlds")
+            .join("skyrim")
+            .join("world_pack.json");
+        let wp_raw = std::fs::read_to_string(&wp_path).unwrap();
+        let wp = Arc::new(serde_json::from_str::<WorldPack>(&wp_raw).unwrap());
+        let kg: Arc<dyn KnowledgeGraphPort> = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone()),
+        );
+        let _ = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let cb = Arc::new(CaptureCb(std::sync::Mutex::new(Vec::new())));
+        let orch = Arc::new(
+            domain::AgentOrchestrator::new(
+                wp.clone(),
+                kg.clone(),
+                Arc::new(domain::GraphDistancePropagator),
+                Arc::new(adapter_llm::MockLlmAdapter),
+                Arc::new(adapter_tts::ProfileStubTtsAdapter),
+                Arc::new(adapter_mcp_world::PortableWorldMcpAdapter::new(
+                    wp.supported_tools.clone(),
+                )),
+            )
+            .with_debug_callback(cb.clone()),
+        );
+        let rvc = Arc::new(MockRvcConverter {
+            cb: cb.clone(),
+            calls: AtomicUsize::new(0),
+        });
+        let npc = wp.npcs[0].clone();
+        let rt = Arc::new(
+            SidecarRuntime::new(wp, kg, orch, cb.clone())
+                .with_streaming_voice(Arc::new(MockStreamingVoice))
+                .with_voice_converter(rvc.clone()),
+        );
+        let mut cmd_rx = rt.subscribe_outbound_commands();
+
+        rt.process_game_event(GameEvent::DialogueStarted {
+            npc_id: npc.id.clone(),
+            npc_name: npc.name.clone(),
+            scene: domain::SceneContext {
+                location_id: npc.current_location.clone(),
+                weather: Some("Clear".into()),
+                game_time_hours: 10.5,
+                player_activity: None,
+                npc_activity: None,
+                nearby_npcs: vec![],
+                nearby_items: vec![],
+            },
+        })
+        .await
+        .unwrap();
+
+        let resp = rt.handle_streaming_voice_turn(&[0u8; 64]).await.unwrap();
+        assert_eq!(resp["ok"], true);
+        assert_eq!(rvc.calls.load(Ordering::SeqCst), 2);
+
+        let mut transformed_chunks = 0usize;
+        while let Ok(env) = cmd_rx.try_recv() {
+            if let domain::GameCommand::NpcAudioStreamChunk { pcm_b64, .. } = env.body {
+                assert_eq!(pcm_b64, "enp6", "SKSE must receive RVC-transformed PCM bytes");
+                transformed_chunks += 1;
+            }
+        }
+        assert_eq!(transformed_chunks, 2);
+
+        let labels = cb.0.lock().unwrap().clone();
+        assert!(labels.contains(&"voice:rvc_pipeline_active".to_string()));
+        assert!(labels.contains(&"voice:rvc_chunk_converted".to_string()));
     }
 }

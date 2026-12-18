@@ -22,6 +22,7 @@ public:
 
     bool IsMicArmed() const { return micArmed_.load(); }
     void ToggleDialogueMic();
+    void StartMicHotkeyWatcher();
     
 private:
     DialogueListener() = default;
@@ -30,7 +31,6 @@ private:
     
     // Общая функция для обработки диалога с NPC
     void HandleDialogueWithNPC(RE::Actor* npc, const std::string& eventType);
-    void StartMicHotkeyWatcher();
 
     std::atomic<bool> inDialogue_{ false };
     std::atomic<bool> micArmed_{ false };

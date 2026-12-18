@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -34,7 +35,13 @@ public:
     /// strictly serialized 1-voice-at-a-time FIFO queue (M35-1 / journal#648).
     /// `priority = true` (1-on-1 player dialogue) drops stale queued ambient chatter so player
     /// dialogue plays immediately next without overlapping voices.
-    bool PlayWavForActor(RE::FormID actorFormId, const std::string& wavPath, bool spatial3d = true, bool priority = false);
+    bool PlayWavForActor(RE::FormID actorFormId, const std::string& wavPath, bool spatial3d = true, bool priority = false, const std::string& subtitleText = {});
+
+    /// M39-3 (journal#723, #726): Live chunked 24kHz 16-bit mono PCM 3D spatial streaming API.
+    /// Starts an XAudio2 streaming voice immediately (preempting stale ambient when `priority=true`).
+    bool BeginStream(const std::string& streamId, RE::FormID actorFormId, uint32_t sampleRate = 24000, bool spatial3d = true, bool priority = true, const std::string& subtitleText = {});
+    bool PushStreamChunk(const std::string& streamId, std::vector<uint8_t> pcmBytes);
+    void EndStream(const std::string& streamId, const std::string& finalSubtitle = {});
 
     /// Stops all active voices and shuts down the XAudio2 worker thread cleanly.
     void Shutdown();
@@ -51,9 +58,26 @@ private:
     struct PlaybackRequest {
         RE::FormID actorFormId = 0;
         std::string wavPath;
+        std::string subtitleText;
         bool spatial3d = true;
         bool priority = false;
         SpatialSnapshot initialSnapshot;
+    };
+
+    struct PendingStream {
+        std::string streamId;
+        RE::FormID actorFormId = 0;
+        uint32_t sampleRate = 24000;
+        std::string subtitleText;
+        bool subtitleShown = false;
+        bool spatial3d = true;
+        bool priority = true;
+        SpatialSnapshot initialSnapshot;
+        std::deque<std::vector<uint8_t>> chunks;
+        bool eof = false;
+        bool started = false;
+        bool loggedFirstChunk = false;
+        size_t chunksSubmitted = 0;
     };
 
     void EnsureWorkerStarted();
@@ -61,6 +85,7 @@ private:
 
     std::mutex queueMutex_;
     std::deque<PlaybackRequest> pendingQueue_;
+    std::deque<std::shared_ptr<PendingStream>> pendingStreams_;
     std::atomic<bool> running_{false};
     std::thread workerThread_;
 };

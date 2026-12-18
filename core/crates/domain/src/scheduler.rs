@@ -459,6 +459,7 @@ mod tests {
         perception.upsert_snapshot(vec![NpcLiveAwareness {
             npc_id: npc.clone(),
             base_form_id: None,
+            voice_type: None,
             npc_name: "Ralof".into(),
             location_id: "whiterun".into(),
             is_interior: false,
@@ -489,6 +490,7 @@ mod tests {
         perception.upsert_snapshot(vec![NpcLiveAwareness {
             npc_id: npc.clone(),
             base_form_id: None,
+            voice_type: None,
             npc_name: "Ralof".into(),
             location_id: "whiterun".into(),
             is_interior: false,

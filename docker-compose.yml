@@ -1,0 +1,146 @@
+# Unified Portable Docker Compose Stack for Skyrim AI Voice Mod Local Audio Nodes (M42-2, journal#772)
+#
+# Launch on NVIDIA CUDA GPU (e.g. Windows/Linux with RTX 4060):
+#   docker compose --profile gpu up -d --build
+#
+# Launch on CPU / Unified-Memory Linux host (e.g. 48GB Linux box over LAN):
+#   docker compose --profile cpu up -d --build
+#
+# Then point Skyrim AI Launcher -> XTTS Server URL / RVC Server URL to:
+#   http://<HOST_IP>:17425  (XTTS-v2)
+#   http://<HOST_IP>:17426  (Streaming RVC v2)
+
+services:
+  xtts-gpu:
+    profiles: ["gpu"]
+    build:
+      context: ./tools/xtts_server
+      dockerfile: Dockerfile
+      args:
+        TORCH_INDEX_URL: https://download.pytorch.org/whl/cu124
+    ports:
+      - "17425:17425"
+    environment:
+      - COQUI_TOS_AGREED=1
+      - XTTS_HOST=0.0.0.0
+      - XTTS_PORT=17425
+      - XTTS_VOICE_REFS_DIR=/app/voice_references
+    volumes:
+      - ./data/voice_references:/app/voice_references:ro
+      - xtts-models:/root/.local/share/tts
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+
+  rvc-gpu:
+    profiles: ["gpu"]
+    build:
+      context: ./tools/rvc_server
+      dockerfile: Dockerfile
+      args:
+        TORCH_INDEX_URL: https://download.pytorch.org/whl/cu124
+    ports:
+      - "17426:17426"
+    environment:
+      - RVC_HOST=0.0.0.0
+      - RVC_PORT=17426
+      - RVC_MODELS_DIR=/app/rvc_models
+      - RVC_F0_METHOD=rmvpe
+    volumes:
+      - ./data/rvc_models:/app/rvc_models:ro
+      - rvc-hubert:/root/.cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+
+  xtts-cpu:
+    profiles: ["cpu"]
+    build:
+      context: ./tools/xtts_server
+      dockerfile: Dockerfile
+      args:
+        TORCH_INDEX_URL: https://download.pytorch.org/whl/cpu
+    ports:
+      - "17425:17425"
+    environment:
+      - COQUI_TOS_AGREED=1
+      - XTTS_HOST=0.0.0.0
+      - XTTS_PORT=17425
+      - XTTS_VOICE_REFS_DIR=/app/voice_references
+    volumes:
+      - ./data/voice_references:/app/voice_references:ro
+      - xtts-models:/root/.local/share/tts
+    restart: unless-stopped
+
+  rvc-cpu:
+    profiles: ["cpu"]
+    build:
+      context: ./tools/rvc_server
+      dockerfile: Dockerfile
+      args:
+        TORCH_INDEX_URL: https://download.pytorch.org/whl/cpu
+    ports:
+      - "17426:17426"
+    environment:
+      - RVC_HOST=0.0.0.0
+      - RVC_PORT=17426
+      - RVC_DEVICE=cpu
+      - RVC_MODELS_DIR=/app/rvc_models
+      - RVC_F0_METHOD=rmvpe
+    volumes:
+      - ./data/rvc_models:/app/rvc_models:ro
+      - rvc-hubert:/root/.cache
+    restart: unless-stopped
+
+  rvc-trainer-gpu:
+    profiles: ["train-gpu"]
+    build:
+      context: ./tools/rvc_trainer
+      dockerfile: Dockerfile
+      args:
+        TORCH_INDEX_URL: https://download.pytorch.org/whl/cu124
+    environment:
+      - RVC_TRAIN_DEVICE=cuda
+      - RVC_DATASETS_DIR=/app/training_datasets
+      - RVC_MODELS_DIR=/app/rvc_models
+    volumes:
+      - ./data/training_datasets:/app/training_datasets:ro
+      - ./data/rvc_models:/app/rvc_models
+      - rvc-hubert:/root/.cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  rvc-trainer-cpu:
+    profiles: ["train-cpu"]
+    build:
+      context: ./tools/rvc_trainer
+      dockerfile: Dockerfile
+      args:
+        TORCH_INDEX_URL: https://download.pytorch.org/whl/cpu
+    environment:
+      - RVC_TRAIN_DEVICE=cpu
+      - RVC_DATASETS_DIR=/app/training_datasets
+      - RVC_MODELS_DIR=/app/rvc_models
+    volumes:
+      - ./data/training_datasets:/app/training_datasets:ro
+      - ./data/rvc_models:/app/rvc_models
+      - rvc-hubert:/root/.cache
+
+volumes:
+  xtts-models:
+  rvc-hubert:

@@ -45,6 +45,7 @@ private:
     void ExecuteNpcSpeakAmbient(const std::string& json);
     void ExecuteTeleportToLocation(const std::string& json);
     void ExecuteMoveNpcToPlayer(const std::string& json);
+    void ExecuteApproachActor(const std::string& json);
     void ExecuteSetGodMode(const std::string& json);
     void ExecuteSetPlayerState(const std::string& json);
     void ExecuteSimulateAttackNpc(const std::string& json);
@@ -63,4 +64,8 @@ private:
     void ExecuteSpawnBranchingNpc(const std::string& json);
     void ExecuteSetUniversalMortality(const std::string& json);
     void ExecuteSetTimescale(const std::string& json);
+    void ExecuteWorldAction(const std::string& json);
+    void ExecuteNpcAudioStreamStart(const std::string& json);
+    void ExecuteNpcAudioStreamChunk(const std::string& json);
+    void ExecuteNpcAudioStreamEnd(const std::string& json);
 };

@@ -1,12 +1,19 @@
 use adapter_dashboard_web::dashboard_router;
 use adapter_kg_sqlite::{SqliteKnowledgeGraph, SqliteSessionAuditLog};
-use adapter_llm::{MockLlmAdapter, OllamaClient, OpenAiCompatibleLlm};
+use adapter_llm::{
+    DEFAULT_REALTIME_MODEL, DEFAULT_REALTIME_URL, MockLlmAdapter, OllamaClient,
+    OpenAiCompatibleLlm, OpenAiRealtimeLlm, OpenAiRealtimeStreamingAdapter,
+};
 use adapter_mcp_world::PortableWorldMcpAdapter;
 use adapter_transport_ws::{
     maybe_debug_router, maybe_harness_llm_router, ws_router, EnvHttpDebugCallback,
     HarnessLlmBridge, LlmEndpointInfo, SidecarRuntime,
 };
-use adapter_tts::{AndroidTtsBridge, CompositeTtsAdapter};
+use adapter_tts::{
+    AndroidTtsBridge, CompositeTtsAdapter, DEFAULT_RVC_SERVER_URL, DEFAULT_XTTS_SERVER_URL,
+    LightweightCpuVoiceTtsAdapter, RvcModelManifest, RvcStreamingVoiceConverter,
+    VoiceReferenceManifest, XttsLocalCloneTtsAdapter,
+};
 use domain::{
     AgentOrchestrator, AuditingKgWrapper, AuditingLlmWrapper, DailyHopPropagator,
     DebugCallbackPort, GraphDistancePropagator, KnowledgeGraphPort, LLMPort, LanguageTracker,
@@ -114,11 +121,75 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!(commit_id = %root, "Initialized Knowledge Graph from WorldPack");
     }
 
-    let (raw_llm, npc_llm_info) = resolve_llm_from_env("", debug_cb.as_ref()).await;
+    let (raw_llm, npc_llm_info) = resolve_llm_from_env("", debug_cb.clone()).await;
     let llm: Arc<dyn LLMPort> = Arc::new(AuditingLlmWrapper::new(
         raw_llm,
         session_audit.clone(),
     ));
+
+    // M37-3 / M39-2: Optional dedicated fast/Realtime LLM (`openai-realtime` buffered OR
+    // `openai-realtime-stream` ultra-low-latency direct PCM streaming).
+    let live_provider_raw = std::env::var("LIVE_LLM_PROVIDER")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty());
+    let has_live_override = ["LIVE_LLM_PROVIDER", "LIVE_LLM_BASE_URL", "LIVE_LLM_MODEL"]
+        .iter()
+        .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()));
+    let mut streaming_voice_opt: Option<Arc<dyn domain::StreamingVoicePort>> = None;
+    let (live_llm_opt, live_llm_info) = if matches!(
+        live_provider_raw.as_deref(),
+        Some("openai-realtime-stream") | Some("realtime-stream")
+    ) {
+        let url = std::env::var("LIVE_LLM_BASE_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_REALTIME_URL.to_string());
+        let chosen_model = std::env::var("LIVE_LLM_MODEL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_REALTIME_MODEL.to_string());
+        let api_key = std::env::var("LIVE_LLM_API_KEY")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| std::env::var("OPENAI_API_KEY").ok().filter(|v| !v.trim().is_empty()))
+            .or_else(|| {
+                std::env::var("LLM_API_KEY")
+                    .ok()
+                    .filter(|v| v.trim().starts_with("sk-"))
+            });
+        tracing::info!(
+            base_url = %url,
+            model = %chosen_model,
+            "Using OpenAiRealtimeStreamingAdapter (zero-STT chunked PCM streaming lane)"
+        );
+        let stream_adapter = Arc::new(
+            OpenAiRealtimeStreamingAdapter::new(url.clone(), chosen_model.clone(), api_key)
+                .with_debug_callback(debug_cb.clone()),
+        );
+        streaming_voice_opt = Some(stream_adapter.clone());
+        let audited: Arc<dyn LLMPort> = Arc::new(AuditingLlmWrapper::new(
+            stream_adapter,
+            session_audit.clone(),
+        ));
+        (
+            Some(audited),
+            LlmEndpointInfo {
+                provider: "openai-realtime-stream".into(),
+                model: chosen_model,
+                base_url: Some(url),
+            },
+        )
+    } else if has_live_override {
+        let (raw_live, info) = resolve_llm_from_env("LIVE_", debug_cb.clone()).await;
+        let audited: Arc<dyn LLMPort> = Arc::new(AuditingLlmWrapper::new(
+            raw_live,
+            session_audit.clone(),
+        ));
+        (Some(audited), info)
+    } else {
+        (None, npc_llm_info.clone())
+    };
 
     // M25-1 (journal#491): Optional independent LLM adapter for ConsequenceDirector
     // (`DIRECTOR_LLM_PROVIDER` / `DIRECTOR_LLM_BASE_URL` / `DIRECTOR_LLM_MODEL`), falling back to NPC LLM.
@@ -126,7 +197,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()));
     let (director_llm_opt, director_llm_info) = if has_director_override {
-        let (raw_dir, info) = resolve_llm_from_env("DIRECTOR_", debug_cb.as_ref()).await;
+        let (raw_dir, info) = resolve_llm_from_env("DIRECTOR_", debug_cb.clone()).await;
         let audited: Arc<dyn LLMPort> = Arc::new(AuditingLlmWrapper::new(
             raw_dir,
             session_audit.clone(),
@@ -138,9 +209,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(
         npc_provider = %npc_llm_info.provider,
         npc_model = %npc_llm_info.model,
+        live_provider = %live_llm_info.provider,
+        live_model = %live_llm_info.model,
         director_provider = %director_llm_info.provider,
         director_model = %director_llm_info.model,
-        "Configured dual-role LLM adapters"
+        "Configured dual-speed & dual-role LLM adapters"
     );
 
     // M21: Shared 3-tier automatic player language tracker (override > auto-detect > Skyrim.ini/OS).
@@ -160,10 +233,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         24,
     ));
     let tts_bridge = Arc::new(AndroidTtsBridge::from_env(debug_cb.clone()));
-    let tts_adapter = Arc::new(CompositeTtsAdapter::from_bridge(
-        tts_bridge.clone(),
-        debug_cb.clone(),
-    ));
+    let tts_engine = std::env::var("TTS_ENGINE")
+        .unwrap_or_else(|_| "cloud_openai".to_string())
+        .trim()
+        .to_ascii_lowercase();
+    let tts_out_dir = std::env::temp_dir().join("skyrim_ai_tts");
+    let tts_adapter: Arc<dyn domain::TTSPort> = match tts_engine.as_str() {
+        "local_xtts_cuda" => {
+            let xtts_url = std::env::var("XTTS_SERVER_URL")
+                .unwrap_or_else(|_| DEFAULT_XTTS_SERVER_URL.to_string());
+            let manifest_path = std::path::PathBuf::from("data/voice_references/manifest.json");
+            let manifest = VoiceReferenceManifest::load(&manifest_path).unwrap_or_default();
+            tracing::info!(
+                xtts_url = %xtts_url,
+                en_refs = manifest.en.len(),
+                ru_refs = manifest.ru.len(),
+                "Using XttsLocalCloneTtsAdapter (RTX CUDA 1-to-1 Skyrim voice cloning)"
+            );
+            Arc::new(
+                XttsLocalCloneTtsAdapter::new(xtts_url, manifest, tts_out_dir)
+                    .with_debug_callback(debug_cb.clone()),
+            )
+        }
+        "local_lightweight_cpu" => {
+            tracing::info!(
+                "Using LightweightCpuVoiceTtsAdapter (zero-VRAM CPU per-VoiceType DSP voices)"
+            );
+            Arc::new(
+                LightweightCpuVoiceTtsAdapter::new(tts_out_dir)
+                    .with_debug_callback(debug_cb.clone()),
+            )
+        }
+        _ => Arc::new(CompositeTtsAdapter::from_bridge(
+            tts_bridge.clone(),
+            debug_cb.clone(),
+        )),
+    };
     let rumor_mode = match std::env::var("RUMOR_PROPAGATION_MODE")
         .unwrap_or_default()
         .trim()
@@ -179,47 +284,75 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     tracing::info!(mode = ?rumor_mode, "Initialized rumor propagator");
 
-    let orchestrator = Arc::new(
-        AgentOrchestrator::new(
-            world_pack.clone(),
-            kg.clone(),
-            propagator,
-            llm.clone(),
-            tts_adapter,
-            mcp,
-        )
-        .with_language_tracker(language_tracker.clone())
-        .with_npc_sessions(npc_sessions)
-        .with_memory_extractor(Arc::new(
-            LlmMemoryExtractor::new(llm)
-                .with_language_tracker(language_tracker)
-                .with_debug_cb(debug_cb.clone()),
-        ))
-        .with_debug_callback(debug_cb.clone()),
-    );
+    let mut orch_builder = AgentOrchestrator::new(
+        world_pack.clone(),
+        kg.clone(),
+        propagator,
+        llm.clone(),
+        tts_adapter,
+        mcp,
+    )
+    .with_language_tracker(language_tracker.clone())
+    .with_npc_sessions(npc_sessions)
+    .with_memory_extractor(Arc::new(
+        LlmMemoryExtractor::new(llm)
+            .with_language_tracker(language_tracker)
+            .with_debug_cb(debug_cb.clone()),
+    ))
+    .with_debug_callback(debug_cb.clone());
+    if let Some(live_llm) = live_llm_opt {
+        orch_builder = orch_builder.with_live_llm(live_llm);
+    }
+    let orchestrator = Arc::new(orch_builder);
 
-    let runtime = Arc::new(
-        SidecarRuntime::new_with_audit_and_director_llm(
-            world_pack,
-            kg,
-            orchestrator,
-            debug_cb.clone(),
-            session_audit.clone(),
-            director_llm_opt,
-        )
-        .with_tts_bridge(tts_bridge)
-        .with_kg_activity_bus(kg_activity_bus)
-        .with_rumor_propagation_mode(rumor_mode),
-    );
+    let mut runtime_builder = SidecarRuntime::new_with_audit_and_director_llm(
+        world_pack,
+        kg,
+        orchestrator,
+        debug_cb.clone(),
+        session_audit.clone(),
+        director_llm_opt,
+    )
+    .with_tts_bridge(tts_bridge)
+    .with_kg_activity_bus(kg_activity_bus)
+    .with_rumor_propagation_mode(rumor_mode);
+    if let Some(sv) = streaming_voice_opt {
+        runtime_builder = runtime_builder.with_streaming_voice(sv);
+    }
+    let rvc_enabled = std::env::var("RVC_ENABLED")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false);
+    if rvc_enabled {
+        let rvc_url = std::env::var("RVC_SERVER_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_RVC_SERVER_URL.to_string());
+        let rvc_manifest_path = std::path::PathBuf::from("data/rvc_models/manifest.json");
+        let rvc_manifest = RvcModelManifest::load(&rvc_manifest_path)
+            .unwrap_or_else(|_| RvcModelManifest::scan_directory(std::path::Path::new("data/rvc_models")));
+        tracing::info!(
+            rvc_url = %rvc_url,
+            en_models = rvc_manifest.en.len(),
+            ru_models = rvc_manifest.ru.len(),
+            "Enabling RvcStreamingVoiceConverter (optional Streaming RVC Voice-to-Voice)"
+        );
+        let rvc = Arc::new(
+            RvcStreamingVoiceConverter::new(rvc_url, rvc_manifest)
+                .with_debug_callback(debug_cb.clone()),
+        );
+        runtime_builder = runtime_builder.with_voice_converter(rvc);
+    }
+    let runtime = Arc::new(runtime_builder);
     runtime
         .set_llm_info(npc_llm_info, director_llm_info)
         .await;
+    runtime.set_live_llm_info(live_llm_info).await;
     // M11-2: Start Save-Load-Gated AI Life Loop (strictly dormant until SessionLoad / SessionNewGame).
     runtime.spawn_ai_life_loop();
-    // M24-3 (#459): Initialize live sidecar with Extreme preset (5s world tick, 40s courier cooldown);
-    // user can switch to Normal (300s / 5-min courier cooldown) anytime from Android app or /api/sim/cadence.
+    // Default live sidecar cadence to Normal (5-min courier cooldown) instead of Extreme (40s spam);
+    // user can switch to Extreme / Fast / Normal anytime from Android app or /api/sim/cadence.
     runtime.update_sim_cadence(adapter_transport_ws::SimCadenceUpdateRequest {
-        preset: Some(adapter_transport_ws::SimCadencePreset::Extreme),
+        preset: Some(adapter_transport_ws::SimCadencePreset::Normal),
         world_tick_interval_secs: None,
         courier_cooldown_secs: None,
         director_cooldown_secs: None,
@@ -270,10 +403,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Resolves an `LLMPort` + `LlmEndpointInfo` from environment variables with optional `prefix`
-/// (`""` for NPCs & Memory Scribe, `"DIRECTOR_"` for `ConsequenceDirector`, M25-1 / journal#491).
+/// (`""` for background NPCs & Memory Scribe, `"LIVE_"` for fast/Realtime live & crowd dialogues,
+/// `"DIRECTOR_"` for `ConsequenceDirector`, M25-1 / M37-3).
 async fn resolve_llm_from_env(
     prefix: &str,
-    debug_cb: &dyn DebugCallbackPort,
+    debug_cb: Arc<dyn DebugCallbackPort>,
 ) -> (Arc<dyn LLMPort>, LlmEndpointInfo) {
     let provider_var = format!("{prefix}LLM_PROVIDER");
     let base_url_var = format!("{prefix}LLM_BASE_URL");
@@ -311,7 +445,7 @@ async fn resolve_llm_from_env(
                 .unwrap_or_else(|| "http://127.0.0.1:11434".into());
             let chosen_model = model.unwrap_or_else(|| "qwen2.5:7b".into());
             let oc = OllamaClient::new(&ollama_host);
-            let _ = oc.health_check(Some(debug_cb)).await;
+            let _ = oc.health_check(Some(debug_cb.as_ref())).await;
             let v1_url = oc.openai_base_url();
             tracing::info!(prefix, base_url = %v1_url, model = %chosen_model, "Using local Ollama LLM adapter");
             (
@@ -320,6 +454,22 @@ async fn resolve_llm_from_env(
                     provider: "ollama".into(),
                     model: chosen_model,
                     base_url: Some(v1_url),
+                },
+            )
+        }
+        Some("openai-realtime") | Some("realtime") => {
+            let url = base_url.unwrap_or_else(|| DEFAULT_REALTIME_URL.to_string());
+            let chosen_model = model.unwrap_or_else(|| DEFAULT_REALTIME_MODEL.to_string());
+            tracing::info!(prefix, base_url = %url, model = %chosen_model, "Using OpenAiRealtimeLlm WebSocket adapter");
+            (
+                Arc::new(
+                    OpenAiRealtimeLlm::new(url.clone(), chosen_model.clone(), api_key)
+                        .with_debug_callback(debug_cb),
+                ),
+                LlmEndpointInfo {
+                    provider: "openai-realtime".into(),
+                    model: chosen_model,
+                    base_url: Some(url),
                 },
             )
         }
@@ -357,7 +507,7 @@ async fn resolve_llm_from_env(
                 };
                 if inferred_provider == "ollama" {
                     let oc = OllamaClient::new(&url);
-                    let _ = oc.health_check(Some(debug_cb)).await;
+                    let _ = oc.health_check(Some(debug_cb.as_ref())).await;
                 }
                 tracing::info!(prefix, base_url = %url, model = %chosen_model, "Using OpenAiCompatibleLlm adapter");
                 let llm_inst = if inferred_provider == "ollama" {

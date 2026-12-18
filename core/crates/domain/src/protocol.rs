@@ -446,6 +446,18 @@ pub enum GameCommand {
         #[serde(default = "default_move_distance")]
         distance_meters: f32,
     },
+    /// M50-4 (journal#891, #892, #893): Game-agnostic behavioral primitive command asking the
+    /// game adapter to physically walk `npc_id` along navmesh toward `target_actor_id`, turn
+    /// them to face each other, and emit `CommandAck("approach_actor", true, ...)` upon arrival.
+    ApproachActor {
+        request_id: String,
+        npc_id: EntityId,
+        target_actor_id: EntityId,
+        #[serde(default = "default_approach_walk_speed")]
+        walk_speed: f32,
+        #[serde(default = "default_approach_stop_distance")]
+        stop_distance_m: f32,
+    },
     /// Autonomous Dev Router: toggles player God Mode (`tgm`) for safe live E2E combat testing (M14-1, journal#300).
     SetGodMode {
         request_id: String,
@@ -617,6 +629,27 @@ pub enum GameCommand {
         request_id: String,
         enabled: bool,
     },
+    /// M39-2 (journal#723, #725): Starts a live chunked 24kHz PCM 3D spatial audio stream for an NPC.
+    NpcAudioStreamStart {
+        stream_id: String,
+        npc_id: EntityId,
+        npc_name: String,
+        sample_rate: u32,
+        #[serde(default)]
+        priority: bool,
+    },
+    /// M39-2 (journal#723, #725): Delivers one live base64-encoded 24kHz 16-bit mono PCM audio chunk.
+    NpcAudioStreamChunk {
+        stream_id: String,
+        pcm_b64: String,
+    },
+    /// M39-2 (journal#723, #725): Signals end-of-stream and final spoken transcript for an active audio stream.
+    NpcAudioStreamEnd {
+        stream_id: String,
+        npc_id: EntityId,
+        npc_name: String,
+        transcript: String,
+    },
 }
 
 fn default_out_of_sight_distance() -> f32 {
@@ -645,6 +678,14 @@ fn default_banter_cooldown() -> u64 {
 
 fn default_move_distance() -> f32 {
     3.0
+}
+
+fn default_approach_walk_speed() -> f32 {
+    0.75
+}
+
+fn default_approach_stop_distance() -> f32 {
+    2.5
 }
 
 fn default_spatial_3d() -> bool {
@@ -717,6 +758,29 @@ mod tests {
                 is_completed: true,
                 ..
             } if quest_name.as_deref() == Some("Amren's Family Sword") && quest_type.as_deref() == Some("SideQuest")
+        ));
+    }
+
+    #[test]
+    fn approach_actor_roundtrip() {
+        let cmd = GameCommand::ApproachActor {
+            request_id: "req_approach_1".into(),
+            npc_id: "0x000D16DD".into(),
+            target_actor_id: "0x0001A677".into(),
+            walk_speed: 0.75,
+            stop_distance_m: 2.5,
+        };
+        let encoded = serde_json::to_string(&cmd).expect("serialize approach_actor");
+        assert!(encoded.contains("\"type\":\"approach_actor\""));
+        let decoded: GameCommand = serde_json::from_str(&encoded).expect("deserialize approach_actor");
+        assert!(matches!(
+            decoded,
+            GameCommand::ApproachActor {
+                ref request_id,
+                ref npc_id,
+                ref target_actor_id,
+                ..
+            } if request_id == "req_approach_1" && npc_id == "0x000D16DD" && target_actor_id == "0x0001A677"
         ));
     }
 }

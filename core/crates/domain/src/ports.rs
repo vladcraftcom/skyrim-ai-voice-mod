@@ -275,6 +275,44 @@ pub trait LLMPort: Send + Sync {
     fn set_model(&self, model: String) -> DomainResult<String> {
         Ok(model)
     }
+
+    /// Returns and consumes the native WAV audio file `(path, duration_ms)` streamed directly
+    /// from a live speech-to-speech model (e.g. OpenAI Realtime `response.output_audio.delta`),
+    /// allowing `AgentOrchestrator` to route it straight to 3D spatial playback with zero extra TTS call.
+    fn take_last_native_audio(&self, _npc_id: &str) -> Option<(String, u64)> {
+        None
+    }
+}
+
+/// Result metadata returned when a live streaming speech-to-speech turn completes (`M39-2`, journal#723).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StreamingVoiceTurnOutcome {
+    pub user_transcript: String,
+    pub reply_text: String,
+    #[serde(default)]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(default)]
+    pub usage: Option<LlmUsage>,
+    pub chunks_sent: usize,
+    pub total_pcm_bytes: usize,
+    pub ttfa_ms: Option<u64>,
+    pub total_ms: u64,
+}
+
+/// Outbound Hexagonal Port for ultra-low-latency streaming voice-to-voice adapters
+/// (`LIVE_LLM_PROVIDER=openai-realtime-stream`, M39-2 / journal#723).
+/// Accepts raw player audio (WAV or PCM16) and invokes `on_chunk(base64_24khz_pcm)` immediately
+/// as each audio delta arrives from the model.
+#[async_trait]
+pub trait StreamingVoicePort: Send + Sync {
+    async fn stream_audio_turn(
+        &self,
+        request: LlmRequest,
+        wav_or_pcm: &[u8],
+        on_chunk: std::sync::Arc<dyn Fn(String) + Send + Sync>,
+    ) -> DomainResult<StreamingVoiceTurnOutcome>;
+
+    fn active_model(&self) -> String;
 }
 
 /// Outbound Port: Text-to-speech + NPC voice-profile resolution.
@@ -282,6 +320,69 @@ pub trait LLMPort: Send + Sync {
 pub trait TTSPort: Send + Sync {
     fn resolve_voice_profile(&self, npc: &NpcProfile) -> VoiceProfile;
     async fn synthesize(&self, text: &str, profile: &VoiceProfile) -> DomainResult<TtsResult>;
+}
+
+/// Outbound Hexagonal Port (Optional): Real-time Voice-to-Voice conversion (e.g. Streaming RVC
+/// using pre-trained Skyrim EN/RU `.pth`/`.index` models, M42-1 / journal#771).
+/// Sits cleanly between any audio source (`OpenAI Realtime` 24kHz PCM stream or `TTSPort` WAV)
+/// and SKSE 3D audio playback. Defaults to [`NoopVoiceConverter`] for zero overhead when disabled.
+#[async_trait]
+pub trait VoiceConverterPort: Send + Sync {
+    fn is_enabled(&self) -> bool {
+        true
+    }
+
+    fn endpoint_url(&self) -> Option<&str> {
+        None
+    }
+
+    async fn convert_pcm_chunk(
+        &self,
+        npc_id: &str,
+        voice_type: &str,
+        lang: &str,
+        sample_rate: u32,
+        pcm16_le: &[u8],
+    ) -> DomainResult<Vec<u8>>;
+
+    async fn convert_wav(
+        &self,
+        npc_id: &str,
+        voice_type: &str,
+        lang: &str,
+        wav_bytes: &[u8],
+    ) -> DomainResult<Vec<u8>>;
+}
+
+/// Default zero-overhead passthrough implementation of [`VoiceConverterPort`].
+pub struct NoopVoiceConverter;
+
+#[async_trait]
+impl VoiceConverterPort for NoopVoiceConverter {
+    fn is_enabled(&self) -> bool {
+        false
+    }
+
+    async fn convert_pcm_chunk(
+        &self,
+        _npc_id: &str,
+        _voice_type: &str,
+        _lang: &str,
+        _sample_rate: u32,
+        pcm16_le: &[u8],
+    ) -> DomainResult<Vec<u8>> {
+        Ok(pcm16_le.to_vec())
+    }
+
+    async fn convert_wav(
+        &self,
+        _npc_id: &str,
+        _voice_type: &str,
+        _lang: &str,
+        wav_bytes: &[u8],
+    ) -> DomainResult<Vec<u8>> {
+        Ok(wav_bytes.to_vec())
+    }
 }
 
 /// Outbound Port: Lip-sync / jaw animation data generator.

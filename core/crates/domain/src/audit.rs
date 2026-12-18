@@ -372,6 +372,10 @@ impl LLMPort for AuditingLlmWrapper {
     fn set_model(&self, model: String) -> DomainResult<String> {
         self.inner.set_model(model)
     }
+
+    fn take_last_native_audio(&self, npc_id: &str) -> Option<(String, u64)> {
+        self.inner.take_last_native_audio(npc_id)
+    }
 }
 
 /// Decorator over any `KnowledgeGraphPort` that records every `init_from_world_pack` and

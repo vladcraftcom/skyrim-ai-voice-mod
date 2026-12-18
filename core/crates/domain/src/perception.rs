@@ -44,6 +44,10 @@ pub struct NpcLiveAwareness {
     /// Enables exact canonical lore lookup against `world_pack.json` (M26-1, journal#526).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_form_id: Option<EntityId>,
+    /// M41-2 (journal#570, #758): Authentic Skyrim `BGSVoiceType` EditorID (e.g. `"MaleNord"`,
+    /// `"MaleGuard"`, `"FemaleCommander"`, `"MaleUniqueBalgruuf"`) for 1-to-1 voice cloning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_type: Option<String>,
     pub npc_name: String,
     pub location_id: EntityId,
     #[serde(default)]

@@ -475,23 +475,14 @@ impl SkyrimGameStreamAdapter {
                 } else {
                     None
                 };
+                // M38-3 (journal#701, #704, #652): Do NOT eagerly push BindNativeQuestSlot when
+                // dispatching a courier note — quests must NEVER appear out of thin air before the
+                // player receives and opens the letter! Opening the letter (`BookOpened`) binds or
+                // advances the native Skyrim quest slot cleanly (M35-4).
                 if let Some(slot_index) = auto_bound_slot {
-                    let bind_cmd = GameCommand::BindNativeQuestSlot {
-                        request_id: format!(
-                            "req_qauto_{}",
-                            &Uuid::new_v4().simple().to_string()[..8]
-                        ),
-                        quest_id: quest_id.clone(),
-                        slot_index,
-                        title: norm_title.text.clone(),
-                        summary: norm_body.text.clone(),
-                        objective_text: norm_body.text.clone(),
-                        target_location_id: target_location_id.clone(),
-                    };
-                    self.push_cmd(bind_cmd, game_time_hours).await;
                     self.debug_cb
                         .emit(
-                            "quest:native_auto_registered",
+                            "quest:deferred_until_letter_read",
                             serde_json::json!({
                                 "quest_id": quest_id,
                                 "arc_id": arc_key,

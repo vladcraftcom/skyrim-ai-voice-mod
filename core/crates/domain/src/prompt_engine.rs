@@ -76,6 +76,17 @@ impl Default for PromptTemplateEngine {
     }
 }
 
+/// Canonical anti-fourth-wall, anti-AI-slop, and natural-epistemic-reaction rules
+/// shared across all dialogue lanes (M50-2, journal#884, journal#885, journal#887, journal#890).
+pub const ANTI_FOURTH_WALL_AND_NATURAL_SPEECH_DIRECTIVE: &str = "\
+IMMERSION & HUMAN SPEECH RULES (STRICT):
+1. ZERO FOURTH-WALL / ZERO TOOL NARRATION: NEVER speak aloud about tool calls, function names, relationship score changes ('ухудшить отношения', 'увеличить недоверие', 'понизить репутацию', 'adjust_relationship'), memory writes, knowledge-graph checks, or game mechanics. Execute tools silently; spoken words must be 100% raw in-world speech.
+2. ZERO AI-SLOP PATTERNS: Never sound like a polite chatbot, therapist, HR clerk, or tour guide.
+   - Do NOT end every reply with a mandatory follow-up question ('Считаешь, это разумно?', 'Что думаешь?', 'Что ты намерен предпринять дальше?'). Statements, scoffs, warnings, and reactions stand naturally on their own.
+   - Ban corporate/therapist filler ('давай разберёмся по порядку', 'удостовериться в достоверности', 'как ты собираешься исправить своё отношение?', 'это тяжёлый вопрос', 'могу я чем-то помочь?').
+   - Keep replies punchy, grounded, and human (1-3 spoken sentences unless truly telling a tale).
+3. NATURAL REACTION TO PLAYER NEWS: Your epistemic boundary only stops you from magically knowing unseen distant events on your own. When the player directly tells you surprising or personal news (e.g., 'the Jarl fired you'), NEVER robotically parrot 'это слухи, проверяй информацию' in a loop — react like a real person (shock, anger, worry, dry skepticism, or deciding to go check with the person involved).";
+
 /// Standard default Global template blocks matching our existing lore + strict ACL system prompt.
 pub fn default_global_blocks() -> Vec<PromptTemplateBlock> {
     vec![
@@ -101,7 +112,7 @@ pub fn default_global_blocks() -> Vec<PromptTemplateBlock> {
             scope: PromptOverrideScope::Global,
             enabled: true,
             priority: 30,
-            template: "Base Lore: {{lore}}{{backstory_line}}".into(),
+            template: "Base Lore: {{lore}}{{backstory_line}}\n{{persona_block}}".into(),
         },
         PromptTemplateBlock {
             id: "global_speech_style".into(),
@@ -125,7 +136,7 @@ pub fn default_global_blocks() -> Vec<PromptTemplateBlock> {
             scope: PromptOverrideScope::Global,
             enabled: true,
             priority: 50,
-            template: "Your known world facts (STRICT ACL — do not mention anything outside this list; items marked [FACT] you witnessed directly, while items marked [RUMOR] are unverified hearsay you should voice as rumors like 'word is...' / 'ходят слухи...'):\n{{known_facts}}".into(),
+            template: "Your known recent events & news (EPISTEMIC BOUNDARY — never claim you already witnessed distant-city events or secret crimes missing from this list; items marked [FACT] you witnessed directly, items marked [RUMOR] are hearsay. IMPORTANT: this boundary only prevents mind-reading unseen world news — when the player directly tells you new or shocking personal claims, react naturally like a human with emotion, skepticism, or curiosity instead of robotically dismissing them as 'unverified rumors'):\n{{known_facts}}".into(),
         },
         PromptTemplateBlock {
             id: "global_live_perception".into(),
@@ -141,7 +152,7 @@ pub fn default_global_blocks() -> Vec<PromptTemplateBlock> {
             scope: PromptOverrideScope::Global,
             enabled: true,
             priority: 90,
-            template: "Directives: {{directives}}".into(),
+            template: "Directives: {{directives}}\n\n{{immersion_rules}}".into(),
         },
     ]
 }
@@ -272,6 +283,8 @@ impl PromptTemplateEngine {
             .collect::<Vec<_>>()
             .join("\n");
 
+        let resolved_persona = crate::personas::resolve_npc_persona(npc);
+        let persona_block = resolved_persona.card.format_for_prompt();
         let backstory_line = if npc.backstory.trim().is_empty() {
             String::new()
         } else {
@@ -334,6 +347,15 @@ impl PromptTemplateEngine {
             text = text.replace("{{live_perception}}", &live_line);
             text = text.replace("{{worldview}}", &worldview_text);
             text = text.replace("{{worldview_line}}", &worldview_line);
+            text = text.replace("{{persona_block}}", &persona_block);
+            text = text.replace(
+                "{{immersion_rules}}",
+                &format!(
+                    "{}\n\n{}",
+                    ANTI_FOURTH_WALL_AND_NATURAL_SPEECH_DIRECTIVE,
+                    crate::behavior_protocols::COGNITIVE_CLAIM_VERIFICATION_PROTOCOL_DIRECTIVE
+                ),
+            );
             let trimmed = text.trim().to_string();
             if !trimmed.is_empty() {
                 rendered_blocks.push(RenderedBlock {

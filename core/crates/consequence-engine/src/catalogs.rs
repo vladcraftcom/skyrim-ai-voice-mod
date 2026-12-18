@@ -35,11 +35,95 @@ pub struct ConsequenceCatalog {
 }
 
 /// Returns the default `ConsequenceCatalog` for `game_id` (`"stalker2"` or `"skyrim"`).
+/// Respects `SKYRIM_AI_LANGUAGE` so Russian sessions never fall back to English contract templates.
 pub fn catalog_for_game(game_id: &str) -> ConsequenceCatalog {
     if game_id.eq_ignore_ascii_case("stalker2") {
         stalker2_director_catalog()
+    } else if std::env::var("SKYRIM_AI_LANGUAGE")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase().starts_with("ru"))
+        .unwrap_or(false)
+    {
+        skyrim_director_catalog_ru()
     } else {
         skyrim_director_catalog()
+    }
+}
+
+/// Russian-localized Skyrim consequence catalog (active when `SKYRIM_AI_LANGUAGE=ru`).
+pub fn skyrim_director_catalog_ru() -> ConsequenceCatalog {
+    ConsequenceCatalog {
+        game_id: "skyrim".into(),
+        templates: vec![
+            ConsequenceTemplate {
+                id: "legendary_blade_forged".into(),
+                trigger_event_kinds: vec![
+                    "legendary_forging".into(),
+                    "masterwork_forged".into(),
+                    "guild_trade".into(),
+                    "market_boom".into(),
+                ],
+                trigger_categories: vec!["craft".into(), "economy".into()],
+                aftermath_summary_template: "{actor} выковал мастерский клинок «{item}» в {location}; слух о нём уже привлёк тайных коллекционеров.".into(),
+                local_memory_template: "{actor} гордится созданным клинком «{item}» в {location} и пристально его стережёт.".into(),
+                contract_sender_template: "Тайный коллекционер".into(),
+                contract_title_template: "Контракт: добыть «{item}»".into(),
+                contract_body_template: "{player}! Дошли вести, что {actor} в {location} выковал редкий клинок «{item}». Добудьте его любым способом — награда {reward} септимов.".into(),
+                reward_currency: 650,
+                item_base_archetype_id: "0x0009F25D".into(),
+                item_custom_name_template: "Клинок «Морозный Укус» ({actor})".into(),
+                item_lore_template: "Мастерский клинок, закалённый в {location} руками {actor}.".into(),
+                item_power_multiplier: 1.65,
+                item_value_bonus: 450,
+                agent_reaction_template: "Обсудить редкий клинок «{item}», выкованный в {location}, и остерегаться воров.".into(),
+            },
+            ConsequenceTemplate {
+                id: "stolen_heirloom_bounty".into(),
+                trigger_event_kinds: vec![
+                    "treasury_heist".into(),
+                    "theft_scandal".into(),
+                    "mysterious_murder".into(),
+                    "tavern_brawl".into(),
+                    "honor_duel".into(),
+                ],
+                trigger_categories: vec!["crime".into(), "social".into()],
+                aftermath_summary_template: "После беспорядков в {location} пропала реликвия «{item}», принадлежащая {actor}; объявлена награда за возврат.".into(),
+                local_memory_template: "{actor} в ярости из-за событий в {location} и требует вернуть «{item}».".into(),
+                contract_sender_template: "{actor} ({location})".into(),
+                contract_title_template: "Срочно: вернуть «{item}»".into(),
+                contract_body_template: "{player}! В {location} требуются умелые руки. Семейная реликвия «{item}» под угрозой после недавних беспорядков. За возврат — {reward} септимов.".into(),
+                reward_currency: 400,
+                item_base_archetype_id: "0x0001397E".into(),
+                item_custom_name_template: "Серебряный кортик ({actor})".into(),
+                item_lore_template: "Изящный семейный кортик, связанный с {actor} из {location}.".into(),
+                item_power_multiplier: 1.45,
+                item_value_bonus: 280,
+                agent_reaction_template: "С тревогой и подозрением обсудить пропажу «{item}» в {location}.".into(),
+            },
+            ConsequenceTemplate {
+                id: "ancient_relic_unearthed".into(),
+                trigger_event_kinds: vec![
+                    "arcane_breakthrough".into(),
+                    "dark_resurrection".into(),
+                    "dragon_sighting".into(),
+                    "caravan_ambush".into(),
+                    "local_uprising".into(),
+                ],
+                trigger_categories: vec!["arcane".into(), "threat".into(), "politics".into()],
+                aftermath_summary_template: "Близ {location} обнаружена древняя реликвия «{item}», привлёкшая внимание {actor} и охотников за сокровищами.".into(),
+                local_memory_template: "{actor} стал свидетелем находки «{item}» близ {location}.".into(),
+                contract_sender_template: "Исследователь древностей".into(),
+                contract_title_template: "Объявление экспедиции: {item}".into(),
+                contract_body_template: "{player}! Из {location} сообщают, что {actor} обнаружил «{item}». Осмотрите находку раньше соперников — награда {reward} септимов.".into(),
+                reward_currency: 800,
+                item_base_archetype_id: "0x00013991".into(),
+                item_custom_name_template: "Реликвия {location}".into(),
+                item_lore_template: "Древний позолоченный клинок, найденный близ {location}.".into(),
+                item_power_multiplier: 1.75,
+                item_value_bonus: 600,
+                agent_reaction_template: "Осторожно обсудить древнюю реликвию «{item}», найденную близ {location}.".into(),
+            },
+        ],
     }
 }
 
@@ -121,6 +205,55 @@ pub fn skyrim_director_catalog() -> ConsequenceCatalog {
             },
         ],
     }
+}
+
+/// M40-3 (fixes journal#732): Deterministic 12-item Skyrim artifact/weapon/relic pool so
+/// fallback contracts across different cities and arcs never repeat the same item name.
+/// Returns `(item_name_template, verified_skyrim_base_form_id, item_lore_template)`.
+pub fn pick_diverse_item_spec(
+    template_id: &str,
+    seed_key: &str,
+    is_ru: bool,
+) -> (&'static str, &'static str, &'static str) {
+    // Simple deterministic FNV-1a hash over template_id + seed_key
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in template_id.bytes().chain(b"|".iter().copied()).chain(seed_key.bytes()) {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+
+    const RU_POOL: &[(&str, &str, &str)] = &[
+        ("Клинок «Северный Ветер» ({actor})", "0x0009F25D", "Закалённый в {location} клинок работы {actor}, овеянный слухами."),
+        ("Секира «Гнев Ярла» ({location})", "0x00013983", "Тяжёлая боевая секира с рунами, выкованная в {location}."),
+        ("Серебряный кортик ({actor})", "0x0001397E", "Изящный семейный кортик, принадлежащий {actor} из {location}."),
+        ("Двемерская печать {location}", "0x00013991", "Древний двемерский артефакт, найденный близ {location}."),
+        ("Амулет Соловьиной Тени", "0x000878BB", "Редкий серебряный амулет с тонкой гравировкой из {location}."),
+        ("Гримуар Забытых Рун", "0x00013991", "Древняя рукопись с тайными формулами, всплывшая в {location}."),
+        ("Перстень Дома {location}", "0x000877D5", "Фамильный перстень-печатка, исчезнувший после событий в {location}."),
+        ("Рунический щит Стража", "0x00013955", "Укреплённый щит с защитными знаками, связанный с {actor}."),
+        ("Клинок «Закат Совнгарда»", "0x00013989", "Боевой меч с золотой насечкой, за которым охотятся коллекционеры."),
+        ("Серебряный кинжал Луны", "0x0001397E", "Тонкий ритуальный кинжал, обнаруженный недалеко от {location}."),
+        ("Реликвия Древних Нордов ({location})", "0x00013991", "Позолоченный древний клинок, поднятый из кургана близ {location}."),
+        ("Стеклянный фиал Алхимика", "0x0003EAE3", "Редкий алхимический сосуд, пропавший у {actor} в {location}."),
+    ];
+
+    const EN_POOL: &[(&str, &str, &str)] = &[
+        ("Blade of the North Wind ({actor})", "0x0009F25D", "A masterwork blade quenched in {location} by {actor}."),
+        ("Jarl's Wrath Battleaxe ({location})", "0x00013983", "A runed battleaxe forged in {location}."),
+        ("{actor}'s Silver-Etched Dirk", "0x0001397E", "A finely balanced family dirk tied to {actor} of {location}."),
+        ("Dwarven Seal of {location}", "0x00013991", "An ancient dwarven artifact unearthed near {location}."),
+        ("Amulet of the Pale Moon", "0x000878BB", "A rare engraved silver amulet surfaced in {location}."),
+        ("Tome of Forgotten Runes", "0x00013991", "An arcane manuscript uncovered near {location}."),
+        ("Signet Ring of {location}", "0x000877D5", "A noble signet ring missing after trouble in {location}."),
+        ("Runic Warden's Shield", "0x00013955", "A warded shield linked to {actor} in {location}."),
+        ("Sovngarde Dusk Greatsword", "0x00013989", "A gilded greatsword sought by rival collectors."),
+        ("Moon-Silver Ritual Dagger", "0x0001397E", "A ceremonial dagger discovered outside {location}."),
+        ("Ancient Nord Relic of {location}", "0x00013991", "An ancient relic raised from a barrow near {location}."),
+        ("Alchemist's Crystal Phial", "0x0003EAE3", "A rare alchemical phial gone missing from {actor} in {location}."),
+    ];
+
+    let pool = if is_ru { RU_POOL } else { EN_POOL };
+    pool[(hash as usize) % pool.len()]
 }
 
 /// S.T.A.L.K.E.R. 2 Zone consequence catalog — zero Skyrim terms.

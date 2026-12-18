@@ -442,6 +442,12 @@ pub struct SidecarRuntime {
     last_rumor_cron_day: AtomicI64,
     /// M35-4 (journal#652, #659): Arc key -> (slot_index, current_stage, quest_id, last_opened_title) for native Skyrim quests bound on reading courier letters.
     courier_quest_slots: Mutex<std::collections::HashMap<String, (u32, u32, String, String)>>,
+    /// M37-3 (journal#687): Optional Live Realtime LLM endpoint metadata.
+    live_llm_info: Mutex<Option<LlmEndpointInfo>>,
+    /// M39-2 (journal#723): Optional ultra-low-latency streaming voice adapter.
+    streaming_voice: Option<Arc<dyn domain::StreamingVoicePort>>,
+    /// M42-3 (journal#771, #778): Optional real-time Voice-to-Voice RVC converter (Noop by default).
+    voice_converter: Arc<dyn domain::VoiceConverterPort>,
 }
 
 /// Summary of one daily in-game rumor cron execution (M32-2 / journal#625).
@@ -651,6 +657,62 @@ pub struct ActiveDialogueSession {
     pub messages: Vec<ChatBubble>,
 }
 
+fn b64_encode_pcm(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn b64_decode_pcm(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for chunk in clean.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Active LLM endpoint metadata exposed by `/api/dev/status` for the Desktop Launcher & Dashboard (M25-1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LlmEndpointInfo {
@@ -824,7 +886,286 @@ impl SidecarRuntime {
             rumor_propagation_mode,
             last_rumor_cron_day: AtomicI64::new(-1),
             courier_quest_slots: Mutex::new(std::collections::HashMap::new()),
+            live_llm_info: Mutex::new(None),
+            streaming_voice: None,
+            voice_converter: Arc::new(domain::NoopVoiceConverter),
         }
+    }
+
+    pub fn with_streaming_voice(mut self, adapter: Arc<dyn domain::StreamingVoicePort>) -> Self {
+        self.streaming_voice = Some(adapter);
+        self
+    }
+
+    pub fn with_voice_converter(mut self, converter: Arc<dyn domain::VoiceConverterPort>) -> Self {
+        self.voice_converter = converter;
+        self
+    }
+
+    pub fn voice_converter_enabled(&self) -> bool {
+        self.voice_converter.is_enabled()
+    }
+
+    pub fn has_streaming_voice(&self) -> bool {
+        self.streaming_voice.is_some()
+    }
+
+    pub async fn set_live_llm_info(&self, info: LlmEndpointInfo) {
+        if let Ok(mut g) = self.live_llm_info.lock() {
+            *g = Some(info);
+        }
+    }
+
+    pub fn live_llm_info(&self) -> LlmEndpointInfo {
+        self.live_llm_info
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| self.llm_info().0)
+    }
+
+    pub async fn handle_streaming_voice_turn(
+        &self,
+        wav_bytes: &[u8],
+    ) -> DomainResult<serde_json::Value> {
+        let Some(streaming) = self.streaming_voice.clone() else {
+            return Err(domain::DomainError::LlmError(
+                "streaming_voice adapter not configured".into(),
+            ));
+        };
+
+        let started = std::time::Instant::now();
+        let gt = self.current_game_time();
+        let head = self.ensure_head(gt).await?;
+
+        let active_session = self.validated_active_dialogue().await;
+        let (route, target_npc_id, _target_npc_name, location_id) = if let Some(sess) = active_session
+        {
+            (
+                "dialogue_1on1_stream",
+                sess.npc_id,
+                sess.npc_name,
+                sess.location_id,
+            )
+        } else {
+            let circle = self.select_economy_circle();
+            let first = circle.into_iter().next().ok_or_else(|| {
+                domain::DomainError::EntityNotFound("no_nearby_living_npc_for_stream".into())
+            })?;
+            (
+                "public_crowd_stream",
+                first.npc_id,
+                first.npc_name,
+                first.location_id,
+            )
+        };
+
+        let scene = domain::SceneContext {
+            location_id: location_id.clone(),
+            weather: Some("Clear".into()),
+            game_time_hours: gt,
+            player_activity: if route == "public_crowd_stream" {
+                Some("speaking to nearby crowd".into())
+            } else {
+                None
+            },
+            npc_activity: None,
+            nearby_npcs: vec![],
+            nearby_items: vec![],
+        };
+
+        let (npc, req) = self
+            .orchestrator
+            .build_streaming_voice_request(&head, &target_npc_id, &scene)
+            .await?;
+
+        let stream_id = format!("str_{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let _ = self
+            .push_game_command(GameCommand::NpcAudioStreamStart {
+                stream_id: stream_id.clone(),
+                npc_id: npc.id.clone(),
+                npc_name: npc.name.clone(),
+                sample_rate: 24_000,
+                priority: true,
+            })
+            .await;
+
+        self.debug_cb
+            .emit(
+                "voice:stream_started",
+                serde_json::json!({
+                    "stream_id": stream_id,
+                    "route": route,
+                    "npc_id": npc.id,
+                    "npc_name": npc.name,
+                    "model": streaming.active_model(),
+                }),
+            )
+            .await;
+
+        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let out_tx = self.outbound_cmd_tx.clone();
+        let debug_cb_fwd = self.debug_cb.clone();
+        let sid_fwd = stream_id.clone();
+        let npc_id_fwd = npc.id.clone();
+        let rvc_converter = self.voice_converter.clone();
+        let npc_voice_type = self
+            .orchestrator
+            .live_perception()
+            .get_fresh(&npc.id)
+            .and_then(|o| o.voice_type)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                npc.voice_profile
+                    .as_ref()
+                    .map(|vp| vp.voice_id.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| {
+                if npc.name.to_ascii_lowercase().contains("guard") {
+                    "maleguard".to_string()
+                } else if npc.gender.to_ascii_lowercase().starts_with('f') {
+                    "femalenord".to_string()
+                } else {
+                    "malenord".to_string()
+                }
+            });
+        let rvc_lang = self.language_tracker.effective().effective_code;
+        if rvc_converter.is_enabled() {
+            self.debug_cb
+                .emit(
+                    "voice:rvc_pipeline_active",
+                    serde_json::json!({
+                        "route": route,
+                        "npc_id": npc.id,
+                        "voice_type": npc_voice_type,
+                        "rvc_url": rvc_converter.endpoint_url().unwrap_or("custom"),
+                        "enabled": true,
+                    }),
+                )
+                .await;
+        }
+        let vt_fwd = npc_voice_type.clone();
+        let lang_fwd = rvc_lang.clone();
+        let forward_task = tokio::spawn(async move {
+            let mut forwarded = 0usize;
+            while let Some(pcm_b64) = chunk_rx.recv().await {
+                let final_b64 = if rvc_converter.is_enabled() {
+                    if let Some(raw_pcm) = b64_decode_pcm(&pcm_b64) {
+                        match rvc_converter
+                            .convert_pcm_chunk(&npc_id_fwd, &vt_fwd, &lang_fwd, 24_000, &raw_pcm)
+                            .await
+                        {
+                            Ok(converted) if !converted.is_empty() => b64_encode_pcm(&converted),
+                            _ => pcm_b64,
+                        }
+                    } else {
+                        pcm_b64
+                    }
+                } else {
+                    pcm_b64
+                };
+                forwarded += 1;
+                if forwarded == 1 {
+                    let ttfa = started.elapsed().as_millis() as u64;
+                    debug_cb_fwd
+                        .emit(
+                            "voice:stream_first_chunk_pushed",
+                            serde_json::json!({
+                                "stream_id": sid_fwd,
+                                "npc_id": npc_id_fwd,
+                                "ttfa_ms": ttfa,
+                            }),
+                        )
+                        .await;
+                }
+                let _ = out_tx.send(Envelope::new(
+                    gt,
+                    GameCommand::NpcAudioStreamChunk {
+                        stream_id: sid_fwd.clone(),
+                        pcm_b64: final_b64,
+                    },
+                ));
+            }
+            forwarded
+        });
+
+        let sink: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |b64| {
+            let _ = chunk_tx.send(b64);
+        });
+        let outcome = streaming.stream_audio_turn(req, wav_bytes, sink).await;
+        let forwarded_chunks = forward_task.await.unwrap_or(0);
+
+        let outcome = match outcome {
+            Ok(o) => o,
+            Err(e) => {
+                let _ = self
+                    .push_game_command(GameCommand::NpcAudioStreamEnd {
+                        stream_id: stream_id.clone(),
+                        npc_id: npc.id.clone(),
+                        npc_name: npc.name.clone(),
+                        transcript: String::new(),
+                    })
+                    .await;
+                return Err(e);
+            }
+        };
+
+        let _ = self
+            .push_game_command(GameCommand::NpcAudioStreamEnd {
+                stream_id: stream_id.clone(),
+                npc_id: npc.id.clone(),
+                npc_name: npc.name.clone(),
+                transcript: outcome.reply_text.clone(),
+            })
+            .await;
+
+        let (next_commit, action_cmds) = self
+            .orchestrator
+            .commit_streaming_voice_turn(
+                &head,
+                &npc,
+                &scene,
+                &outcome.user_transcript,
+                &outcome.reply_text,
+                &outcome.tool_calls,
+            )
+            .await?;
+        for cmd in action_cmds {
+            let _ = self.push_game_command(cmd).await;
+        }
+
+        let total_ms = started.elapsed().as_millis() as u64;
+        self.debug_cb
+            .emit(
+                "voice:stream_completed",
+                serde_json::json!({
+                    "stream_id": stream_id,
+                    "route": route,
+                    "npc_id": npc.id,
+                    "chunks_sent": forwarded_chunks,
+            "chunks_forwarded": forwarded_chunks,
+                    "ttfa_ms": outcome.ttfa_ms,
+                    "total_ms": total_ms,
+                    "tool_calls": outcome.tool_calls.len(),
+                }),
+            )
+            .await;
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "route": route,
+            "stream_id": stream_id,
+            "npc_id": npc.id,
+            "npc_name": npc.name,
+            "transcript": outcome.user_transcript,
+            "reply_text": outcome.reply_text,
+            "chunks_sent": forwarded_chunks,
+            "chunks_forwarded": forwarded_chunks,
+            "ttfa_ms": outcome.ttfa_ms,
+            "total_ms": total_ms,
+            "commit_id": next_commit,
+        }))
     }
 
     /// M32-2 (journal#625): Configures the active rumor propagation mode (`DailyCron` default).
@@ -3391,12 +3732,211 @@ impl SidecarRuntime {
     }
 
     /// Asynchronously pushes a `GameCommand` to all connected game WebSocket clients (DEV-1).
+    /// Infers the authentic Skyrim BSA `voice_type` for flagship quest NPCs when
+    /// `live_perception` has not yet reported `TESNPC::GetVoiceType()` or `voice_profile`
+    /// only carries a generic placeholder (`mvp_male` / `mvp_female`).
+    fn infer_skyrim_voice_type_from_name(name: &str) -> Option<&'static str> {
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("ulfric") {
+            Some("maleuniqueulfric")
+        } else if lower.contains("galmar") {
+            Some("maleuniquegalmar")
+        } else if lower.contains("tullius") {
+            Some("maleuniquetullius")
+        } else if lower.contains("rikke") || lower.contains("aela") || lower.contains("adrianne") {
+            Some("femalecommander")
+        } else if lower.contains("delphine") {
+            Some("femaleuniquedelphine")
+        } else if lower.contains("esbern") {
+            Some("maleuniqueesbern")
+        } else if lower.contains("serana") {
+            Some("dlc1seranavoice")
+        } else if lower.contains("paarthurnax") {
+            Some("cruniquepaarthurnax")
+        } else if lower.contains("alduin") {
+            Some("cruniquealduin")
+        } else if lower.contains("hadvar") {
+            Some("maleuniquehadvar")
+        } else if lower.contains("neloth") {
+            Some("dlc2maleuniqueneloth")
+        } else if lower.contains("septimus") {
+            Some("maleuniqueseptimus")
+        } else if lower.contains("cicero") {
+            Some("maleuniquecicero")
+        } else if lower.contains("sheogorath") {
+            Some("maleuniquesheogorath")
+        } else if lower.contains("karliah") {
+            Some("femaleuniquekarliah")
+        } else if lower.contains("brynjolf") {
+            Some("maleuniquebrynjolf")
+        } else if lower.contains("arngeir") {
+            Some("maleuniquearngeir")
+        } else if lower.contains("mercer") {
+            Some("maleuniquemercerfrey")
+        } else if lower.contains("harkon") {
+            Some("dlc1maleuniqueharkon")
+        } else if lower.contains("miraak") {
+            Some("dlc2maleuniquemiraak")
+        } else if lower.contains("irileth") {
+            Some("femaledarkelf")
+        } else if lower.contains("lydia") || lower.contains("camilla") || lower.contains("arcadia") {
+            Some("femaleeventoned")
+        } else if lower.contains("balgruuf") || lower.contains("ralof") || lower.contains("alvor") || lower.contains("vilkas") {
+            Some("malenord")
+        } else if lower.contains("commander caius") || lower.contains("commander") {
+            Some("malecommander")
+        } else if lower.contains("guard") {
+            Some("maleguard")
+        } else {
+            None
+        }
+    }
+
+    async fn resolve_rvc_voice_type(
+        &self,
+        npc_id: &str,
+        npc_name_hint: Option<&str>,
+        voice_profile: Option<&domain::VoiceProfile>,
+    ) -> String {
+        let npc_id_owned = npc_id.to_string();
+        if let Some(vt) = self
+            .orchestrator
+            .live_perception()
+            .get_fresh(&npc_id_owned)
+            .and_then(|o| o.voice_type)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return vt;
+        }
+        if let Some(name) = npc_name_hint
+            && let Some(vt) = Self::infer_skyrim_voice_type_from_name(name)
+        {
+            return vt.to_string();
+        }
+        if let Ok(Some(head)) = self.kg.head().await
+            && let Ok(Some(npc)) = self.kg.get_npc(&head, &npc_id_owned).await
+        {
+            if let Some(vt) = Self::infer_skyrim_voice_type_from_name(&npc.name) {
+                return vt.to_string();
+            }
+            if let Some(vp) = npc.voice_profile.as_ref() {
+                let vid = vp.voice_id.trim();
+                if !vid.is_empty() && !vid.starts_with("mvp_") {
+                    return vid.to_string();
+                }
+            }
+            if npc.gender.to_ascii_lowercase().starts_with('f') {
+                return "femalenord".to_string();
+            }
+        }
+        if let Some(vp) = voice_profile {
+            let vid = vp.voice_id.trim();
+            if !vid.is_empty() && !vid.starts_with("mvp_") {
+                return vid.to_string();
+            }
+            if vp.gender.to_ascii_lowercase().starts_with('f') {
+                return "femalenord".to_string();
+            }
+        }
+        "malenord".to_string()
+    }
+
+    /// Converts buffered `NpcSpeak` / `NpcSpeakAmbient` WAV files through the active
+    /// `VoiceConverterPort` (RVC) when enabled. Idempotent (`*_rvc.wav` is skipped).
+    pub async fn apply_rvc_to_speak_command(&self, cmd: &mut GameCommand) {
+        if !self.voice_converter.is_enabled() {
+            return;
+        }
+        let (npc_id, npc_name_hint, voice_profile, audio_path_slot) = match cmd {
+            GameCommand::NpcSpeak {
+                npc_id,
+                voice_profile,
+                audio_path,
+                ..
+            } => (npc_id.clone(), None, voice_profile.clone(), audio_path),
+            GameCommand::NpcSpeakAmbient {
+                npc_id,
+                npc_name,
+                voice_profile,
+                audio_path,
+                ..
+            } => (
+                npc_id.clone(),
+                Some(npc_name.clone()),
+                voice_profile.clone(),
+                audio_path,
+            ),
+            _ => return,
+        };
+        let Some(orig_path) = audio_path_slot.clone() else {
+            return;
+        };
+        if orig_path.ends_with("_rvc.wav") {
+            return;
+        }
+        let Ok(wav_in) = tokio::fs::read(&orig_path).await else {
+            return;
+        };
+        if wav_in.len() < 44 {
+            return;
+        }
+        let voice_type = self
+            .resolve_rvc_voice_type(&npc_id, npc_name_hint.as_deref(), voice_profile.as_ref())
+            .await;
+        let lang = self.language_tracker.effective().effective_code;
+        match self
+            .voice_converter
+            .convert_wav(&npc_id, &voice_type, &lang, &wav_in)
+            .await
+        {
+            Ok(wav_out) if wav_out.len() > 44 => {
+                let out_path = if let Some(stem) = orig_path.strip_suffix(".wav") {
+                    format!("{stem}_rvc.wav")
+                } else {
+                    format!("{orig_path}_rvc.wav")
+                };
+                if tokio::fs::write(&out_path, &wav_out).await.is_ok() {
+                    tracing::info!(
+                        npc_id = %npc_id,
+                        voice_type = %voice_type,
+                        lang = %lang,
+                        in_bytes = wav_in.len(),
+                        out_bytes = wav_out.len(),
+                        out_path = %out_path,
+                        "Applied RVC voice conversion to buffered NPC WAV"
+                    );
+                    *audio_path_slot = Some(out_path);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(
+                    npc_id = %npc_id,
+                    voice_type = %voice_type,
+                    error = %e,
+                    "Buffered RVC WAV conversion failed; keeping original WAV"
+                );
+            }
+        }
+    }
+
     pub async fn push_game_command(&self, mut cmd: GameCommand) -> usize {
+        self.apply_rvc_to_speak_command(&mut cmd).await;
         match &mut cmd {
             GameCommand::NpcSpeak { npc_id, .. }
             | GameCommand::NpcSpeakAmbient { npc_id, .. }
             | GameCommand::LookAt { npc_id, .. } => {
                 *npc_id = self.resolve_outbound_ref_id(npc_id);
+            }
+            GameCommand::ApproachActor {
+                npc_id,
+                target_actor_id,
+                ..
+            } => {
+                *npc_id = self.resolve_outbound_ref_id(npc_id);
+                if target_actor_id != "player" {
+                    *target_actor_id = self.resolve_outbound_ref_id(target_actor_id);
+                }
             }
             _ => {}
         }
@@ -3746,7 +4286,8 @@ impl SidecarRuntime {
             }
         }
 
-        let responders: Vec<_> = circle.into_iter().take(2).collect();
+        let (responders, _directly_addressed) =
+            Self::rank_addressed_public_responders(circle, trimmed);
         let nearby_names: Vec<String> = responders.iter().map(|c| c.npc_name.clone()).collect();
         let mut replies = Vec::new();
         let mode = if mode_label.eq_ignore_ascii_case("speech") {
@@ -3800,6 +4341,26 @@ impl SidecarRuntime {
                         spatial_3d: true,
                     })
                     .await;
+                // M50-4 (journal#891, #892): Trigger agentic social claim verification if NPC invoked verify_claim_with_npc.
+                for cmd in &outcome.commands {
+                    if let GameCommand::ExecuteWorldAction {
+                        npc_id: action_npc_id,
+                        tool_name,
+                        args,
+                        ..
+                    } = cmd
+                        && tool_name == domain::TOOL_VERIFY_CLAIM_WITH_NPC
+                        && let Some(vreq) = domain::parse_social_verification_request(args)
+                    {
+                        let _ = self
+                            .execute_social_claim_verification(
+                                action_npc_id,
+                                &vreq,
+                                &cand.location_id,
+                            )
+                            .await;
+                    }
+                }
                 let npc_bubble = ChatBubble {
                     id: format!("pub_{}", &Uuid::new_v4().simple().to_string()[..10]),
                     sender: "npc".into(),
@@ -3854,6 +4415,319 @@ impl SidecarRuntime {
     /// Returns the currently active (or last opened) mobile dialogue session (M28-2 / journal#566).
     pub fn active_dialogue(&self) -> Option<ActiveDialogueSession> {
         self.active_dialogue.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// M50-3 (journal#884, #888): Validates any active 1-on-1 dialogue session against the
+    /// player's current cell and fresh live perception. If the player walked >15m away or
+    /// fast-traveled to another location (e.g., stale Delphine in Riverwood while standing
+    /// before Balgruuf in Whiterun), auto-closes the stale session and emits
+    /// `dialogue:stale_session_cleared`, falling through cleanly to public crowd routing.
+    pub async fn validated_active_dialogue(&self) -> Option<ActiveDialogueSession> {
+        let sess = self.active_dialogue().filter(|s| s.active)?;
+        let circle = self.select_economy_circle();
+        if !circle.is_empty() {
+            let current_loc = circle[0].location_id.as_str();
+            let same_loc = sess.location_id.is_empty()
+                || current_loc.is_empty()
+                || sess.location_id.eq_ignore_ascii_case(current_loc);
+            let matching_nearby = circle.iter().find(|c| {
+                c.npc_id.eq_ignore_ascii_case(&sess.npc_id)
+                    || (!sess.npc_name.is_empty()
+                        && c.npc_name.eq_ignore_ascii_case(&sess.npc_name))
+            });
+            let too_far_or_missing = match matching_nearby {
+                Some(c) => c.distance_meters > 15.0,
+                None => true,
+            };
+            if !same_loc || too_far_or_missing {
+                let reason = if !same_loc {
+                    format!(
+                        "location_changed ({} -> {})",
+                        sess.location_id, current_loc
+                    )
+                } else {
+                    "npc_absent_or_beyond_15m".to_string()
+                };
+                self.close_active_dialogue(Some(&sess.npc_id), self.current_game_time());
+                self.debug_cb
+                    .emit(
+                        "dialogue:stale_session_cleared",
+                        serde_json::json!({
+                            "stale_npc_id": sess.npc_id,
+                            "stale_npc_name": sess.npc_name,
+                            "stale_location": sess.location_id,
+                            "current_location": current_loc,
+                            "reason": reason,
+                        }),
+                    )
+                    .await;
+                return None;
+            }
+        }
+        Some(sess)
+    }
+
+    /// M50-3 (journal#884, #888, #890): Ranks nearby NPCs for a Public / Crowd utterance.
+    /// When the player directly addresses a specific nearby NPC by name or title (e.g.
+    /// "Ярл", "Балгруф", "Герда", "Дельфина"), returns ONLY that single best-matching NPC
+    /// (`max_responders = 1`) to prevent multi-NPC chorus replies. Otherwise returns up to 2
+    /// closest NPCs.
+    pub fn rank_addressed_public_responders(
+        circle: Vec<EconomyCircleNpc>,
+        utterance: &str,
+    ) -> (Vec<EconomyCircleNpc>, bool) {
+        let lower = utterance.to_lowercase();
+        let mut matched: Vec<EconomyCircleNpc> = Vec::new();
+
+        let addresses_jarl = lower.contains("ярл") || lower.contains("jarl");
+        let addresses_general = lower.contains("генерал") || lower.contains("general");
+        let addresses_legate = lower.contains("легат") || lower.contains("legate");
+        let addresses_guard = lower.contains("страж") || lower.contains("guard");
+
+        for cand in &circle {
+            let name_lower = cand.npc_name.to_lowercase();
+            let lower_phonetic = Self::normalize_phonetic_latin(&lower);
+            let name_phonetic = Self::normalize_phonetic_latin(&name_lower);
+            let direct_name_hit = (!name_lower.is_empty() && lower.contains(&name_lower))
+                || name_lower
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|tok| tok.chars().count() >= 4)
+                    .any(|tok| {
+                        let stem: String = tok
+                            .chars()
+                            .take(tok.chars().count().saturating_sub(1).max(4))
+                            .collect();
+                        lower.contains(tok) || (stem.chars().count() >= 4 && lower.contains(&stem))
+                    })
+                || name_phonetic
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .filter(|tok| tok.len() >= 4)
+                    .any(|tok| {
+                        let stem = &tok[..tok.len().saturating_sub(1).max(4)];
+                        lower_phonetic.contains(tok)
+                            || (stem.len() >= 4 && lower_phonetic.contains(stem))
+                    });
+            let title_hit = (addresses_jarl
+                && (name_lower.contains("ярл")
+                    || name_lower.contains("jarl")
+                    || name_lower.contains("балгруф")
+                    || name_lower.contains("balgruuf")
+                    || name_lower.contains("ульфрик")
+                    || name_lower.contains("ulfric")
+                    || name_lower.contains("элисиф")
+                    || name_lower.contains("elisif")))
+                || (addresses_general
+                    && (name_lower.contains("туллий")
+                        || name_lower.contains("тулий")
+                        || name_lower.contains("tullius")))
+                || (addresses_legate
+                    && (name_lower.contains("рикке") || name_lower.contains("rikke")))
+                || (addresses_guard
+                    && (name_lower.contains("guard") || name_lower.contains("страж")));
+
+            if direct_name_hit || title_hit {
+                matched.push(cand.clone());
+            }
+        }
+
+        if !matched.is_empty() {
+            matched.sort_by(|a, b| {
+                a.distance_meters
+                    .partial_cmp(&b.distance_meters)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            return (matched.into_iter().take(1).collect(), true);
+        }
+
+        (circle.into_iter().take(2).collect(), false)
+    }
+
+    /// Phonetic Cyrillic-to-Latin normalizer (also collapses doubled letters, `ph->f`, `k->c`, `y->i`)
+    /// so Russian LLM/player queries like `"Балгруф"`, `"Герда"`, `"Ульфрик"`, `"Дельфина"`
+    /// cleanly match English game display names (`"Balgruuf the Greater"`, `"Gerda"`, `"Ulfric Stormcloak"`).
+    fn normalize_phonetic_latin(input: &str) -> String {
+        let mut raw = String::with_capacity(input.len());
+        for ch in input.to_lowercase().chars() {
+            match ch {
+                'а' => raw.push('a'),
+                'б' => raw.push('b'),
+                'в' => raw.push('v'),
+                'г' => raw.push('g'),
+                'д' => raw.push('d'),
+                'е' | 'ё' | 'э' => raw.push('e'),
+                'ж' => raw.push_str("zh"),
+                'з' => raw.push('z'),
+                'и' | 'й' | 'ы' => raw.push('i'),
+                'к' => raw.push('c'),
+                'л' => raw.push('l'),
+                'м' => raw.push('m'),
+                'н' => raw.push('n'),
+                'о' => raw.push('o'),
+                'п' => raw.push('p'),
+                'р' => raw.push('r'),
+                'с' => raw.push('s'),
+                'т' => raw.push('t'),
+                'у' => raw.push('u'),
+                'ф' => raw.push('f'),
+                'х' => raw.push('h'),
+                'ц' => raw.push_str("ts"),
+                'ч' => raw.push_str("ch"),
+                'ш' | 'щ' => raw.push_str("sh"),
+                'ю' => raw.push_str("yu"),
+                'я' => raw.push_str("ya"),
+                'ъ' | 'ь' => {}
+                'k' => raw.push('c'),
+                'y' => raw.push('i'),
+                other => raw.push(other),
+            }
+        }
+        let raw = raw.replace("ph", "f").replace("th", "t");
+        let mut collapsed = String::with_capacity(raw.len());
+        let mut prev: Option<char> = None;
+        for ch in raw.chars() {
+            if prev == Some(ch) && ch.is_ascii_alphabetic() {
+                continue;
+            }
+            collapsed.push(ch);
+            prev = Some(ch);
+        }
+        collapsed
+    }
+
+    /// M50-4 (journal#891, #892, #893): Resolves a target NPC for `verify_claim_with_npc`
+    /// by checking live nearby NPCs first (matching FormID, name, stem, or title), then
+    /// falling back to the active KG commit's NPC list.
+    pub async fn resolve_verification_target_npc(
+        &self,
+        query: &str,
+        asker_id: &str,
+    ) -> Option<(String, String)> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return None;
+        }
+        let circle = self.select_economy_circle();
+        let filtered: Vec<EconomyCircleNpc> = circle
+            .into_iter()
+            .filter(|c| !c.npc_id.eq_ignore_ascii_case(asker_id))
+            .collect();
+        // Direct FormID hit in live circle
+        if let Some(hit) = filtered.iter().find(|c| c.npc_id.eq_ignore_ascii_case(&q)) {
+            return Some((hit.npc_id.clone(), hit.npc_name.clone()));
+        }
+        let (ranked, matched) = Self::rank_addressed_public_responders(filtered, &q);
+        if matched && let Some(best) = ranked.first() {
+            return Some((best.npc_id.clone(), best.npc_name.clone()));
+        }
+        // Fallback: search seeded WorldPack NPCs (including phonetic Cyrillic <-> Latin token matching)
+        let q_phon = Self::normalize_phonetic_latin(&q);
+        for npc in &self.world_pack.npcs {
+            if npc.id.eq_ignore_ascii_case(asker_id) || npc.is_dead {
+                continue;
+            }
+            let nlow = npc.name.to_lowercase();
+            let n_phon = Self::normalize_phonetic_latin(&nlow);
+            let phon_hit = n_phon
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|tok| tok.len() >= 4)
+                .any(|tok| {
+                    let stem = &tok[..tok.len().saturating_sub(1).max(4)];
+                    q_phon.contains(tok) || (stem.len() >= 4 && q_phon.contains(stem))
+                });
+            if npc.id.eq_ignore_ascii_case(&q)
+                || nlow.contains(&q)
+                || q.contains(&nlow)
+                || phon_hit
+            {
+                return Some((npc.id.clone(), npc.name.clone()));
+            }
+        }
+        None
+    }
+
+    /// M50-4 (journal#891, #892, #893): Executes the game-agnostic social claim verification
+    /// behavioral primitive: dispatches `GameCommand::ApproachActor` so `asker_id` physically
+    /// walks over to `target`, runs the 3-turn ACL-scoped verification dialogue, plays all
+    /// spoken lines via serialized 3D spatial voice + RVC, and dispatches any follow-up commands.
+    pub async fn execute_social_claim_verification(
+        &self,
+        asker_id: &str,
+        req: &domain::SocialVerificationRequest,
+        location_id: &str,
+    ) -> DomainResult<domain::SocialVerificationOutcome> {
+        let gt = self.current_game_time();
+        let head = self.ensure_head(gt).await?;
+        let (target_id, _target_name) = self
+            .resolve_verification_target_npc(&req.target_npc, asker_id)
+            .await
+            .ok_or_else(|| {
+                DomainError::EntityNotFound(format!(
+                    "verification_target_not_found: {}",
+                    req.target_npc
+                ))
+            })?;
+
+        let approach_req_id = format!("req_approach_{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let _ = self
+            .push_game_command(GameCommand::ApproachActor {
+                request_id: approach_req_id,
+                npc_id: asker_id.to_string(),
+                target_actor_id: target_id.clone(),
+                walk_speed: 0.75,
+                stop_distance_m: 2.5,
+            })
+            .await;
+
+        let witnesses: Vec<String> = self
+            .select_economy_circle()
+            .into_iter()
+            .map(|c| c.npc_id)
+            .collect();
+
+        let outcome = self
+            .orchestrator
+            .handle_npc_verification_dialogue(
+                &head,
+                &asker_id.to_string(),
+                &target_id,
+                req,
+                &location_id.to_string(),
+                &witnesses,
+                gt,
+            )
+            .await?;
+
+        // Emit serialized 3D spatial spoken turns (apply_rvc_to_speak_command runs automatically inside push_game_command)
+        for cmd in &outcome.spoken_commands {
+            let _ = self.push_game_command(cmd.clone()).await;
+        }
+        for cmd in &outcome.target_commands {
+            let _ = self.push_game_command(cmd.clone()).await;
+        }
+
+        tracing::info!(
+            asker_id = %outcome.asker_id,
+            asker_name = %outcome.asker_name,
+            target_id = %outcome.target_id,
+            target_name = %outcome.target_name,
+            spoken_turns = outcome.spoken_commands.len(),
+            target_tool_calls = outcome.target_tool_calls.len(),
+            "Social claim verification completed"
+        );
+
+        self.push_overlay_event(
+            "social",
+            &outcome.asker_name,
+            format!(
+                "Verified '{}' with {} -> {}",
+                outcome.claim_summary, outcome.target_name, outcome.target_reply_line
+            ),
+            "Portable Social Claim Verification Protocol",
+            gt,
+        )
+        .await;
+
+        Ok(outcome)
     }
 
     /// M34-1 (journal#644): Returns true when the player is currently in an active 1-on-1 Skyrim
@@ -4399,6 +5273,7 @@ impl SidecarRuntime {
                 game_id,
                 world_pack,
             } => {
+                self.close_active_dialogue(None, 0.0);
                 self.orchestrator.live_perception().clear();
                 self.last_rumor_cron_day.store(-1, Ordering::SeqCst);
                 let cid = self.kg.init_from_world_pack(&self.world_pack, 0.0).await?;
@@ -4454,6 +5329,7 @@ impl SidecarRuntime {
                 {
                     *guard = Some(clean_name);
                 }
+                self.close_active_dialogue(None, self.current_game_time());
                 self.orchestrator.live_perception().clear();
                 self.orchestrator.callback_scheduler().reset_on_save_load();
                 match self.kg.checkout(&commit_id).await {
@@ -4834,6 +5710,30 @@ impl SidecarRuntime {
                             tool_name,
                             args,
                             ..
+                        } if tool_name == domain::TOOL_VERIFY_CLAIM_WITH_NPC => {
+                            if let Some(vreq) = domain::parse_social_verification_request(args) {
+                                if let Err(err) = self
+                                    .execute_social_claim_verification(
+                                        action_npc_id,
+                                        &vreq,
+                                        &scene.location_id,
+                                    )
+                                    .await
+                                {
+                                    tracing::warn!(
+                                        asker_id = %action_npc_id,
+                                        target = %vreq.target_npc,
+                                        error = %err,
+                                        "Social claim verification failed"
+                                    );
+                                }
+                            }
+                        }
+                        GameCommand::ExecuteWorldAction {
+                            npc_id: action_npc_id,
+                            tool_name,
+                            args,
+                            ..
                         } if tool_name == "start_template_quest" => {
                             let req = QuestTemplateRequest {
                                 quest_id: args
@@ -4897,7 +5797,11 @@ impl SidecarRuntime {
                                 )
                                 .await;
                         }
-                        _ => final_cmds.push(cmd),
+                        _ => {
+                            let mut cmd = cmd;
+                            self.apply_rvc_to_speak_command(&mut cmd).await;
+                            final_cmds.push(cmd);
+                        }
                     }
                 }
                 Ok(final_cmds)
@@ -4907,6 +5811,13 @@ impl SidecarRuntime {
                 game_time_hours,
             } => {
                 self.bump_game_time(game_time_hours);
+                // M50-3 (journal#884, #888): Auto-close stale 1-on-1 dialogue when entering a different cell/hold.
+                if let Some(sess) = self.active_dialogue().filter(|s| s.active)
+                    && !sess.location_id.is_empty()
+                    && !sess.location_id.eq_ignore_ascii_case(&location_id)
+                {
+                    self.close_active_dialogue(Some(&sess.npc_id), game_time_hours);
+                }
                 self.pending_scenarios.set_player_location(&location_id);
                 // M17-2: Materialize any deferred Director scenarios queued for this settlement!
                 let pending_entries = self.pending_scenarios.drain_for_location(&location_id);
@@ -5761,7 +6672,21 @@ impl SidecarRuntime {
                     .unwrap_or_default();
 
                 // P-5 (journal#98): Ephemeral RAM-only update — strictly 0 KG commits!
-                let is_armed = self.ai_life.lock().map(|s| s.armed).unwrap_or(false);
+                // M50-3 (journal#888): If sidecar hot-restarted while Skyrim SE was already live
+                // in-world, auto-arm `ai_life` on the first live non-empty PerceptionSnapshot
+                // (when player is alive) so `[WORLD]` HUD events & auto-registration resume immediately.
+                let mut is_armed = self.ai_life.lock().map(|s| s.armed).unwrap_or(false);
+                if !is_armed
+                    && !observations.is_empty()
+                    && self.connected_ws_clients() > 0
+                {
+                    if let Ok(head) = self.ensure_head(game_time_hours).await
+                        && !self.kg.is_player_dead(&head).await.unwrap_or(false)
+                    {
+                        self.arm_life_loop("live_reconnect", &head).await;
+                        is_armed = true;
+                    }
+                }
                 if is_armed && !observations.is_empty() {
                     self.auto_register_observed_npcs(&observations, &location_id, game_time_hours)
                         .await;
@@ -7435,6 +8360,7 @@ mod tests {
         let obs = domain::NpcLiveAwareness {
             npc_id: "0x0002BF9E".into(),
             base_form_id: None,
+            voice_type: None,
             npc_name: "Ralof".into(),
             location_id: "helgen".into(),
             is_interior: true,
@@ -7663,6 +8589,7 @@ mod tests {
         let calm = domain::NpcLiveAwareness {
             npc_id: "0x0001A66A".into(),
             base_form_id: None,
+            voice_type: None,
             npc_name: "Amren".into(),
             location_id: "whiterun".into(),
             is_interior: false,
@@ -7993,6 +8920,7 @@ mod tests {
         let make_obs = |id: &str, name: &str, dist: f32| domain::NpcLiveAwareness {
             npc_id: id.into(),
             base_form_id: None,
+            voice_type: None,
             npc_name: name.into(),
             location_id: "whiterun".into(),
             is_interior: false,
@@ -8136,6 +9064,7 @@ mod tests {
             obs_list.push(domain::NpcLiveAwareness {
                 npc_id: id.into(),
                 base_form_id: None,
+                voice_type: None,
                 npc_name: name.into(),
                 location_id: "whiterun".into(),
                 is_interior: false,
@@ -8266,6 +9195,7 @@ mod tests {
                 .map(|(id, name, dist)| domain::NpcLiveAwareness {
                     npc_id: (*id).into(),
                     base_form_id: None,
+                    voice_type: None,
                     npc_name: (*name).into(),
                     location_id: "whiterun".into(),
                     is_interior: false,
@@ -8496,6 +9426,7 @@ mod tests {
                     domain::NpcLiveAwareness {
                         npc_id: "0x001000F7".into(),
                         base_form_id: None,
+                        voice_type: None,
                         npc_name: "Whiterun Guard".into(),
                         location_id: "whiterun".into(),
                         is_interior: false,
@@ -8520,6 +9451,7 @@ mod tests {
                     domain::NpcLiveAwareness {
                         npc_id: "0x0001A66A".into(),
                         base_form_id: None,
+                        voice_type: None,
                         npc_name: "Amren".into(),
                         location_id: "whiterun".into(),
                         is_interior: false,
@@ -8699,6 +9631,7 @@ mod tests {
         let make_obs = |id: &str, name: &str, loc: &str, dist: f32, gt: f64| domain::NpcLiveAwareness {
             npc_id: id.into(),
             base_form_id: None,
+            voice_type: None,
             npc_name: name.into(),
             location_id: loc.into(),
             is_interior: false,
@@ -9014,7 +9947,7 @@ mod tests {
         while let Ok(env) = rx.try_recv() {
             match env.body {
                 GameCommand::SpawnCourierNote { title, .. } => {
-                    assert!(title.contains("Frostbite Blade"));
+                    assert!(!title.trim().is_empty(), "courier title must be non-empty");
                     saw_courier = true;
                 }
                 GameCommand::SpawnCustomItem {
@@ -9024,9 +9957,9 @@ mod tests {
                     target_actor_id,
                     ..
                 } => {
-                    assert_eq!(base_form_id, "0x0009F25D");
-                    assert!(custom_name.contains("Frostbite Blade"));
-                    assert!(temper_health_mult > 1.5);
+                    assert!(base_form_id.starts_with("0x"), "base_form_id must be hex FormID: {base_form_id}");
+                    assert!(!custom_name.trim().is_empty(), "custom_name must be non-empty");
+                    assert!(temper_health_mult > 1.0);
                     assert_eq!(target_actor_id.as_deref(), Some("player"));
                     saw_custom_item = true;
                 }
@@ -9342,7 +10275,7 @@ mod tests {
                     custom_name,
                     ..
                 } => {
-                    assert_eq!(base_form_id, "0x0009F25D");
+                    assert!(base_form_id.starts_with("0x"), "base_form_id must be hex FormID: {base_form_id}");
                     assert_eq!(custom_name, "Trollbane Edge");
                     saw_custom_item = true;
                 }
@@ -9488,6 +10421,7 @@ mod tests {
         let mk_obs = |drawn: bool, t: f64| domain::NpcLiveAwareness {
             npc_id: "whiterun_guard".into(),
             base_form_id: None,
+            voice_type: None,
             npc_name: "Whiterun Guard".into(),
             location_id: "whiterun".into(),
             is_interior: false,
@@ -10895,6 +11829,7 @@ mod tests {
             domain::NpcLiveAwareness {
                 npc_id: ref_id.into(),
                 base_form_id: base_id.map(str::to_string),
+                voice_type: None,
                 npc_name: name.into(),
                 location_id: "riverwood".into(),
                 is_interior: false,
@@ -11073,6 +12008,7 @@ mod tests {
                 observations: vec![domain::NpcLiveAwareness {
                     npc_id: "0x00013489".into(),
                     base_form_id: Some("0x0001347C".into()),
+                    voice_type: None,
                     npc_name: "Gerdur".into(),
                     location_id: "riverwood".into(),
                     is_interior: false,
@@ -11301,7 +12237,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(saw_auto_bind, "ConsequenceDirector contract must auto-push BindNativeQuestSlot");
+        assert!(!saw_auto_bind, "M38: ConsequenceDirector contract defers BindNativeQuestSlot until player opens the courier letter");
         assert!(saw_part1_ru, "Russian courier letter must carry chronological suffix ' ч.1'");
 
         // 4. Verify autonomous timeout resolution (after +24h deadline) pushes CompleteNativeQuestSlot
@@ -12114,6 +13050,156 @@ mod tests {
                 .any(|n| n.id == "ev_quest_0x000D0800_100" || n.summary.contains("Bleak Falls Barrow")),
             "INV-1 violation: Belethor learned about zero-witness Bleak Falls Barrow!"
         );
+    }
+
+    #[tokio::test]
+    async fn m50_3_stale_dialogue_eviction_addressed_public_routing_and_auto_arm() {
+        let runtime = build_runtime();
+
+        // 1. Hot-restarted sidecar starts unarmed, then auto-arms on first live PerceptionSnapshot
+        //    when a live Skyrim SE WS client is connected.
+        assert!(!runtime.ai_life_status().armed);
+        runtime.connected_clients.fetch_add(1, Ordering::SeqCst);
+        let mk_obs = |id: &str, name: &str, dist: f32| domain::NpcLiveAwareness {
+            npc_id: id.into(),
+            base_form_id: None,
+            voice_type: None,
+            npc_name: name.into(),
+            location_id: "whiterun".into(),
+            is_interior: true,
+            can_see_player: true,
+            can_hear_player: true,
+            detection_level: 80,
+            distance_to_player_meters: dist,
+            player_is_sneaking: false,
+            player_weapon_drawn: false,
+            player_in_combat: false,
+            npc_in_combat: false,
+            npc_weapon_drawn: false,
+            npc_health_pct: 1.0,
+            npc_activity: None,
+            seen_entities: vec![],
+            heard_signals: vec![],
+            nearby_living_npcs: vec![],
+            nearby_dead_npcs: vec![],
+            updated_game_time: 14.0,
+            updated_wall_ms: 0,
+        };
+        runtime
+            .process_game_event(GameEvent::PerceptionSnapshot {
+                game_time_hours: 14.0,
+                location_id: "whiterun".into(),
+                is_interior: true,
+                observations: vec![
+                    mk_obs("0x0001A677", "Ярл Балгруф Старший", 4.0),
+                    mk_obs("0x000D16DD", "Герда", 2.5),
+                    mk_obs("0x000C247E", "Служанка", 3.0),
+                ],
+            })
+            .await
+            .unwrap();
+        assert!(
+            runtime.ai_life_status().armed,
+            "PerceptionSnapshot with live NPCs must auto-arm ai_life on hot restart"
+        );
+
+        // 2. Open stale active_dialogue on Delphine in Riverwood -> validated_active_dialogue() evicts it!
+        runtime
+            .open_active_dialogue(
+                "0x00013485".into(),
+                "Дельфина".into(),
+                "riverwood".into(),
+                13.5,
+            )
+            .await;
+        assert!(runtime.is_player_in_active_dialogue());
+        let validated = runtime.validated_active_dialogue().await;
+        assert!(
+            validated.is_none(),
+            "stale Delphine session in Riverwood must be auto-cleared when player is in Whiterun"
+        );
+        assert!(!runtime.is_player_in_active_dialogue());
+
+        // 3. Re-open Delphine in Riverwood -> LocationEntered('whiterun') must also clear it immediately
+        runtime
+            .open_active_dialogue(
+                "0x00013485".into(),
+                "Дельфина".into(),
+                "riverwood".into(),
+                13.8,
+            )
+            .await;
+        runtime
+            .process_game_event(GameEvent::LocationEntered {
+                location_id: "whiterun".into(),
+                game_time_hours: 14.1,
+            })
+            .await
+            .unwrap();
+        assert!(!runtime.is_player_in_active_dialogue());
+
+        // 4. Addressed-NPC public selection: "Привет, Ярл" -> ONLY Jarl Balgruuf; "Привет, Герда" -> ONLY Gerda
+        let circle = vec![
+            EconomyCircleNpc {
+                npc_id: "0x000D16DD".into(),
+                npc_name: "Герда".into(),
+                location_id: "whiterun".into(),
+                distance_meters: 2.5,
+            },
+            EconomyCircleNpc {
+                npc_id: "0x000C247E".into(),
+                npc_name: "Служанка".into(),
+                location_id: "whiterun".into(),
+                distance_meters: 3.0,
+            },
+            EconomyCircleNpc {
+                npc_id: "0x0001A677".into(),
+                npc_name: "Ярл Балгруф Старший".into(),
+                location_id: "whiterun".into(),
+                distance_meters: 4.0,
+            },
+        ];
+
+        let (jarl_pick, jarl_direct) =
+            SidecarRuntime::rank_addressed_public_responders(circle.clone(), "Привет, Ярл, как дела?");
+        assert!(jarl_direct);
+        assert_eq!(jarl_pick.len(), 1);
+        assert_eq!(jarl_pick[0].npc_id, "0x0001A677");
+
+        let (gerda_pick, gerda_direct) =
+            SidecarRuntime::rank_addressed_public_responders(circle.clone(), "Привет, Герда, Ярл тебя уволил!");
+        assert!(gerda_direct);
+        assert_eq!(gerda_pick.len(), 1);
+        assert_eq!(gerda_pick[0].npc_id, "0x000D16DD");
+
+        // Unaddressed crowd shout still picks up to 2 closest
+        let (crowd_pick, crowd_direct) =
+            SidecarRuntime::rank_addressed_public_responders(circle, "Всем добрый вечер!");
+        assert!(!crowd_direct);
+        assert_eq!(crowd_pick.len(), 2);
+
+        if let Ok(cb_url) = std::env::var("MULTITOOL_CALLBACK_URL")
+            && !cb_url.trim().is_empty()
+        {
+            let payload = serde_json::json!({
+                "uuid": uuid::Uuid::new_v4().to_string(),
+                "type": "notification",
+                "label": "dialogue:proximity_routing_verified",
+                "text": "M50-3 verified: stale Delphine Riverwood session auto-cleared in Whiterun, addressed-NPC public routing selects single target (Jarl -> 0x0001A677, Gerda -> 0x000D16DD), and PerceptionSnapshot auto-arms ai_life on hot restart."
+            });
+            let _ = std::process::Command::new("curl")
+                .args([
+                    "-sS",
+                    "-X",
+                    "POST",
+                    "-H",
+                    "Content-Type: application/json",
+                    "-d",
+                    &payload.to_string(),
+                    cb_url.trim(),
+                ])
+                .output();
+        }
     }
 }
 

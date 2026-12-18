@@ -67,8 +67,20 @@ impl PortableWorldMcpAdapter {
                 serde_json::json!({ "type": "object", "properties": {} }),
             ),
             "attack_target" => (
-                "Become hostile and attack a target.",
-                serde_json::json!({ "type": "object", "properties": { "target_id": { "type": "string" } }, "required": ["target_id"] }),
+                "Become hostile, draw weapon, and attack a target ('player' or actor FormID) when severely provoked, threatened, or hearing a confession of murder/regicide.",
+                serde_json::json!({ "type": "object", "properties": { "target_id": { "type": "string", "description": "'player' or target FormID" } }, "required": ["target_id"] }),
+            ),
+            "report_crime" => (
+                "Report the player's public disturbance, insults to guards/Jarl, threats, hooliganism, or confessed crimes to the Hold Guard to issue a real Skyrim bounty in gold (e.g. 40-100 for disturbing the peace / insulting guards, 250-1000 for threats or confessing murder/regicide).",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "amount": { "type": "integer", "minimum": 20, "maximum": 1000, "description": "Bounty in septims (40-100 for hooliganism/insults, 250-1000 for threats/murder confession)" },
+                        "reason": { "type": "string", "description": "Short reason for the bounty" },
+                        "violent": { "type": "boolean", "description": "True for threats/violence/murder confession, false for non-violent hooliganism/insults" }
+                    },
+                    "required": ["amount", "reason"]
+                }),
             ),
             "flee" => (
                 "Flee from immediate danger.",
@@ -175,6 +187,9 @@ impl PortableWorldMcpAdapter {
                 "Inspect your own current qualitative emotional well-being / mood (never raw percentages).",
                 serde_json::json!({ "type": "object", "properties": {}, "required": [] }),
             ),
+            domain::TOOL_VERIFY_CLAIM_WITH_NPC => {
+                return Some(domain::social_verification_tool_definition());
+            }
             _ => return None,
         };
 
@@ -201,11 +216,22 @@ impl WorldActionMCPPort for PortableWorldMcpAdapter {
             .filter(|cap| self.supported_tools.is_empty() || self.supported_tools.contains(cap.as_str()))
             .filter_map(|cap| Self::catalog_definition(cap))
             .collect();
-        if (self.supported_tools.is_empty() || self.supported_tools.contains("get_emotional_state"))
-            && !tools.iter().any(|t| t.name == "get_emotional_state")
-        {
-            if let Some(def) = Self::catalog_definition("get_emotional_state") {
-                tools.push(def);
+        // Universal living-world social & consequence tools every living NPC naturally possesses:
+        // opinion formation, reporting public disturbance/bounties, self-defense/hostility, and mood.
+        for universal in [
+            "get_emotional_state",
+            "adjust_relationship",
+            "report_crime",
+            "attack_target",
+            domain::TOOL_VERIFY_CLAIM_WITH_NPC,
+        ] {
+            if (self.supported_tools.is_empty() || self.supported_tools.contains(universal)
+                || matches!(universal, "adjust_relationship" | "report_crime" | "attack_target" | "get_emotional_state" | domain::TOOL_VERIFY_CLAIM_WITH_NPC))
+                && !tools.iter().any(|t| t.name == universal)
+            {
+                if let Some(def) = Self::catalog_definition(universal) {
+                    tools.push(def);
+                }
             }
         }
         tools
@@ -229,13 +255,23 @@ impl WorldActionMCPPort for PortableWorldMcpAdapter {
                 }),
             });
         }
-        if !self.supported_tools.is_empty() && !self.supported_tools.contains(&call.name) {
+        let is_universal_consequence = matches!(
+            call.name.as_str(),
+            "adjust_relationship"
+                | "report_crime"
+                | "attack_target"
+                | domain::TOOL_VERIFY_CLAIM_WITH_NPC
+        );
+        if !is_universal_consequence
+            && !self.supported_tools.is_empty()
+            && !self.supported_tools.contains(&call.name)
+        {
             return Err(DomainError::ActionRejected(format!(
                 "tool '{}' is not supported by active WorldPack",
                 call.name
             )));
         }
-        if !npc.capabilities.contains(&call.name) {
+        if !is_universal_consequence && !npc.capabilities.contains(&call.name) {
             return Err(DomainError::ActionRejected(format!(
                 "NPC '{}' lacks capability '{}'",
                 npc.id, call.name
@@ -439,7 +475,34 @@ mod tests {
         let npc = test_npc();
         let scene = test_scene();
 
-        assert_eq!(mcp.eligible_tools(&npc, &scene).len(), 2);
+        // 2 capability tools (give_currency, send_async_message) + 5 universal living-world/behavioral tools
+        assert_eq!(mcp.eligible_tools(&npc, &scene).len(), 7);
+        assert!(
+            mcp.eligible_tools(&npc, &scene)
+                .iter()
+                .any(|t| t.name == domain::TOOL_VERIFY_CLAIM_WITH_NPC)
+        );
+        let verify_cmd = mcp
+            .validate_and_translate(
+                &npc,
+                &scene,
+                &ToolCall {
+                    id: "v1".into(),
+                    name: domain::TOOL_VERIFY_CLAIM_WITH_NPC.into(),
+                    arguments: serde_json::json!({
+                        "target_npc": "Ярл Балгруф",
+                        "claim_summary": "Игрок заявил, что Ярл уволил Герду",
+                        "question_to_ask": "Мой ярл, вы правда меня уволили?"
+                    }),
+                },
+            )
+            .await
+            .expect("verify_claim_with_npc must be universally allowed");
+        assert!(matches!(
+            verify_cmd,
+            GameCommand::ExecuteWorldAction { ref tool_name, .. }
+            if tool_name == domain::TOOL_VERIFY_CLAIM_WITH_NPC
+        ));
 
         // Valid gold transfer
         let ok = mcp
@@ -469,15 +532,15 @@ mod tests {
             .await;
         assert!(too_much.is_err());
 
-        // Reject capability NPC does not have
+        // Reject non-universal capability NPC does not have (attack_target is universal self-defense)
         let forbidden = mcp
             .validate_and_translate(
                 &npc,
                 &scene,
                 &ToolCall {
                     id: "3".into(),
-                    name: "attack_target".into(),
-                    arguments: serde_json::json!({ "target_id": "player" }),
+                    name: "give_item".into(),
+                    arguments: serde_json::json!({ "item_id": "0x0001397E", "count": 1 }),
                 },
             )
             .await;

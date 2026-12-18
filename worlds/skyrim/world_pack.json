@@ -533,7 +533,7 @@
         "think_aloud"
       ],
       "voice_profile": {
-        "voice_id": "skyrim_nord_male_ralof",
+        "voice_id": "malenord",
         "race": "Nord",
         "gender": "Male",
         "pitch": 1,

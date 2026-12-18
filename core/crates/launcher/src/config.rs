@@ -6,10 +6,25 @@ pub const DEFAULT_OLLAMA_HOST: &str = "http://127.0.0.1:11434";
 pub const DEFAULT_OPENAI_HOST: &str = "https://api.openai.com/v1";
 
 pub const OPENAI_MODELS: &[&str] = &[
-    "gpt-4o-mini",
-    "gpt-4o",
+    "gpt-5.4-nano",
+    "gpt-5.4-mini",
     "gpt-4.1-mini",
+    "gpt-4o-mini",
+    "gpt-5.4",
     "gpt-4.1",
+    "gpt-4o",
+];
+
+/// Fast / Realtime models for live 1-on-1 NPC dialogue & public crowd channel (M37-3, M39-4).
+/// `(Streaming)` entries select the separate zero-STT chunked PCM streaming adapter (`openai-realtime-stream`),
+/// while standard entries keep the buffered `openai-realtime` adapter untouched for instant rollback.
+pub const LIVE_FAST_MODELS: &[&str] = &[
+    "gpt-realtime-mini (Streaming)",
+    "gpt-realtime (Streaming)",
+    "gpt-realtime-mini",
+    "gpt-realtime",
+    "gpt-5.4-nano",
+    "gpt-4o-mini",
 ];
 
 pub const RECOMMENDED_OLLAMA_MODELS: &[&str] = &[
@@ -18,6 +33,89 @@ pub const RECOMMENDED_OLLAMA_MODELS: &[&str] = &[
     "gemma2:9b",
     "qwen2.5:14b",
 ];
+
+/// World language options for explicit startup language selection in the launcher (journal#714).
+/// Passed to `sidecar.exe` via `SKYRIM_AI_LANGUAGE` so quests, letters, HUD, and NPC dialogue
+/// use the selected language immediately from startup.
+pub const WORLD_LANGUAGES: &[(&str, &str)] = &[
+    ("auto", "Auto-detect (Skyrim / Player)"),
+    ("ru", "Русский (Russian)"),
+    ("en", "English"),
+    ("uk", "Українська (Ukrainian)"),
+    ("de", "Deutsch (German)"),
+    ("fr", "Français (French)"),
+    ("es", "Español (Spanish)"),
+    ("it", "Italiano (Italian)"),
+    ("pl", "Polski (Polish)"),
+    ("pt", "Português (Portuguese)"),
+    ("ja", "日本語 (Japanese)"),
+    ("zh", "中文 (Chinese)"),
+    ("ko", "한국어 (Korean)"),
+    ("tr", "Türkçe (Turkish)"),
+    ("ar", "العربية (Arabic)"),
+    ("cs", "Čeština (Czech)"),
+    ("nl", "Nederlands (Dutch)"),
+    ("sv", "Svenska (Swedish)"),
+    ("no", "Norsk (Norwegian)"),
+    ("da", "Dansk (Danish)"),
+    ("fi", "Suomi (Finnish)"),
+    ("hu", "Magyar (Hungarian)"),
+    ("ro", "Română (Romanian)"),
+    ("bg", "Български (Bulgarian)"),
+    ("el", "Ελληνικά (Greek)"),
+    ("he", "עברית (Hebrew)"),
+    ("hi", "हिन्दी (Hindi)"),
+    ("th", "ไทย (Thai)"),
+    ("vi", "Tiếng Việt (Vietnamese)"),
+    ("id", "Bahasa Indonesia (Indonesian)"),
+    ("sr", "Српски (Serbian)"),
+    ("hr", "Hrvatski (Croatian)"),
+    ("sk", "Slovenčina (Slovak)"),
+    ("be", "Беларуская (Belarusian)"),
+    ("kk", "Қазақша (Kazakh)"),
+    ("ka", "ქართული (Georgian)"),
+];
+
+pub fn world_language_label(code: &str) -> &'static str {
+    WORLD_LANGUAGES
+        .iter()
+        .find(|(c, _)| c.eq_ignore_ascii_case(code.trim()))
+        .map(|(_, label)| *label)
+        .unwrap_or("Auto-detect (Skyrim / Player)")
+}
+
+/// Selectable TTS / Voice Engine mode in the launcher (M41-3, journal#570, #763).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceEngineChoice {
+    CloudOpenAi,
+    LocalXttsCuda,
+    LocalLightweightCpu,
+}
+
+impl Default for VoiceEngineChoice {
+    fn default() -> Self {
+        VoiceEngineChoice::CloudOpenAi
+    }
+}
+
+impl VoiceEngineChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            VoiceEngineChoice::CloudOpenAi => "Cloud OpenAI (Realtime / TTS)",
+            VoiceEngineChoice::LocalXttsCuda => "Local Authentic Skyrim Voices (XTTS-v2 CUDA)",
+            VoiceEngineChoice::LocalLightweightCpu => "Local Lightweight Voices (CPU / iGPU)",
+        }
+    }
+
+    pub fn env_value(self) -> &'static str {
+        match self {
+            VoiceEngineChoice::CloudOpenAi => "cloud_openai",
+            VoiceEngineChoice::LocalXttsCuda => "local_xtts_cuda",
+            VoiceEngineChoice::LocalLightweightCpu => "local_lightweight_cpu",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -42,7 +140,7 @@ impl AdapterChoice {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LauncherConfig {
     pub adapter: AdapterChoice,
     pub ollama_host: String,
@@ -66,6 +164,49 @@ pub struct LauncherConfig {
     /// M29-2 (journal#540): Optional Morrowind/Fallout-style universal NPC mortality toggle.
     #[serde(default)]
     pub universal_mortality: bool,
+    /// M37-3 (journal#687, #690): Route live 1-on-1 & public crowd dialogues to fast OpenAI Realtime / Nano API
+    /// while keeping background worldview/banter/Director on the standard adapter.
+    #[serde(default)]
+    pub fast_live_dialogue_enabled: bool,
+    #[serde(default = "default_live_dialogue_model")]
+    pub live_dialogue_model: String,
+    /// Explicit global language code (`"auto"`, `"ru"`, `"en"`, etc.) passed via `SKYRIM_AI_LANGUAGE`.
+    #[serde(default = "default_language")]
+    pub language: String,
+    /// M41-3 (journal#570, #763): Selectable Voice Engine (`cloud_openai`, `local_xtts_cuda`, `local_lightweight_cpu`).
+    #[serde(default)]
+    pub voice_engine: VoiceEngineChoice,
+    #[serde(default = "default_xtts_server_url")]
+    pub xtts_server_url: String,
+    /// M42-3 (journal#771, #778): Optional Streaming RVC Voice-to-Voice augmentation (local RTX or remote LAN 48GB Linux host).
+    #[serde(default)]
+    pub rvc_enabled: bool,
+    #[serde(default = "default_rvc_server_url")]
+    pub rvc_server_url: String,
+    /// M49-1 (journal#868): Natural NPC speech speed multiplier (`0.75..=1.50`, default `1.28`),
+    /// exported as `VOICE_SPEECH_SPEED` for OpenAI Realtime (`audio.output.speed`) & OpenAI TTS.
+    #[serde(default = "default_voice_speech_speed")]
+    pub voice_speech_speed: f32,
+}
+
+fn default_voice_speech_speed() -> f32 {
+    1.28
+}
+
+fn default_xtts_server_url() -> String {
+    "http://127.0.0.1:17425".to_string()
+}
+
+fn default_rvc_server_url() -> String {
+    "http://127.0.0.1:17426".to_string()
+}
+
+fn default_live_dialogue_model() -> String {
+    LIVE_FAST_MODELS[0].to_string()
+}
+
+fn default_language() -> String {
+    "auto".to_string()
 }
 
 fn default_kg_db_path() -> String {
@@ -96,6 +237,14 @@ impl Default for LauncherConfig {
             dashboard_addr: default_dashboard_addr(),
             debug_mode: false,
             universal_mortality: false,
+            fast_live_dialogue_enabled: false,
+            live_dialogue_model: default_live_dialogue_model(),
+            language: default_language(),
+            voice_engine: VoiceEngineChoice::CloudOpenAi,
+            xtts_server_url: default_xtts_server_url(),
+            rvc_enabled: false,
+            rvc_server_url: default_rvc_server_url(),
+            voice_speech_speed: default_voice_speech_speed(),
         }
     }
 }
@@ -136,6 +285,25 @@ impl LauncherConfig {
             .unwrap_or(17421)
     }
 
+    /// Resolves the effective OpenAI API key from GUI config, process env, or `.env`
+    /// (`OPENAI_API_KEY` or `LLM_API_KEY` starting with `sk-`).
+    pub fn resolved_openai_api_key(&self, project_root: &Path) -> String {
+        if !self.openai_api_key.trim().is_empty() {
+            return self.openai_api_key.trim().to_string();
+        }
+        if let Ok(v) = std::env::var("OPENAI_API_KEY")
+            && !v.trim().is_empty()
+        {
+            return v.trim().to_string();
+        }
+        read_dotenv_key(project_root, "OPENAI_API_KEY")
+            .or_else(|| {
+                read_dotenv_key(project_root, "LLM_API_KEY")
+                    .filter(|k| k.starts_with("sk-"))
+            })
+            .unwrap_or_default()
+    }
+
     /// Loads `data/launcher_config.json` (falling back to defaults) and populates `openai_api_key` from `.env` if empty.
     pub fn load_or_default(project_root: &Path) -> Self {
         let cfg_path = config_file_path(project_root);
@@ -144,6 +312,16 @@ impl LauncherConfig {
             .and_then(|raw| serde_json::from_str::<LauncherConfig>(&raw).ok())
             .unwrap_or_default();
 
+        if cfg.openai_model.trim().eq_ignore_ascii_case("gpt-5-nano")
+            || cfg.openai_model.trim().eq_ignore_ascii_case("gpt-4.1-nano")
+        {
+            cfg.openai_model = "gpt-5.4-nano".to_string();
+        }
+        if cfg.live_dialogue_model.trim().eq_ignore_ascii_case("gpt-5-nano")
+            || cfg.live_dialogue_model.trim().eq_ignore_ascii_case("gpt-4.1-nano")
+        {
+            cfg.live_dialogue_model = "gpt-5.4-nano".to_string();
+        }
         if cfg.openai_api_key.trim().is_empty() {
             if let Ok(k) = std::env::var("OPENAI_API_KEY") {
                 if !k.trim().is_empty() {
@@ -233,6 +411,77 @@ impl LauncherConfig {
                 env.push(("DIRECTOR_LLM_API_KEY".to_string(), api_key));
             }
         }
+
+        if self.fast_live_dialogue_enabled {
+            let raw_live_model = if self.live_dialogue_model.trim().is_empty() {
+                LIVE_FAST_MODELS[0].to_string()
+            } else {
+                self.live_dialogue_model.trim().to_string()
+            };
+            let is_streaming = raw_live_model.to_ascii_lowercase().contains("(streaming)");
+            let live_model = raw_live_model
+                .replace(" (Streaming)", "")
+                .replace(" (streaming)", "")
+                .trim()
+                .to_string();
+            let is_realtime = live_model.to_ascii_lowercase().contains("realtime");
+            let live_provider = if is_realtime && is_streaming {
+                "openai-realtime-stream"
+            } else if is_realtime {
+                "openai-realtime"
+            } else {
+                "openai"
+            };
+            let live_base_url = if is_realtime {
+                "wss://api.openai.com/v1/realtime".to_string()
+            } else {
+                normalize_host(&self.openai_host, DEFAULT_OPENAI_HOST)
+            };
+            let live_api_key = self.resolved_openai_api_key(project_root);
+            env.push(("LIVE_LLM_PROVIDER".to_string(), live_provider.to_string()));
+            env.push(("LIVE_LLM_MODEL".to_string(), live_model));
+            env.push(("LIVE_LLM_BASE_URL".to_string(), live_base_url));
+            if !live_api_key.is_empty() {
+                env.push(("LIVE_LLM_API_KEY".to_string(), live_api_key));
+            }
+        }
+
+        let lang = self.language.trim();
+        if !lang.is_empty() && !lang.eq_ignore_ascii_case("auto") {
+            env.push(("SKYRIM_AI_LANGUAGE".to_string(), lang.to_string()));
+        }
+
+        env.push((
+            "TTS_ENGINE".to_string(),
+            self.voice_engine.env_value().to_string(),
+        ));
+        if !self.xtts_server_url.trim().is_empty() {
+            env.push((
+                "XTTS_SERVER_URL".to_string(),
+                self.xtts_server_url.trim().to_string(),
+            ));
+        }
+
+        env.push((
+            "RVC_ENABLED".to_string(),
+            if self.rvc_enabled { "1" } else { "0" }.to_string(),
+        ));
+        if !self.rvc_server_url.trim().is_empty() {
+            env.push((
+                "RVC_SERVER_URL".to_string(),
+                self.rvc_server_url.trim().to_string(),
+            ));
+        }
+
+        let clamped_speed = if self.voice_speech_speed.is_finite() {
+            self.voice_speech_speed.clamp(0.25, 1.50)
+        } else {
+            default_voice_speech_speed()
+        };
+        env.push((
+            "VOICE_SPEECH_SPEED".to_string(),
+            format!("{clamped_speed:.2}"),
+        ));
 
         env
     }
@@ -442,6 +691,126 @@ mod tests {
             oai_env.get("OPENAI_API_KEY").map(String::as_str),
             Some("sk-test-123")
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn m39_4_launcher_maps_streaming_and_buffered_realtime_options_independently() {
+        let tmp = std::env::temp_dir().join(format!(
+            "skyrim_ai_launcher_stream_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+
+        // 1. Streaming option -> openai-realtime-stream + stripped model name
+        let mut stream_cfg = LauncherConfig::default();
+        stream_cfg.fast_live_dialogue_enabled = true;
+        stream_cfg.live_dialogue_model = "gpt-realtime-mini (Streaming)".to_string();
+        let s_env: std::collections::HashMap<_, _> =
+            stream_cfg.build_sidecar_env(&tmp).into_iter().collect();
+        assert_eq!(
+            s_env.get("LIVE_LLM_PROVIDER").map(String::as_str),
+            Some("openai-realtime-stream")
+        );
+        assert_eq!(
+            s_env.get("LIVE_LLM_MODEL").map(String::as_str),
+            Some("gpt-realtime-mini")
+        );
+
+        // 2. Buffered rollback option -> openai-realtime untouched
+        let mut buf_cfg = LauncherConfig::default();
+        buf_cfg.fast_live_dialogue_enabled = true;
+        buf_cfg.live_dialogue_model = "gpt-realtime-mini".to_string();
+        let b_env: std::collections::HashMap<_, _> =
+            buf_cfg.build_sidecar_env(&tmp).into_iter().collect();
+        assert_eq!(
+            b_env.get("LIVE_LLM_PROVIDER").map(String::as_str),
+            Some("openai-realtime")
+        );
+        assert_eq!(
+            b_env.get("LIVE_LLM_MODEL").map(String::as_str),
+            Some("gpt-realtime-mini")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn m42_3_launcher_rvc_toggle_and_remote_lan_url_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!(
+            "skyrim_ai_launcher_rvc_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+
+        let mut cfg = LauncherConfig::default();
+        cfg.voice_engine = VoiceEngineChoice::LocalXttsCuda;
+        cfg.rvc_enabled = true;
+        cfg.rvc_server_url = "http://192.168.1.48:17426".to_string();
+        cfg.save(&tmp).expect("save launcher config with RVC");
+
+        let loaded = LauncherConfig::load_or_default(&tmp);
+        assert_eq!(loaded.voice_engine, VoiceEngineChoice::LocalXttsCuda);
+        assert!(loaded.rvc_enabled);
+        assert_eq!(loaded.rvc_server_url, "http://192.168.1.48:17426");
+
+        let env: std::collections::HashMap<_, _> =
+            loaded.build_sidecar_env(&tmp).into_iter().collect();
+        assert_eq!(env.get("TTS_ENGINE").map(String::as_str), Some("local_xtts_cuda"));
+        assert_eq!(env.get("RVC_ENABLED").map(String::as_str), Some("1"));
+        assert_eq!(
+            env.get("RVC_SERVER_URL").map(String::as_str),
+            Some("http://192.168.1.48:17426")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn m43_1_launcher_all_four_ports_and_urls_roundtrip_and_env() {
+        let tmp = std::env::temp_dir().join(format!(
+            "skyrim_ai_launcher_ports_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+
+        let mut cfg = LauncherConfig::default();
+        cfg.sidecar_addr = "127.0.0.1:18420".to_string();
+        cfg.dashboard_addr = "0.0.0.0:18421".to_string();
+        cfg.xtts_server_url = "http://192.168.1.48:18425".to_string();
+        cfg.rvc_server_url = "http://192.168.1.48:18426".to_string();
+        cfg.rvc_enabled = true;
+        cfg.save(&tmp).expect("save custom ports config");
+
+        let loaded = LauncherConfig::load_or_default(&tmp);
+        assert_eq!(loaded.sidecar_addr, "127.0.0.1:18420");
+        assert_eq!(loaded.dashboard_addr, "0.0.0.0:18421");
+        assert_eq!(loaded.xtts_server_url, "http://192.168.1.48:18425");
+        assert_eq!(loaded.rvc_server_url, "http://192.168.1.48:18426");
+
+        let env: std::collections::HashMap<_, _> =
+            loaded.build_sidecar_env(&tmp).into_iter().collect();
+        assert_eq!(env.get("SIDECAR_ADDR").map(String::as_str), Some("127.0.0.1:18420"));
+        assert_eq!(env.get("DASHBOARD_ADDR").map(String::as_str), Some("0.0.0.0:18421"));
+        assert_eq!(
+            env.get("XTTS_SERVER_URL").map(String::as_str),
+            Some("http://192.168.1.48:18425")
+        );
+        assert_eq!(
+            env.get("RVC_SERVER_URL").map(String::as_str),
+            Some("http://192.168.1.48:18426")
+        );
+        assert_eq!(env.get("VOICE_SPEECH_SPEED").map(String::as_str), Some("1.28"));
+
+        let mut fast = loaded;
+        fast.voice_speech_speed = 1.35;
+        fast.save(&tmp).expect("save fast speed");
+        let loaded_fast = LauncherConfig::load_or_default(&tmp);
+        assert!((loaded_fast.voice_speech_speed - 1.35).abs() < 1e-4);
+        let env_fast: std::collections::HashMap<_, _> =
+            loaded_fast.build_sidecar_env(&tmp).into_iter().collect();
+        assert_eq!(env_fast.get("VOICE_SPEECH_SPEED").map(String::as_str), Some("1.35"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -69,4 +69,11 @@ plugin/build/
 # Android build artifacts & local logs
 mobile/android/app/build/
 sidecar_live.log
+*.log
 .harness/proofs/
+
+# Python virtual environments, caches & local pretrained trainer assets
+.venv/
+__pycache__/
+tools/rvc_trainer/assets/
+SkyrimAIVoiceMod/

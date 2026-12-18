@@ -133,6 +133,8 @@ target_link_libraries(${PROJECT_NAME}
         CommonLibSSE::CommonLibSSE
         winhttp
         xaudio2
+        winmm
+        gdiplus
 )
 
 # Настройки компиляции

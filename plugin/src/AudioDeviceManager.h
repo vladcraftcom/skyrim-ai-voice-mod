@@ -37,6 +37,22 @@ public:
     
     // Инициализация (вызывать при загрузке плагина)
     void Initialize();
+
+    // M38-2 (journal#700, #703): Real PC Push-to-Talk 16kHz 16-bit mono WAV capture (WinMM)
+    bool StartPttCapture();
+    std::vector<uint8_t> StopPttCaptureAndBuildWav();
+    bool IsPttRecording() const;
+    bool PostPttWavToSidecar(const std::vector<uint8_t>& wavBytes, std::string* outResponse = nullptr);
+
+    // M38-2: Sony DualSense (VID 0x054C, PID 0x0CE6/0x0DF2) Mute/Mic button Raw Input monitor
+    void StartDualSenseMicMonitor();
+    bool IsDualSenseMicHeld() const;
+
+    // Silent no-op (beep removed per user playtest feedback, journal#714)
+    void PlayPttCue(bool starting);
+
+    // 50%-translucent Skyrim-crosshair-colored PNG microphone HUD overlay under the center crosshair
+    void SetMicHudOverlayVisible(bool visible);
     
 private:
     AudioDeviceManager() = default;

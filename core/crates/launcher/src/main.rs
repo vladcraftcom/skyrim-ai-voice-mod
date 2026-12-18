@@ -5,8 +5,9 @@ mod process_manager;
 
 use adapter_transport_ws::EnvHttpDebugCallback;
 use config::{
-    detect_ollama_binary, detect_project_root, is_local_host, AdapterChoice, LauncherConfig,
-    OPENAI_MODELS, RECOMMENDED_OLLAMA_MODELS,
+    detect_ollama_binary, detect_project_root, is_local_host, world_language_label, AdapterChoice,
+    LIVE_FAST_MODELS, LauncherConfig, OPENAI_MODELS, RECOMMENDED_OLLAMA_MODELS, VoiceEngineChoice,
+    WORLD_LANGUAGES,
 };
 use domain::DebugCallbackPort;
 use eframe::egui;
@@ -21,6 +22,7 @@ enum AsyncEvent {
     StartFinished(Result<StackStatus, String>),
     StopFinished,
     PullFinished(Result<String, String>),
+    VoiceNodesChecked(String),
 }
 
 struct SkyrimAiLauncherApp {
@@ -33,6 +35,7 @@ struct SkyrimAiLauncherApp {
 
     ollama_models: Vec<String>,
     connection_result: Option<ConnectionTestResult>,
+    voice_nodes_status: Option<String>,
     busy_action: Option<String>,
     show_logs: bool,
 
@@ -64,6 +67,7 @@ impl SkyrimAiLauncherApp {
             debug_cb,
             ollama_models: Vec::new(),
             connection_result: None,
+            voice_nodes_status: None,
             busy_action: None,
             show_logs: true,
             tx,
@@ -76,11 +80,62 @@ impl SkyrimAiLauncherApp {
         app
     }
 
+    fn emit_ports_configured(&self) {
+        let cb = self.debug_cb.clone();
+        let payload = serde_json::json!({
+            "sidecar_addr": self.cfg.sidecar_addr,
+            "dashboard_addr": self.cfg.dashboard_addr,
+            "xtts_server_url": self.cfg.xtts_server_url,
+            "rvc_server_url": self.cfg.rvc_server_url,
+        });
+        self.runtime.spawn(async move {
+            cb.emit("launcher:ports_configured", payload).await;
+        });
+    }
+
+    fn trigger_check_voice_nodes(&mut self) {
+        self.voice_nodes_status = Some("Checking XTTS & RVC...".to_string());
+        let xtts_url = self.cfg.xtts_server_url.trim_end_matches('/').to_string();
+        let rvc_url = self.cfg.rvc_server_url.trim_end_matches('/').to_string();
+        let tx = self.tx.clone();
+        self.runtime.spawn(async move {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(2))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new());
+            let probe = |url: String| {
+                let c = client.clone();
+                async move {
+                    if url.is_empty() {
+                        return "unset".to_string();
+                    }
+                    match c.get(format!("{url}/health")).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let dev = r
+                                .json::<serde_json::Value>()
+                                .await
+                                .ok()
+                                .and_then(|v| v.get("device").and_then(|d| d.as_str()).map(str::to_string))
+                                .unwrap_or_else(|| "ok".to_string());
+                            format!("OK ({dev})")
+                        }
+                        Ok(r) => format!("HTTP {}", r.status().as_u16()),
+                        Err(_) => "offline".to_string(),
+                    }
+                }
+            };
+            let (xtts_st, rvc_st) = tokio::join!(probe(xtts_url), probe(rvc_url));
+            let _ = tx.send(AsyncEvent::VoiceNodesChecked(format!(
+                "XTTS: {xtts_st}  |  RVC: {rvc_st}"
+            )));
+        });
+    }
+
     fn trigger_test_connection(&mut self) {
         self.busy_action = Some("Testing connection...".to_string());
         let adapter = self.cfg.adapter;
         let host = self.cfg.active_host().to_string();
-        let api_key = self.cfg.openai_api_key.clone();
+        let api_key = self.cfg.resolved_openai_api_key(&self.project_root);
         let debug_cb = self.debug_cb.clone();
         let tx = self.tx.clone();
         self.runtime.spawn(async move {
@@ -91,6 +146,7 @@ impl SkyrimAiLauncherApp {
 
     fn trigger_start(&mut self) {
         let _ = self.cfg.save(&self.project_root);
+        self.emit_ports_configured();
         self.busy_action = Some("Starting AI stack...".to_string());
         let cfg = self.cfg.clone();
         let root = self.project_root.clone();
@@ -197,6 +253,9 @@ impl SkyrimAiLauncherApp {
                             }
                         }
                     }
+                }
+                AsyncEvent::VoiceNodesChecked(status) => {
+                    self.voice_nodes_status = Some(status);
                 }
             }
         }
@@ -338,7 +397,172 @@ impl eframe::App for SkyrimAiLauncherApp {
                     });
                     ui.end_row();
 
-                    // Row 4: Debug Mode boolean toggle (off by default so harness callbacks never flood during play)
+                    // Row 4: Language Dropdown (all major world languages + Auto-detect)
+                    ui.label("Language:");
+                    ui.add_enabled_ui(inputs_enabled, |ui| {
+                        let prev_lang = self.cfg.language.clone();
+                        egui::ComboBox::from_id_salt("language_combo")
+                            .selected_text(world_language_label(&self.cfg.language))
+                            .width(260.0)
+                            .show_ui(ui, |ui| {
+                                for (code, label) in WORLD_LANGUAGES {
+                                    ui.selectable_value(
+                                        &mut self.cfg.language,
+                                        (*code).to_string(),
+                                        *label,
+                                    );
+                                }
+                            });
+                        if self.cfg.language != prev_lang {
+                            let _ = self.cfg.save(&self.project_root);
+                        }
+                    });
+                    ui.end_row();
+
+                    // Row 4b: Voice Engine Dropdown (Cloud OpenAI / Local XTTS-v2 CUDA / Local Lightweight CPU)
+                    ui.label("Voice Engine:");
+                    ui.add_enabled_ui(inputs_enabled, |ui| {
+                        let prev_ve = self.cfg.voice_engine;
+                        egui::ComboBox::from_id_salt("voice_engine_combo")
+                            .selected_text(self.cfg.voice_engine.label())
+                            .width(260.0)
+                            .show_ui(ui, |ui| {
+                                for choice in [
+                                    VoiceEngineChoice::CloudOpenAi,
+                                    VoiceEngineChoice::LocalXttsCuda,
+                                    VoiceEngineChoice::LocalLightweightCpu,
+                                ] {
+                                    ui.selectable_value(
+                                        &mut self.cfg.voice_engine,
+                                        choice,
+                                        choice.label(),
+                                    );
+                                }
+                            });
+                        if self.cfg.voice_engine != prev_ve {
+                            let _ = self.cfg.save(&self.project_root);
+                        }
+                    });
+                    ui.end_row();
+
+                    // Row 4c: Optional Streaming RVC Voice-to-Voice (local RTX GPU or remote LAN Linux host)
+                    ui.label("RVC Voice-to-Voice:");
+                    ui.add_enabled_ui(inputs_enabled, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .checkbox(&mut self.cfg.rvc_enabled, "Enable RVC (.pth)")
+                                .on_hover_text("Pipes OpenAI Realtime 24kHz PCM chunks through local/Docker RVC v2 Skyrim voice models (127.0.0.1:17426 or remote LAN Linux IP).")
+                                .changed()
+                            {
+                                let _ = self.cfg.save(&self.project_root);
+                            }
+                            if self.cfg.rvc_enabled {
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.cfg.rvc_server_url)
+                                        .desired_width(175.0)
+                                        .hint_text("http://127.0.0.1:17426"),
+                                );
+                                if resp.changed() {
+                                    let _ = self.cfg.save(&self.project_root);
+                                }
+                            }
+                        });
+                    });
+                    ui.end_row();
+
+                    // Row 4c-2: Natural NPC Speech Speed (M49-1, journal#868)
+                    ui.label("Speech Speed:");
+                    ui.add_enabled_ui(inputs_enabled, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut self.cfg.voice_speech_speed, 0.75..=1.50)
+                                        .step_by(0.02)
+                                        .suffix("x"),
+                                )
+                                .on_hover_text("Controls OpenAI Realtime & TTS speaking tempo (1.28x default for snappy natural Skyrim dialogue; RVC preserves this tempo).")
+                                .changed()
+                            {
+                                let _ = self.cfg.save(&self.project_root);
+                            }
+                            if ui.small_button("Reset 1.28x").clicked() {
+                                self.cfg.voice_speech_speed = 1.28;
+                                let _ = self.cfg.save(&self.project_root);
+                            }
+                        });
+                    });
+                    ui.end_row();
+
+                    // Row 4d: Editable Ports & Voice Node Endpoints (Sidecar, Dashboard, XTTS, RVC + Health Probe)
+                    ui.label("Ports & Nodes:");
+                    ui.add_enabled_ui(inputs_enabled, |ui| {
+                        egui::CollapsingHeader::new("Edit All Ports & Voice Node URLs")
+                            .id_salt("ports_and_nodes_header")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                egui::Grid::new("ports_nodes_grid")
+                                    .num_columns(2)
+                                    .spacing([8.0, 4.0])
+                                    .show(ui, |ui| {
+                                        let mut changed = false;
+                                        ui.label("Sidecar WS:");
+                                        changed |= ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut self.cfg.sidecar_addr)
+                                                    .desired_width(190.0)
+                                                    .hint_text("127.0.0.1:17420"),
+                                            )
+                                            .changed();
+                                        ui.end_row();
+
+                                        ui.label("Dashboard HTTP:");
+                                        changed |= ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut self.cfg.dashboard_addr)
+                                                    .desired_width(190.0)
+                                                    .hint_text("0.0.0.0:17421"),
+                                            )
+                                            .changed();
+                                        ui.end_row();
+
+                                        ui.label("XTTS Server URL:");
+                                        changed |= ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut self.cfg.xtts_server_url)
+                                                    .desired_width(190.0)
+                                                    .hint_text("http://127.0.0.1:17425"),
+                                            )
+                                            .changed();
+                                        ui.end_row();
+
+                                        ui.label("RVC Server URL:");
+                                        changed |= ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut self.cfg.rvc_server_url)
+                                                    .desired_width(190.0)
+                                                    .hint_text("http://127.0.0.1:17426"),
+                                            )
+                                            .changed();
+                                        ui.end_row();
+
+                                        if changed {
+                                            let _ = self.cfg.save(&self.project_root);
+                                            self.emit_ports_configured();
+                                        }
+                                    });
+                                ui.horizontal(|ui| {
+                                    if ui.button("Check XTTS / RVC Health").clicked() {
+                                        self.trigger_check_voice_nodes();
+                                    }
+                                    if let Some(st) = &self.voice_nodes_status {
+                                        ui.label(st);
+                                    }
+                                });
+                            });
+                    });
+                    ui.end_row();
+
+                    // Row 5: Debug Mode boolean toggle (off by default so harness callbacks never flood during play)
                     ui.label("Debug Mode:");
                     ui.add_enabled_ui(inputs_enabled, |ui| {
                         if ui
@@ -366,6 +590,66 @@ impl eframe::App for SkyrimAiLauncherApp {
                         }
                     });
                     ui.end_row();
+
+                    // Row 6: Live Dialogue Adapter (Fast Realtime / Nano vs Same as Background, M37-3 #687)
+                    ui.label("Live Dialogue:");
+                    ui.add_enabled_ui(inputs_enabled, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .checkbox(
+                                    &mut self.cfg.fast_live_dialogue_enabled,
+                                    "Fast Live API",
+                                )
+                                .on_hover_text("Routes 1-on-1 live dialogues & street crowd chat to ultra-fast OpenAI Realtime/Nano API while keeping background worldview/Director on the AI Adapter above (shared per-NPC history).")
+                                .changed()
+                            {
+                                let _ = self.cfg.save(&self.project_root);
+                            }
+                            if self.cfg.fast_live_dialogue_enabled {
+                                egui::ComboBox::from_id_salt("live_fast_model_combo")
+                                    .selected_text(&self.cfg.live_dialogue_model)
+                                    .width(175.0)
+                                    .show_ui(ui, |ui| {
+                                        for m in LIVE_FAST_MODELS {
+                                            if ui
+                                                .selectable_label(
+                                                    self.cfg.live_dialogue_model == *m,
+                                                    *m,
+                                                )
+                                                .clicked()
+                                            {
+                                                self.cfg.live_dialogue_model = (*m).to_string();
+                                                let _ = self.cfg.save(&self.project_root);
+                                            }
+                                        }
+                                    });
+                            } else {
+                                ui.weak("(same as AI Adapter)");
+                            }
+                        });
+                    });
+                    ui.end_row();
+
+                    // Row 7: Optional OpenAI API Key field when OpenAI or Fast Live API is active
+                    if self.cfg.adapter == AdapterChoice::OpenAi
+                        || self.cfg.fast_live_dialogue_enabled
+                    {
+                        ui.label("OpenAI Key:");
+                        ui.add_enabled_ui(inputs_enabled, |ui| {
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.cfg.openai_api_key)
+                                        .password(true)
+                                        .hint_text("sk-... (or from .env)")
+                                        .desired_width(260.0),
+                                )
+                                .changed()
+                            {
+                                let _ = self.cfg.save(&self.project_root);
+                            }
+                        });
+                        ui.end_row();
+                    }
                 });
 
             // Inline connection test feedback

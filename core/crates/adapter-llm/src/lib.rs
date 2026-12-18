@@ -1,3 +1,10 @@
+pub mod realtime;
+pub mod realtime_stream;
+pub use realtime::{DEFAULT_REALTIME_MODEL, DEFAULT_REALTIME_URL, OpenAiRealtimeLlm};
+pub use realtime_stream::{
+    OpenAiRealtimeStreamingAdapter, StreamingVoiceTurnResult, extract_pcm_and_resample_to_24k,
+};
+
 use async_trait::async_trait;
 use domain::{
     DebugCallbackPort, DomainError, DomainResult, LLMPort, LlmMessage, LlmRequest, LlmResponse,
@@ -115,11 +122,23 @@ impl OpenAiCompatibleLlm {
             .timeout(Duration::from_secs(DEFAULT_LLM_TIMEOUT_SECS))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let model_raw = model.into();
+        let model_str = if model_raw.trim().eq_ignore_ascii_case("gpt-5-nano")
+            || model_raw.trim().eq_ignore_ascii_case("gpt-4.1-nano")
+        {
+            tracing::warn!(
+                old_model = %model_raw,
+                "Deprecated OpenAI model (HTTP 404); auto-migrating to `gpt-5.4-nano`"
+            );
+            "gpt-5.4-nano".to_string()
+        } else {
+            model_raw
+        };
         Self {
             client,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             api_key,
-            model: RwLock::new(model.into()),
+            model: RwLock::new(model_str),
         }
     }
 
@@ -194,7 +213,10 @@ struct ChatCompletionRequest {
     messages: Vec<ChatMessage>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<OpenAiTool>,
-    temperature: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     user: Option<String>,
 }
@@ -394,11 +416,27 @@ impl LLMPort for OpenAiCompatibleLlm {
         }
 
         let active_model = self.model.read().unwrap().clone();
+        let lower_model = active_model.to_ascii_lowercase();
+        // OpenAI GPT-5 & o-series reasoning models reject custom `temperature: 0.7` with HTTP 400.
+        let supports_custom_temperature = !(lower_model.starts_with("gpt-5")
+            || lower_model.starts_with("o1")
+            || lower_model.starts_with("o3")
+            || lower_model.starts_with("o4"));
+        let reasoning_effort = if lower_model.starts_with("gpt-5") {
+            Some("low".to_string())
+        } else {
+            None
+        };
         let body = ChatCompletionRequest {
             model: active_model,
             messages,
             tools,
-            temperature: 0.7,
+            temperature: if supports_custom_temperature {
+                Some(0.7)
+            } else {
+                None
+            },
+            reasoning_effort,
             user: request.conversation_id.clone(),
         };
 
@@ -969,5 +1007,108 @@ mod tests {
         let out = llm.generate(req).await.unwrap();
         assert_eq!(out.reply_text, "Привет из локальной Ollama!");
         server.await.unwrap();
+    }
+
+    #[test]
+    fn m40_3_gpt5_nano_request_sets_reasoning_effort_low_and_omits_temperature() {
+        let req = ChatCompletionRequest {
+            model: "gpt-5-nano".into(),
+            messages: vec![],
+            tools: vec![],
+            temperature: None,
+            reasoning_effort: Some("low".into()),
+            user: None,
+        };
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["reasoning_effort"], "low");
+        assert!(v.get("temperature").is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "hits live OpenAI gpt-5-nano chat/completions using key from .env"]
+    async fn live_gpt5_nano_json_contract_smoke_test() {
+        let key = std::env::var("OPENAI_API_KEY")
+            .ok()
+            .filter(|s| s.trim().starts_with("sk-"))
+            .or_else(|| {
+                let env_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("..")
+                    .join("..")
+                    .join("..")
+                    .join(".env");
+                let text = std::fs::read_to_string(env_path).ok()?;
+                for line in text.lines() {
+                    let trimmed = line.trim();
+                    for prefix in ["OPENAI_API_KEY=", "LLM_API_KEY="] {
+                        if let Some(rest) = trimmed.strip_prefix(prefix) {
+                            let v = rest.trim().trim_matches('"').trim_matches('\'');
+                            if v.starts_with("sk-") {
+                                return Some(v.to_string());
+                            }
+                        }
+                    }
+                }
+                None
+            })
+            .expect("OpenAI sk- key required in env or .env");
+
+        let llm = OpenAiCompatibleLlm::new("https://api.openai.com/v1", "gpt-5.4-nano", Some(key));
+        let req = LlmRequest {
+            npc: domain::NpcProfile {
+                id: "global_director".into(),
+                name: "ConsequenceDirector".into(),
+                race: "System".into(),
+                gender: "Neutral".into(),
+                current_location: "whiterun".into(),
+                factions: vec![],
+                traits: vec![],
+                base_lore: "Skyrim world director".into(),
+                player_relationship: 0.0,
+                capabilities: vec![],
+                voice_profile: None,
+                backstory: String::new(),
+                motivations: vec![],
+                values_and_taboos: vec![],
+                speech_style: String::new(),
+                social_links: vec![],
+                knowledge_boundaries: vec![],
+                quest_archetypes: vec![],
+                is_dead: false,
+                birthsign: None,
+                mood_score: 50,
+            },
+            knowledge: domain::SubgraphView {
+                commit_id: "c1".into(),
+                viewed_as_npc: None,
+                npc_profile: None,
+                nodes: vec![],
+                edges: vec![],
+                grants: vec![],
+                reputation: None,
+            },
+            scene: domain::SceneContext {
+                location_id: "whiterun".into(),
+                weather: None,
+                game_time_hours: 12.0,
+                player_activity: None,
+                npc_activity: None,
+                nearby_npcs: vec![],
+                nearby_items: vec![],
+            },
+            user_message: "Верни строго JSON: {\"title\": \"Короткое название контракта на русском\", \"item\": \"Уникальный артефакт\"}".into(),
+            system_directives: "Return ONLY a valid raw JSON object in Russian, no markdown.".into(),
+            available_tools: vec![],
+            vision_context: None,
+            history_messages: vec![],
+            turn_messages: vec![],
+            state_augmentation: String::new(),
+            rendered_system_prompt: Some("Return ONLY a valid raw JSON object in Russian, no markdown.".into()),
+            conversation_id: None,
+        };
+        let out = llm.generate(req).await.expect("live gpt-5-nano call should succeed");
+        println!("LIVE_GPT5_NANO_JSON: {}", out.reply_text);
+        let parsed: serde_json::Value = serde_json::from_str(out.reply_text.trim())
+            .expect("gpt-5-nano must return valid JSON");
+        assert!(parsed.get("title").and_then(|v| v.as_str()).is_some());
     }
 }

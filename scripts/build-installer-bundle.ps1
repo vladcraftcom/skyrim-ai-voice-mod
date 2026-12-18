@@ -18,6 +18,9 @@ Copy-Item -Force (Join-Path $ReleaseDir "Uninstall_SkyrimAIVoiceMod.exe") (Join-
 Copy-Item -Force (Join-Path $ReleaseDir "sidecar.exe") (Join-Path $payloadDir "SkyrimAIVoiceMod\sidecar.exe")
 Copy-Item -Force (Join-Path $ReleaseDir "skyrim-ai-launcher.exe") (Join-Path $payloadDir "SkyrimAIVoiceMod\skyrim-ai-launcher.exe")
 Copy-Item -Force "plugin\build\Release\SkyrimAIVoiceMod.dll" (Join-Path $payloadDir "Data\SKSE\Plugins\SkyrimAIVoiceMod.dll")
+if (Test-Path "SkyrimAIVoiceMod\SKSE\Plugins\SkyrimAIVoiceMod_mic.png") {
+    Copy-Item -Force "SkyrimAIVoiceMod\SKSE\Plugins\SkyrimAIVoiceMod_mic.png" (Join-Path $payloadDir "Data\SKSE\Plugins\SkyrimAIVoiceMod_mic.png")
+}
 Copy-Item -Force "worlds\skyrim\world_pack.json" (Join-Path $payloadDir "SkyrimAIVoiceMod\worlds\skyrim\world_pack.json")
 
 $sealCandidates = @(

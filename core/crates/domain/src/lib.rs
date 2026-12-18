@@ -1,4 +1,5 @@
 pub mod audit;
+pub mod behavior_protocols;
 pub mod consolidation;
 pub mod contract;
 pub mod dialogue_fsm;
@@ -12,6 +13,7 @@ pub mod model;
 pub mod npc_session;
 pub mod orchestrator;
 pub mod perception;
+pub mod personas;
 pub mod ports;
 pub mod prompt_engine;
 pub mod protocol;
@@ -32,6 +34,11 @@ pub use audit::{
     AuditStreamKind, AuditingKgWrapper, AuditingLlmWrapper, NewAuditRecord, NoopSessionAuditPort,
     SessionAuditInfo, SessionAuditPage, SessionAuditPort, SessionAuditQuery, SessionAuditRecord,
     SessionAuditStep,
+};
+pub use behavior_protocols::{
+    COGNITIVE_CLAIM_VERIFICATION_PROTOCOL_DIRECTIVE, SocialVerificationOutcome,
+    SocialVerificationRequest, TOOL_VERIFY_CLAIM_WITH_NPC, parse_social_verification_request,
+    social_verification_tool_definition,
 };
 pub use consolidation::{
     ConsolidationConfig, ConsolidationPromotion, DEFAULT_CONSOLIDATION_COOLDOWN_HOURS,
@@ -63,16 +70,20 @@ pub use npc_session::{
     NpcConversationStore, NpcConversationThread, NpcConversationTurn, NpcSessionCompactionOutcome,
 };
 pub use orchestrator::{
-    AgentOrchestrator, BanterOutcome, PrewarmedContext, TurnOutcome, WorldviewSynthesisOutcome,
-    parse_interact_narration,
+    AgentOrchestrator, BanterOutcome, LlmLane, PrewarmedContext, TurnOutcome,
+    WorldviewSynthesisOutcome, parse_interact_narration,
 };
 pub use perception::{
     DEFAULT_PERCEPTION_TTL_MS, HeardSignal, LivePerceptionStore, NpcLiveAwareness, SeenEntity,
 };
+pub use personas::{
+    FLAGSHIP_SKYRIM_PERSONAS, NpcPersonaCard, ResolvedNpcPersona, resolve_npc_persona,
+};
 pub use ports::*;
 pub use prompt_engine::{
-    PromptBlockKind, PromptOverrideScope, PromptTemplateBlock, PromptTemplateEngine, RenderedBlock,
-    RenderedPrompt, default_global_blocks,
+    ANTI_FOURTH_WALL_AND_NATURAL_SPEECH_DIRECTIVE, PromptBlockKind, PromptOverrideScope,
+    PromptTemplateBlock, PromptTemplateEngine, RenderedBlock, RenderedPrompt,
+    default_global_blocks,
 };
 pub use protocol::{
     BranchingDialogueTree, DialogueBranchChoice, DialogueBranchNode, Envelope, GameCommand,
@@ -1421,6 +1432,7 @@ mod tests {
         let ralof_aw = NpcLiveAwareness {
             npc_id: "ralof".into(),
             base_form_id: None,
+            voice_type: None,
             npc_name: "Ralof".into(),
             location_id: "helgen".into(),
             is_interior: true,
@@ -1467,6 +1479,7 @@ mod tests {
         let guard_aw = NpcLiveAwareness {
             npc_id: "riften_guard".into(),
             base_form_id: None,
+            voice_type: None,
             npc_name: "Riften Guard".into(),
             location_id: "riften".into(),
             is_interior: false,
@@ -1696,6 +1709,7 @@ mod tests {
         orch_obs.live_perception().upsert_observation(NpcLiveAwareness {
             npc_id: "ralof".into(),
             base_form_id: None,
+            voice_type: None,
             npc_name: "Ralof".into(),
             location_id: "riverwood".into(),
             is_interior: false,
@@ -2192,6 +2206,7 @@ mod tests {
         perception.upsert_snapshot(vec![NpcLiveAwareness {
             npc_id: "ralof".into(),
             base_form_id: None,
+            voice_type: None,
             npc_name: "Ralof".into(),
             location_id: "riverwood".into(),
             is_interior: false,
@@ -2229,6 +2244,7 @@ mod tests {
         perception.upsert_snapshot(vec![NpcLiveAwareness {
             npc_id: "ralof".into(),
             base_form_id: None,
+            voice_type: None,
             npc_name: "Ralof".into(),
             location_id: "riverwood".into(),
             is_interior: false,
@@ -2401,6 +2417,7 @@ mod tests {
         perception.upsert_snapshot(vec![NpcLiveAwareness {
             npc_id: "ralof".into(),
             base_form_id: None,
+            voice_type: None,
             npc_name: "Ralof".into(),
             location_id: "riverwood".into(),
             is_interior: false,
@@ -2724,6 +2741,7 @@ mod tests {
         perception.upsert_snapshot(vec![NpcLiveAwareness {
             npc_id: "ralof".into(),
             base_form_id: None,
+            voice_type: None,
             npc_name: "Ralof".into(),
             location_id: "riverwood".into(),
             is_interior: false,
@@ -2811,6 +2829,7 @@ mod tests {
         perception.upsert_snapshot(vec![NpcLiveAwareness {
             npc_id: "ralof".into(),
             base_form_id: None,
+            voice_type: None,
             npc_name: "Ralof".into(),
             location_id: "riverwood".into(),
             is_interior: false,
@@ -2976,5 +2995,528 @@ mod tests {
 
         let recorded = cb.recorded.lock().unwrap();
         assert!(recorded.contains(&"dashboard:trace_recorded".to_string()));
+    }
+
+    #[tokio::test]
+    async fn m37_2_dual_speed_lanes_share_unified_per_npc_conversation_history() {
+        let wp = Arc::new(sample_skyrim_world());
+        let kg = Arc::new(InMemoryKg::new(wp.clone()));
+        let root = kg.init_from_world_pack(&wp, 0.0).await.unwrap();
+        let c1 = kg
+            .append_commit(
+                &root,
+                10.0,
+                "Dragon slain".into(),
+                None,
+                vec![
+                    GraphDelta::UpsertNode(GraphNode {
+                        id: "ev_dragon_m37".into(),
+                        kind: NodeKind::Event,
+                        label: "dragon_slain".into(),
+                        summary: "A dragon was slain near Whiterun.".into(),
+                        game_time: 10.0,
+                        metadata: HashMap::new(),
+                    }),
+                    GraphDelta::GrantAcl(AclGrant {
+                        node_id: "ev_dragon_m37".into(),
+                        scope: AclScope::Npc("ralof".into()),
+                        known_since_game_time: 10.0,
+                        certainty: 1.0,
+                        distortion_note: None,
+                        provenance: Some(EpistemicProvenance::SawFirsthand),
+                    }),
+                ],
+            )
+            .await
+            .unwrap();
+
+        struct RecordingLiveLlm {
+            calls: std::sync::Mutex<Vec<LlmRequest>>,
+        }
+        #[async_trait]
+        impl LLMPort for RecordingLiveLlm {
+            async fn generate(&self, req: LlmRequest) -> DomainResult<LlmResponse> {
+                let step = {
+                    let mut g = self.calls.lock().unwrap();
+                    g.push(req);
+                    g.len()
+                };
+                if step == 1 {
+                    return Ok(LlmResponse {
+                        reply_text: "Wait — let me hand you some coin for the road.".into(),
+                        tool_calls: vec![ToolCall {
+                            id: "call_m37_1".into(),
+                            name: "give_money".into(),
+                            arguments: serde_json::json!({ "amount": 15 }),
+                        }],
+                        relationship_delta: None,
+                        new_trait: None,
+                        usage: None,
+                    });
+                }
+                Ok(LlmResponse {
+                    reply_text: "Take those 15 septims and stay safe near Whiterun.".into(),
+                    tool_calls: vec![],
+                    relationship_delta: None,
+                    new_trait: None,
+                    usage: None,
+                })
+            }
+            fn active_model(&self) -> String {
+                "gpt-realtime-mini".into()
+            }
+        }
+
+        struct RecordingBackgroundLlm {
+            calls: std::sync::Mutex<Vec<LlmRequest>>,
+        }
+        #[async_trait]
+        impl LLMPort for RecordingBackgroundLlm {
+            async fn generate(&self, req: LlmRequest) -> DomainResult<LlmResponse> {
+                self.calls.lock().unwrap().push(req);
+                Ok(LlmResponse {
+                    reply_text: r#"{"stance":"After giving the traveler 15 septims and hearing about the dragon near Whiterun, Ralof trusts them more.","sentiment":"positive","spoken_thought":null}"#.into(),
+                    tool_calls: vec![],
+                    relationship_delta: None,
+                    new_trait: None,
+                    usage: None,
+                })
+            }
+            fn active_model(&self) -> String {
+                "gemma4:e2b".into()
+            }
+        }
+
+        let live_llm = Arc::new(RecordingLiveLlm {
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let bg_llm = Arc::new(RecordingBackgroundLlm {
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let cb = Arc::new(EnvDebugCallback::new());
+
+        let orch = AgentOrchestrator::new(
+            wp,
+            kg,
+            Arc::new(GraphDistancePropagator),
+            bg_llm.clone(),
+            Arc::new(MockTts),
+            Arc::new(MockMcp),
+        )
+        .with_live_llm(live_llm.clone())
+        .with_debug_callback(cb.clone());
+
+        // 1. Live 1-on-1 player dialogue routes EXCLUSIVELY to `live_llm` (gpt-realtime-mini)
+        let scene = SceneContext {
+            location_id: "riverwood".into(),
+            weather: Some("Clear".into()),
+            game_time_hours: 10.2,
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec![],
+            nearby_items: vec![],
+        };
+        let turn = orch
+            .handle_player_input(
+                &c1,
+                &"ralof".into(),
+                "I just helped slay the dragon outside Whiterun, need supplies!",
+                InputMode::Speech,
+                &scene,
+            )
+            .await
+            .unwrap();
+        assert!(turn.reply_text.contains("septims") || turn.reply_text.contains("coin"));
+        assert!(
+            !live_llm.calls.lock().unwrap().is_empty(),
+            "live dialogue must call live_llm"
+        );
+        assert!(
+            bg_llm.calls.lock().unwrap().is_empty(),
+            "live dialogue must NOT call background_llm"
+        );
+        let live_conv_id = live_llm.calls.lock().unwrap()[0]
+            .conversation_id
+            .clone()
+            .expect("live dialogue must have conversation_id");
+
+        // 2. Player walks away -> background worldview reflection routes EXCLUSIVELY to `bg_llm`
+        //    AND receives the exact unified per-NPC conversation history + matching conversation_id!
+        let live_calls_before_bg = live_llm.calls.lock().unwrap().len();
+        let wv = orch
+            .synthesize_worldview_for_npc(
+                &turn.new_commit_id,
+                &"ralof".into(),
+                10.5,
+                &WorldviewSynthesisConfig::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wv.opinions.len(), 1);
+        assert_eq!(
+            live_llm.calls.lock().unwrap().len(),
+            live_calls_before_bg,
+            "background worldview must NOT call live_llm"
+        );
+        let bg_calls = bg_llm.calls.lock().unwrap();
+        assert_eq!(bg_calls.len(), 1, "background worldview must call background_llm");
+        assert_eq!(
+            bg_calls[0].conversation_id.as_deref(),
+            Some(live_conv_id.as_str()),
+            "background worldview must share exact same per-NPC conversation_id"
+        );
+        assert!(
+            bg_calls[0].history_messages.len() >= 2,
+            "background worldview must receive the exact live conversation history (got {})",
+            bg_calls[0].history_messages.len()
+        );
+        let history_joined = serde_json::to_string(&bg_calls[0].history_messages).unwrap();
+        assert!(
+            history_joined.contains("slay the dragon outside Whiterun"),
+            "background worldview history must include player's live utterance"
+        );
+
+        let recorded = cb.recorded.lock().unwrap();
+        assert!(recorded.contains(&"llm:lane_routed".to_string()));
+    }
+
+    #[tokio::test]
+    async fn m41_1_mandatory_fresh_kg_pre_reply_across_standard_and_streaming_lanes() {
+        let wp = Arc::new(sample_skyrim_world());
+        let kg = Arc::new(InMemoryKg::new(wp.clone()));
+        let base = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let cb = Arc::new(EnvDebugCallback::new());
+
+        let llm = Arc::new(ScriptedMultiStepLlm::new(vec![
+            LlmResponse {
+                reply_text: "I heard about the dragon attack!".into(),
+                tool_calls: vec![],
+                relationship_delta: None,
+                new_trait: None,
+                usage: None,
+            },
+            LlmResponse {
+                reply_text: "NONE".into(),
+                tool_calls: vec![],
+                relationship_delta: None,
+                new_trait: None,
+                usage: None,
+            },
+        ]));
+
+        let orch = AgentOrchestrator::new(
+            wp,
+            kg.clone(),
+            Arc::new(GraphDistancePropagator),
+            llm.clone(),
+            Arc::new(MockTts),
+            Arc::new(MockMcp),
+        )
+        .with_debug_callback(cb.clone());
+
+        let scene_t10 = SceneContext {
+            location_id: "riverwood".into(),
+            weather: Some("Clear".into()),
+            game_time_hours: 10.0,
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec![],
+            nearby_items: vec![],
+        };
+
+        // Prewarm at t=10.0 BEFORE a new event is committed.
+        let _ = orch
+            .prewarm_dialogue(&base, &"ralof".into(), &scene_t10)
+            .await
+            .unwrap();
+
+        // Commit a brand-new mid-conversation KG event visible to Ralof in Riverwood.
+        let new_event = WorldEvent {
+            id: "ev_m41_fresh_dragon".into(),
+            event_kind: "crime_committed".into(),
+            actor_id: "player".into(),
+            location_id: "riverwood".into(),
+            game_time: 10.2,
+            summary: "A black dragon burned the Riverwood mill tower!".into(),
+            significance: 0.9,
+            perception_radius_meters: 50.0,
+            perception_channel: PerceptionChannel::Sight,
+            propagation_radius: PropagationRadius::WitnessesOnly,
+            reputation_delta: -15.0,
+            witnesses: vec!["ralof".into()],
+            involved_factions: vec![],
+        };
+        let head_after_event = orch.record_world_event(&base, new_event).await.unwrap();
+
+        // Turn 1 (standard / live lane): MUST query fresh KG and see the new node.
+        let scene_t10_5 = SceneContext {
+            game_time_hours: 10.5,
+            ..scene_t10.clone()
+        };
+        let _ = orch
+            .handle_player_input(
+                &head_after_event,
+                &"ralof".into(),
+                "Any news?",
+                InputMode::Speech,
+                &scene_t10_5,
+            )
+            .await
+            .unwrap();
+
+        {
+            let reqs = llm.seen_requests.lock().unwrap();
+            assert!(
+                reqs[0]
+                    .knowledge
+                    .nodes
+                    .iter()
+                    .any(|n| n.summary.contains("Riverwood mill tower")),
+                "standard/live lane must inject fresh mid-conversation KG commit before replying"
+            );
+            let rendered = reqs[0].rendered_system_prompt.as_deref().unwrap_or("");
+            assert!(
+                rendered.contains("Riverwood mill tower"),
+                "rendered system prompt must contain fresh KG event"
+            );
+        }
+
+        // Turn 2 (streaming voice lane): MUST also query fresh KG and tag PASM state_augmentation.
+        let (_, stream_req) = orch
+            .build_streaming_voice_request(&head_after_event, &"ralof".into(), &scene_t10_5)
+            .await
+            .unwrap();
+        assert!(
+            stream_req
+                .knowledge
+                .nodes
+                .iter()
+                .any(|n| n.summary.contains("Riverwood mill tower")),
+            "streaming voice lane must inject fresh KG commit before replying"
+        );
+        assert!(
+            stream_req.state_augmentation.contains("PASM FRESH KG"),
+            "streaming voice state_augmentation must include PASM FRESH KG marker"
+        );
+
+        let fsm_state = orch.dialogue_fsm().state_for("ralof");
+        assert_eq!(
+            fsm_state.last_kg_commit_id.as_deref(),
+            Some(head_after_event.as_str())
+        );
+        assert!(fsm_state.last_kg_nodes_count > 0);
+
+        let recorded = cb.recorded.lock().unwrap();
+        let refresh_count = recorded
+            .iter()
+            .filter(|e| e.as_str() == "dialogue:kg_refreshed_pre_reply")
+            .count();
+        assert!(
+            refresh_count >= 2,
+            "must emit dialogue:kg_refreshed_pre_reply on both standard and streaming lanes (got {refresh_count})"
+        );
+    }
+
+    #[tokio::test]
+    async fn m50_4_npc_verification_dialogue_gerda_balgruuf_end_to_end() {
+        let mut world = sample_skyrim_world();
+        world.npcs.push(NpcProfile {
+            id: "0x000D16DD".into(),
+            name: "Герда".into(),
+            race: "Nord".into(),
+            gender: "Female".into(),
+            current_location: "whiterun".into(),
+            factions: vec![],
+            traits: vec!["housekeeper".into()],
+            base_lore: "Housekeeper of Dragonsreach.".into(),
+            player_relationship: 5.0,
+            capabilities: vec![],
+            voice_profile: None,
+            backstory: String::new(),
+            motivations: vec![],
+            values_and_taboos: vec![],
+            speech_style: String::new(),
+            social_links: vec![],
+            knowledge_boundaries: vec![],
+            quest_archetypes: vec![],
+            is_dead: false,
+            birthsign: None,
+            mood_score: 50,
+        });
+        world.npcs.push(NpcProfile {
+            id: "0x0001A677".into(),
+            name: "Ярл Балгруф Старший".into(),
+            race: "Nord".into(),
+            gender: "Male".into(),
+            current_location: "whiterun".into(),
+            factions: vec![],
+            traits: vec!["jarl".into()],
+            base_lore: "Jarl of Whiterun.".into(),
+            player_relationship: 10.0,
+            capabilities: vec!["adjust_relationship".into()],
+            voice_profile: None,
+            backstory: String::new(),
+            motivations: vec![],
+            values_and_taboos: vec![],
+            speech_style: String::new(),
+            social_links: vec![],
+            knowledge_boundaries: vec![],
+            quest_archetypes: vec![],
+            is_dead: false,
+            birthsign: None,
+            mood_score: 50,
+        });
+        world.npcs.push(NpcProfile {
+            id: "0x0001B131".into(),
+            name: "Ульфрик Буревестник".into(),
+            race: "Nord".into(),
+            gender: "Male".into(),
+            current_location: "riften".into(),
+            factions: vec![],
+            traits: vec!["jarl".into()],
+            base_lore: "Jarl of Windhelm.".into(),
+            player_relationship: 0.0,
+            capabilities: vec![],
+            voice_profile: None,
+            backstory: String::new(),
+            motivations: vec![],
+            values_and_taboos: vec![],
+            speech_style: String::new(),
+            social_links: vec![],
+            knowledge_boundaries: vec![],
+            quest_archetypes: vec![],
+            is_dead: false,
+            birthsign: None,
+            mood_score: 50,
+        });
+        let wp = Arc::new(world);
+        let kg = Arc::new(InMemoryKg::new(wp.clone()));
+        let c0 = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+
+        let llm = Arc::new(ScriptedMultiStepLlm::new(vec![
+            LlmResponse {
+                reply_text: "Мой ярл, тут один путник говорит, будто вы меня уволили — это правда?!".into(),
+                tool_calls: vec![],
+                relationship_delta: None,
+                new_trait: None,
+                usage: None,
+            },
+            LlmResponse {
+                reply_text: "Что за чушь?! Никого я не увольнял, Герда! Надо проучить этого лжеца.".into(),
+                tool_calls: vec![ToolCall {
+                    id: "tc_rel_1".into(),
+                    name: "adjust_relationship".into(),
+                    arguments: serde_json::json!({
+                        "target": "player",
+                        "delta": -10,
+                        "reason": "Player lied to Gerda claiming the Jarl fired her"
+                    }),
+                }],
+                relationship_delta: None,
+                new_trait: None,
+                usage: None,
+            },
+            LlmResponse {
+                reply_text: "Слава Талосу... Ну и наглец же этот путник!".into(),
+                tool_calls: vec![],
+                relationship_delta: None,
+                new_trait: None,
+                usage: None,
+            },
+        ]));
+
+        let cb = Arc::new(EnvDebugCallback::new());
+        let orch = AgentOrchestrator::new(
+            wp,
+            kg.clone(),
+            Arc::new(GraphDistancePropagator),
+            llm,
+            Arc::new(MockTts),
+            Arc::new(MockMcp),
+        )
+        .with_debug_callback(cb.clone());
+
+        let vreq = SocialVerificationRequest {
+            target_npc: "Ярл Балгруф".into(),
+            claim_summary: "Игрок заявил, что Ярл уволил Герду".into(),
+            question_to_ask: "Мой ярл, вы правда меня уволили?".into(),
+        };
+
+        let outcome = orch
+            .handle_npc_verification_dialogue(
+                &c0,
+                &"0x000D16DD".into(),
+                &"0x0001A677".into(),
+                &vreq,
+                &"whiterun".into(),
+                &["player".into()],
+                10.5,
+            )
+            .await
+            .unwrap();
+
+        assert!(outcome.asker_question_line.contains("уволили"));
+        assert!(outcome.target_reply_line.contains("чушь"));
+        assert!(outcome.asker_closing_line.contains("Талосу"));
+        assert_eq!(outcome.target_tool_calls.len(), 1);
+
+        // Verify Jarl Balgruuf's relationship with player actually dropped via P-4 Gatekeeper (10.0 -> 0.0)
+        let balgruuf_rel = kg
+            .get_relationship(&outcome.commit_id, &"0x0001A677".into(), "player")
+            .await
+            .unwrap();
+        assert!(
+            balgruuf_rel.score < 10.0,
+            "Balgruuf's relationship with lying player must drop from 10.0, got {}",
+            balgruuf_rel.score
+        );
+
+        // Verify [FACT] node is visible to Gerda & Balgruuf, and strictly INVISIBLE to distant Ulfric (INV-1)
+        let gerda_view = kg
+            .query_for_npc(&outcome.commit_id, &"0x000D16DD".into(), 10.6)
+            .await
+            .unwrap();
+        assert!(
+            gerda_view.nodes.iter().any(|n| n.id == outcome.fact_node_id),
+            "Gerda must remember the verified [FACT]"
+        );
+
+        let ulfric_view = kg
+            .query_for_npc(&outcome.commit_id, &"0x0001B131".into(), 10.6)
+            .await
+            .unwrap();
+        assert!(
+            !ulfric_view.nodes.iter().any(|n| n.id == outcome.fact_node_id),
+            "INV-1 violation: distant Ulfric in Windhelm must NOT see Whiterun verification dialogue!"
+        );
+
+        if let Ok(cb_url) = std::env::var("MULTITOOL_CALLBACK_URL")
+            && !cb_url.trim().is_empty()
+        {
+            let payload = serde_json::json!({
+                "uuid": uuid::Uuid::new_v4().to_string(),
+                "type": "notification",
+                "label": "voice:social_verification_verified",
+                "text": serde_json::json!({
+                    "asker": outcome.asker_name,
+                    "target": outcome.target_name,
+                    "balgruuf_player_rel_after": balgruuf_rel.score,
+                    "fact_node_id": outcome.fact_node_id,
+                    "ulfric_blind_inv1": true
+                }).to_string()
+            });
+            let _ = std::process::Command::new("curl")
+                .args([
+                    "-sS",
+                    "-X",
+                    "POST",
+                    "-H",
+                    "Content-Type: application/json",
+                    "-d",
+                    &payload.to_string(),
+                    cb_url.trim(),
+                ])
+                .output();
+        }
     }
 }

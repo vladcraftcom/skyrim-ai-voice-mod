@@ -61,8 +61,7 @@ RE::BSEventNotifyControl DialogueListener::ProcessEvent(
 
         auto dev = AudioDeviceManager::GetSingleton()->GetDefaultInputDevice();
         std::string devName = dev.deviceName.empty() ? "No Mic Detected" : dev.deviceName;
-        std::string hint = std::string("[AI Mic: ") + (micArmed_.load() ? "ON" : "OFF") +
-                           " | Press V to toggle (" + devName + ")]";
+        std::string hint = "[AI Mic: Hold V / DualSense Mic to talk (" + devName + ")]";
         RE::SendHUDMessage::ShowHUDMessage(hint.c_str());
         
         auto* player = RE::PlayerCharacter::GetSingleton();
@@ -120,38 +119,85 @@ RE::BSEventNotifyControl DialogueListener::ProcessEvent(
 }
 
 void DialogueListener::ToggleDialogueMic() {
+    // Kept for legacy command compatibility; primary UX is Hold-to-Talk (M38-2).
     const bool nowOn = !micArmed_.load();
     micArmed_.store(nowOn);
-    auto dev = AudioDeviceManager::GetSingleton()->GetDefaultInputDevice();
-    std::string devName = dev.deviceName.empty() ? "No Mic Detected" : dev.deviceName;
-    std::string msg = nowOn
-        ? ("[AI Mic: ON — " + devName + " (STT capture hook ready)]")
-        : "[AI Mic: OFF]";
-    WriteDebugFile("DialogueListener: " + msg);
-    if (auto* tasks = SKSE::GetTaskInterface()) {
-        tasks->AddTask([msg]() {
-            RE::SendHUDMessage::ShowHUDMessage(msg.c_str());
-        });
-    }
 }
 
 void DialogueListener::StartMicHotkeyWatcher() {
     if (watcherStarted_.exchange(true)) {
         return;
     }
+    AudioDeviceManager::GetSingleton()->StartDualSenseMicMonitor();
     std::thread([this]() {
-        bool prevDown = false;
+        bool wasHeld = false;
+        auto lastHudRefresh = std::chrono::steady_clock::now();
+
+        auto showHud = [](const std::string& msg) {
+            if (auto* tasks = SKSE::GetTaskInterface()) {
+                tasks->AddTask([msg]() {
+                    RE::SendHUDMessage::ShowHUDMessage(msg.c_str());
+                });
+            }
+        };
+
+        auto isBlockingMenuOpen = []() -> bool {
+            auto* ui = RE::UI::GetSingleton();
+            if (!ui) return true;
+            return ui->IsMenuOpen(RE::Console::MENU_NAME) ||
+                   ui->IsMenuOpen(RE::MainMenu::MENU_NAME) ||
+                   ui->IsMenuOpen(RE::JournalMenu::MENU_NAME) ||
+                   ui->IsMenuOpen(RE::InventoryMenu::MENU_NAME) ||
+                   ui->IsMenuOpen(RE::BookMenu::MENU_NAME) ||
+                   ui->IsMenuOpen(RE::MapMenu::MENU_NAME) ||
+                   ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME) ||
+                   ui->IsMenuOpen(RE::MessageBoxMenu::MENU_NAME) ||
+                   ui->IsMenuOpen(RE::SleepWaitMenu::MENU_NAME);
+        };
+
         while (true) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            if (!inDialogue_.load()) {
-                prevDown = false;
-                continue;
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            auto* audio = AudioDeviceManager::GetSingleton();
+
+            const bool keyVDown = (GetAsyncKeyState('V') & 0x8000) != 0;
+            const bool dualSenseMicDown = audio->IsDualSenseMicHeld();
+            const bool pttHeld = (keyVDown || dualSenseMicDown) && !isBlockingMenuOpen();
+
+            if (pttHeld && !wasHeld) {
+                // Push-to-Talk PRESSED: start WinMM 16kHz mono capture + 50% translucent crosshair mic icon
+                if (audio->StartPttCapture()) {
+                    micArmed_.store(true);
+                    audio->SetMicHudOverlayVisible(true);
+                    lastHudRefresh = std::chrono::steady_clock::now();
+                    WriteDebugFile("DialogueListener: PTT START (" +
+                                   std::string(dualSenseMicDown ? "DualSense Mic" : "Key V") + ")");
+                } else {
+                    WriteDebugFile("DialogueListener: PTT failed to open Windows microphone");
+                    showHud("[AI Mic Error] Не удалось открыть микрофон");
+                }
+            } else if (pttHeld && wasHeld) {
+                // Mic icon under crosshair stays smoothly visible while held (no HUD text spam)
+            } else if (!pttHeld && wasHeld) {
+                // Push-to-Talk RELEASED: hide crosshair mic icon, build WAV, upload asynchronously to sidecar
+                micArmed_.store(false);
+                audio->SetMicHudOverlayVisible(false);
+                auto wav = audio->StopPttCaptureAndBuildWav();
+
+                // Ignore accidental < 150ms taps (16000 * 2 * 0.15 = 4800 bytes PCM)
+                if (wav.size() > 44 + 4800) {
+                    std::thread([wav = std::move(wav), showHud]() {
+                        std::string resp;
+                        bool ok = AudioDeviceManager::GetSingleton()->PostPttWavToSidecar(wav, &resp);
+                        if (!ok) {
+                            showHud("[AI Mic] Ошибка отправки голоса в sidecar");
+                        }
+                    }).detach();
+                } else {
+                    WriteDebugFile("DialogueListener: PTT release too short (" + std::to_string(wav.size()) + " bytes), ignored");
+                }
             }
-            const bool down = (GetAsyncKeyState('V') & 0x8000) != 0;
-            if (down && !prevDown) {
-                ToggleDialogueMic();
-            }
-            prevDown = down;
+
+            wasHeld = pttHeld;
         }
     }).detach();
 }

@@ -291,6 +291,7 @@ mod tests {
         NpcLiveAwareness {
             npc_id: npc_id.into(),
             base_form_id: None,
+            voice_type: None,
             npc_name: name.into(),
             location_id: "whiterun".into(),
             is_interior: false,

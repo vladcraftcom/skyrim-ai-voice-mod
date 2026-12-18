@@ -142,7 +142,8 @@ namespace {
             uint32_t chunkSize = 0;
             std::memcpy(&chunkSize, raw.data() + offset + 4, sizeof(uint32_t));
             const size_t payloadOffset = offset + 8;
-            if (payloadOffset + chunkSize > raw.size()) {
+            const bool isDataChunk = (std::memcmp(chunkId, "data", 4) == 0);
+            if (!isDataChunk && payloadOffset + chunkSize > raw.size()) {
                 break;
             }
 
@@ -153,9 +154,17 @@ namespace {
                 if (out.format.wFormatTag == WAVE_FORMAT_PCM && out.format.nChannels >= 1 && out.format.nSamplesPerSec > 0) {
                     foundFmt = true;
                 }
-            } else if (std::memcmp(chunkId, "data", 4) == 0 && chunkSize > 0) {
-                out.pcmData.assign(raw.begin() + payloadOffset, raw.begin() + payloadOffset + chunkSize);
-                foundData = true;
+            } else if (isDataChunk && payloadOffset < raw.size()) {
+                // Handle streaming WAV headers (e.g. OpenAI /v1/audio/speech) where data chunkSize may be 0xFFFFFFFF
+                const size_t avail = raw.size() - payloadOffset;
+                const size_t actualSize = (chunkSize == 0xFFFFFFFFu || chunkSize > avail) ? avail : static_cast<size_t>(chunkSize);
+                if (actualSize > 0) {
+                    out.pcmData.assign(raw.begin() + payloadOffset, raw.begin() + payloadOffset + actualSize);
+                    foundData = true;
+                }
+                if (chunkSize == 0xFFFFFFFFu || chunkSize > avail) {
+                    break;
+                }
             }
 
             const size_t padded = static_cast<size_t>(chunkSize) + (chunkSize % 2);
@@ -206,6 +215,20 @@ namespace {
     struct ActiveVoice {
         IXAudio2SourceVoice* voice = nullptr;
         std::vector<uint8_t> pcmData;
+        std::deque<std::vector<uint8_t>> streamBuffers;
+        std::string streamId;
+        std::string subtitleText;
+        bool isStream = false;
+        bool streamEof = false;
+        bool stanceEngaged = false;
+        bool subtitleActive = false;
+        float latestStreamRms = 0.0f;
+        uint32_t lipSyncTick = 0;
+        uint32_t sampleRate = 24000;
+        uint32_t bitsPerSample = 16;
+        std::chrono::steady_clock::time_point lastStreamActivity = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point lastStanceRefresh = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point lastLipSyncTick = std::chrono::steady_clock::now();
         uint32_t srcChannels = 1;
         RE::FormID actorFormId = 0;
         bool spatial3d = true;
@@ -215,6 +238,155 @@ namespace {
         std::shared_ptr<std::atomic<bool>> refreshInFlight =
             std::make_shared<std::atomic<bool>>(false);
     };
+
+    // M40-2 (journal#720, #742): Compute normalized RMS amplitude (0.0..1.0) from 16-bit PCM samples.
+    float ComputePcm16Rms(const uint8_t* data, size_t byteLen) {
+        if (!data || byteLen < 4) return 0.0f;
+        const size_t sampleCount = byteLen / 2;
+        const size_t step = (std::max<size_t>)(1, sampleCount / 256);
+        double sumSq = 0.0;
+        size_t counted = 0;
+        for (size_t i = 0; i < sampleCount; i += step) {
+            int16_t s = 0;
+            std::memcpy(&s, data + i * 2, sizeof(int16_t));
+            const double norm = static_cast<double>(s) / 32768.0;
+            sumSq += norm * norm;
+            counted++;
+        }
+        if (counted == 0) return 0.0f;
+        const float rms = static_cast<float>(std::sqrt(sumSq / static_cast<double>(counted)));
+        return std::clamp(rms * 4.5f, 0.0f, 1.0f);
+    }
+
+    // M40-2 (journal#720, #742): Audio-driven mouth lip-sync via BSFaceGenAnimationData phonemes.
+    void ApplyLipSyncOnMainThread(RE::FormID actorFormId, float amplitude, uint32_t tick) {
+        auto* actor = ResolveActorOnMainThread(actorFormId);
+        if (!actor || actor->IsDead()) return;
+        auto* fg = actor->GetFaceGenAnimationData();
+        if (!fg) return;
+
+        using Ph = RE::BSFaceGenKeyframeMultiple::Phoneme;
+        if (amplitude < 0.04f) {
+            fg->phenomeKeyFrame.SetValue(Ph::Aah, 0.0f);
+            fg->phenomeKeyFrame.SetValue(Ph::BigAah, 0.0f);
+            fg->phenomeKeyFrame.SetValue(Ph::Oh, 0.0f);
+            fg->phenomeKeyFrame.SetValue(Ph::I, 0.0f);
+            fg->phenomeKeyFrame.isUpdated = true;
+            return;
+        }
+        // Modulate vowel shapes subtly with tick so mouth articulation looks natural, not static.
+        const float wave = 0.5f + 0.5f * std::sin(static_cast<float>(tick) * 0.65f);
+        const float aah = std::clamp(amplitude * (0.55f + 0.35f * wave), 0.0f, 0.95f);
+        const float bigAah = std::clamp(amplitude * 0.45f * (1.0f - wave), 0.0f, 0.70f);
+        const float oh = std::clamp(amplitude * 0.35f * wave, 0.0f, 0.60f);
+        const float ih = std::clamp(amplitude * 0.25f * (1.0f - wave), 0.0f, 0.45f);
+
+        fg->phenomeKeyFrame.SetValue(Ph::Aah, aah);
+        fg->phenomeKeyFrame.SetValue(Ph::BigAah, bigAah);
+        fg->phenomeKeyFrame.SetValue(Ph::Oh, oh);
+        fg->phenomeKeyFrame.SetValue(Ph::I, ih);
+        fg->phenomeKeyFrame.isUpdated = true;
+    }
+
+    void ResetLipSyncOnMainThread(RE::FormID actorFormId) {
+        auto* actor = ResolveActorOnMainThread(actorFormId);
+        if (!actor) return;
+        if (auto* fg = actor->GetFaceGenAnimationData()) {
+            fg->Reset(0.0f, false, true, false, false);
+        }
+    }
+
+    void ScheduleLipSync(RE::FormID actorFormId, float amplitude, uint32_t tick) {
+        if (actorFormId == 0) return;
+        if (auto* taskIfc = SKSE::GetTaskInterface()) {
+            taskIfc->AddTask([actorFormId, amplitude, tick]() {
+                ApplyLipSyncOnMainThread(actorFormId, amplitude, tick);
+            });
+        }
+    }
+
+    void ScheduleLipSyncReset(RE::FormID actorFormId) {
+        if (actorFormId == 0) return;
+        if (auto* taskIfc = SKSE::GetTaskInterface()) {
+            taskIfc->AddTask([actorFormId]() {
+                ResetLipSyncOnMainThread(actorFormId);
+            });
+        }
+    }
+
+    // M40-2 (journal#721, #742): Native vanilla-style Skyrim bottom subtitles via RE::SubtitleManager.
+    void ScheduleSubtitle(RE::FormID actorFormId, const std::string& text, bool show) {
+        if (actorFormId == 0) return;
+        if (auto* taskIfc = SKSE::GetTaskInterface()) {
+            taskIfc->AddTask([actorFormId, text, show]() {
+                auto* subMgr = RE::SubtitleManager::GetSingleton();
+                auto* actor = ResolveActorOnMainThread(actorFormId);
+                if (!subMgr || !actor) return;
+                if (show && !text.empty()) {
+                    subMgr->AddSubtitle(actor, text.c_str(), true);
+                    SKSE::log::info("SpatialAudioPlayer: subtitle shown (actor=0x{:08X}, chars={})", actorFormId, text.size());
+                } else {
+                    subMgr->RemoveSubtitle(actor);
+                    SKSE::log::info("SpatialAudioPlayer: subtitle cleared (actor=0x{:08X})", actorFormId);
+                }
+            });
+        }
+    }
+
+    // M40-1 (journal#720, #741): Stop non-combat NPC movement, turn toward player, and hold gaze
+    // for the full duration of speech; release cleanly on speech finish or combat start.
+    void ApplySpeakingStanceOnMainThread(RE::FormID actorFormId, bool engage, bool isInitialEngage) {
+        auto* actor = ResolveActorOnMainThread(actorFormId);
+        auto* player = RE::PlayerCharacter::GetSingleton();
+        if (!actor || !player || actor == player || actor->IsDead()) {
+            return;
+        }
+        auto& rt = actor->GetActorRuntimeData();
+        if (engage) {
+            if (actor->IsInCombat()) {
+                rt.boolBits.reset(RE::Actor::BOOL_BITS::kHeadingFixed);
+                rt.boolBits.reset(RE::Actor::BOOL_BITS::kShouldRotateToTrack);
+                if (isInitialEngage) {
+                    SKSE::log::info("SpatialAudioPlayer: speaking stance RELEASED (actor=0x{:08X}, reason=in_combat)", actorFormId);
+                }
+                return;
+            }
+            const auto aPos = actor->GetPosition();
+            const auto pPos = player->GetPosition();
+            const float dx = pPos.x - aPos.x;
+            const float dy = pPos.y - aPos.y;
+            if ((dx * dx + dy * dy) > 1.0f) {
+                const float yaw = std::atan2(dx, dy);
+                actor->SetHeading(yaw);
+            }
+            actor->StopMoving(0.0f);
+            rt.boolBits.set(RE::Actor::BOOL_BITS::kHeadingFixed);
+            rt.boolBits.set(RE::Actor::BOOL_BITS::kShouldRotateToTrack);
+            if (auto* proc = rt.currentProcess) {
+                RE::NiPoint3 headPos{pPos.x, pPos.y, pPos.z + 115.0f};
+                proc->SetHeadtrackTarget(actor, headPos);
+            }
+            if (isInitialEngage) {
+                SKSE::log::info("SpatialAudioPlayer: speaking stance ENGAGED (actor=0x{:08X})", actorFormId);
+            }
+        } else {
+            rt.boolBits.reset(RE::Actor::BOOL_BITS::kHeadingFixed);
+            rt.boolBits.reset(RE::Actor::BOOL_BITS::kShouldRotateToTrack);
+            if (!actor->IsInCombat()) {
+                actor->EvaluatePackage(false, false);
+            }
+            SKSE::log::info("SpatialAudioPlayer: speaking stance RELEASED (actor=0x{:08X})", actorFormId);
+        }
+    }
+
+    void ScheduleSpeakingStance(RE::FormID actorFormId, bool engage, bool isInitialEngage) {
+        if (actorFormId == 0) return;
+        if (auto* taskIfc = SKSE::GetTaskInterface()) {
+            taskIfc->AddTask([actorFormId, engage, isInitialEngage]() {
+                ApplySpeakingStanceOnMainThread(actorFormId, engage, isInitialEngage);
+            });
+        }
+    }
 }
 
 SpatialAudioPlayer* SpatialAudioPlayer::GetSingleton() {
@@ -260,7 +432,7 @@ void SpatialAudioPlayer::EnsureWorkerStarted() {
     }
 }
 
-bool SpatialAudioPlayer::PlayWavForActor(RE::FormID actorFormId, const std::string& wavPath, bool spatial3d, bool priority) {
+bool SpatialAudioPlayer::PlayWavForActor(RE::FormID actorFormId, const std::string& wavPath, bool spatial3d, bool priority, const std::string& subtitleText) {
     if (wavPath.empty()) {
         return false;
     }
@@ -269,6 +441,7 @@ bool SpatialAudioPlayer::PlayWavForActor(RE::FormID actorFormId, const std::stri
     PlaybackRequest req{};
     req.actorFormId = actorFormId;
     req.wavPath = wavPath;
+    req.subtitleText = subtitleText;
     req.spatial3d = spatial3d;
     req.priority = priority;
     req.initialSnapshot = CaptureSpatialSnapshotOnMainThread(actorFormId);
@@ -300,6 +473,66 @@ bool SpatialAudioPlayer::PlayWavForActor(RE::FormID actorFormId, const std::stri
     SKSE::log::info("SpatialAudioPlayer: queued '{}' (actor=0x{:08X}, priority={}, queue_len={})",
         wavPath, actorFormId, priority, qLen);
     return true;
+}
+
+bool SpatialAudioPlayer::BeginStream(const std::string& streamId, RE::FormID actorFormId, uint32_t sampleRate, bool spatial3d, bool priority, const std::string& subtitleText) {
+    if (streamId.empty()) {
+        return false;
+    }
+    EnsureWorkerStarted();
+
+    auto st = std::make_shared<PendingStream>();
+    st->streamId = streamId;
+    st->actorFormId = actorFormId;
+    st->sampleRate = (sampleRate >= 8000 && sampleRate <= 48000) ? sampleRate : 24000;
+    st->subtitleText = subtitleText;
+    st->spatial3d = spatial3d;
+    st->priority = priority;
+    st->initialSnapshot = CaptureSpatialSnapshotOnMainThread(actorFormId);
+
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        if (priority) {
+            pendingQueue_.clear();
+            for (auto& old : pendingStreams_) {
+                old->eof = true;
+            }
+        }
+        pendingStreams_.push_back(std::move(st));
+    }
+    SKSE::log::info("SpatialAudioPlayer: stream queued '{}' (actor=0x{:08X}, rate={}, priority={})",
+        streamId, actorFormId, sampleRate, priority);
+    return true;
+}
+
+bool SpatialAudioPlayer::PushStreamChunk(const std::string& streamId, std::vector<uint8_t> pcmBytes) {
+    if (streamId.empty() || pcmBytes.empty()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(queueMutex_);
+    for (auto& st : pendingStreams_) {
+        if (st->streamId == streamId) {
+            st->chunks.push_back(std::move(pcmBytes));
+            return true;
+        }
+    }
+    return false;
+}
+
+void SpatialAudioPlayer::EndStream(const std::string& streamId, const std::string& finalSubtitle) {
+    if (streamId.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(queueMutex_);
+    for (auto& st : pendingStreams_) {
+        if (st->streamId == streamId) {
+            if (!finalSubtitle.empty()) {
+                st->subtitleText = finalSubtitle;
+            }
+            st->eof = true;
+            return;
+        }
+    }
 }
 
 void SpatialAudioPlayer::Shutdown() {
@@ -345,8 +578,149 @@ void SpatialAudioPlayer::WorkerLoop() {
     std::vector<float> matrixBuf(dstChannels * 2, 1.0f);
 
     while (running_.load()) {
+        // 0. M39-3 (journal#726): Live chunked streaming voices take immediate priority.
+        {
+            std::shared_ptr<PendingStream> nextStream;
+            {
+                std::lock_guard<std::mutex> lock(queueMutex_);
+                for (auto& st : pendingStreams_) {
+                    if (!st->started) {
+                        nextStream = st;
+                        break;
+                    }
+                }
+            }
+            if (nextStream && (nextStream->priority || activeVoices.empty())) {
+                if (nextStream->priority && !activeVoices.empty()) {
+                    // Preempt any stale ambient/previous voice immediately!
+                    for (auto& old : activeVoices) {
+                        if (old->stanceEngaged) {
+                            ScheduleSpeakingStance(old->actorFormId, false, false);
+                            old->stanceEngaged = false;
+                        }
+                        if (old->subtitleActive) {
+                            ScheduleSubtitle(old->actorFormId, {}, false);
+                            old->subtitleActive = false;
+                        }
+                        ScheduleLipSyncReset(old->actorFormId);
+                        if (old->voice) {
+                            old->voice->Stop(0);
+                            old->voice->FlushSourceBuffers();
+                            old->voice->DestroyVoice();
+                        }
+                    }
+                    activeVoices.clear();
+                }
+                WAVEFORMATEX fmt{};
+                fmt.wFormatTag = WAVE_FORMAT_PCM;
+                fmt.nChannels = 1;
+                fmt.nSamplesPerSec = nextStream->sampleRate;
+                fmt.wBitsPerSample = 16;
+                fmt.nBlockAlign = 2;
+                fmt.nAvgBytesPerSec = nextStream->sampleRate * 2;
+                fmt.cbSize = 0;
+
+                IXAudio2SourceVoice* srcVoice = nullptr;
+                if (SUCCEEDED(xaudio->CreateSourceVoice(&srcVoice, &fmt)) && srcVoice) {
+                    auto av = std::make_unique<ActiveVoice>();
+                    av->voice = srcVoice;
+                    av->isStream = true;
+                    av->streamId = nextStream->streamId;
+                    av->subtitleText = nextStream->subtitleText;
+                    av->sampleRate = nextStream->sampleRate;
+                    av->bitsPerSample = 16;
+                    av->srcChannels = 1;
+                    av->actorFormId = nextStream->actorFormId;
+                    av->spatial3d = nextStream->spatial3d;
+                    av->lastStreamActivity = std::chrono::steady_clock::now();
+                    *av->snapshot = nextStream->initialSnapshot;
+
+                    float initDist = 0.0f, initPan = 0.0f;
+                    if (av->spatial3d) {
+                        ApplySpatialMix(srcVoice, mastering, 1, dstChannels,
+                            *av->snapshot, matrixBuf, &initDist, &initPan);
+                    }
+                    if (SUCCEEDED(srcVoice->Start(0))) {
+                        {
+                            std::lock_guard<std::mutex> lock(queueMutex_);
+                            nextStream->started = true;
+                        }
+                        SKSE::log::info("SpatialAudioPlayer: stream started '{}' (actor=0x{:08X}, rate={}, dist={:.1f}m, pan={:.2f})",
+                            av->streamId, av->actorFormId, nextStream->sampleRate, initDist, initPan);
+                        if (av->actorFormId != 0) {
+                            av->stanceEngaged = true;
+                            av->lastStanceRefresh = std::chrono::steady_clock::now();
+                            ScheduleSpeakingStance(av->actorFormId, true, true);
+                            if (!av->subtitleText.empty()) {
+                                av->subtitleActive = true;
+                                ScheduleSubtitle(av->actorFormId, av->subtitleText, true);
+                            }
+                        }
+                        activeVoices.push_back(std::move(av));
+                    } else {
+                        srcVoice->DestroyVoice();
+                    }
+                }
+            }
+        }
+
+        // 0b. Feed any newly arrived PCM chunks into active streaming voice(s).
+        for (auto& av : activeVoices) {
+            if (!av->isStream) continue;
+            std::deque<std::vector<uint8_t>> toSubmit;
+            bool eofNow = false;
+            bool isFirstChunk = false;
+            std::string lateSubtitle;
+            {
+                std::lock_guard<std::mutex> lock(queueMutex_);
+                for (auto& st : pendingStreams_) {
+                    if (st->streamId == av->streamId) {
+                        while (!st->chunks.empty()) {
+                            toSubmit.push_back(std::move(st->chunks.front()));
+                            st->chunks.pop_front();
+                            st->chunksSubmitted++;
+                            if (!st->loggedFirstChunk) {
+                                st->loggedFirstChunk = true;
+                                isFirstChunk = true;
+                            }
+                        }
+                        if (!st->subtitleShown && !st->subtitleText.empty()) {
+                            st->subtitleShown = true;
+                            lateSubtitle = st->subtitleText;
+                        }
+                        eofNow = st->eof;
+                        break;
+                    }
+                }
+            }
+            if (!lateSubtitle.empty() && av->actorFormId != 0) {
+                av->subtitleText = lateSubtitle;
+                av->subtitleActive = true;
+                ScheduleSubtitle(av->actorFormId, av->subtitleText, true);
+            }
+            for (auto& pcm : toSubmit) {
+                av->latestStreamRms = ComputePcm16Rms(pcm.data(), pcm.size());
+                av->streamBuffers.push_back(std::move(pcm));
+                auto& stored = av->streamBuffers.back();
+                XAUDIO2_BUFFER buf{};
+                buf.AudioBytes = static_cast<UINT32>(stored.size());
+                buf.pAudioData = stored.data();
+                buf.Flags = 0;
+                if (SUCCEEDED(av->voice->SubmitSourceBuffer(&buf))) {
+                    av->lastStreamActivity = std::chrono::steady_clock::now();
+                }
+            }
+            if (isFirstChunk) {
+                SKSE::log::info("SpatialAudioPlayer: stream first chunk submitted '{}' (actor=0x{:08X})",
+                    av->streamId, av->actorFormId);
+            }
+            if (eofNow) {
+                av->streamEof = true;
+            }
+        }
+
         // 1. M35-1 (journal#648): Strictly serialized FIFO playback — only dequeue & start the
-        //    next voice when NO voice is currently playing (max 1 speaking NPC at a time).
+        //    next WAV voice when NO voice is currently playing (max 1 speaking NPC at a time).
         if (activeVoices.empty()) {
             PlaybackRequest req{};
             bool hasNext = false;
@@ -370,6 +744,9 @@ void SpatialAudioPlayer::WorkerLoop() {
                         auto av = std::make_unique<ActiveVoice>();
                         av->voice = srcVoice;
                         av->pcmData = std::move(wav.pcmData);
+                        av->subtitleText = req.subtitleText;
+                        av->sampleRate = wav.format.nSamplesPerSec;
+                        av->bitsPerSample = wav.format.wBitsPerSample;
                         av->srcChannels = wav.format.nChannels;
                         av->actorFormId = req.actorFormId;
                         av->spatial3d = req.spatial3d;
@@ -392,6 +769,15 @@ void SpatialAudioPlayer::WorkerLoop() {
                         } else {
                             SKSE::log::info("SpatialAudioPlayer: playing '{}' (actor=0x{:08X}, priority={}, hasEmitter={}, dist={:.1f}m, pan={:.2f})",
                                 req.wavPath, req.actorFormId, req.priority, av->snapshot->hasEmitter, initDist, initPan);
+                            if (av->actorFormId != 0) {
+                                av->stanceEngaged = true;
+                                av->lastStanceRefresh = std::chrono::steady_clock::now();
+                                ScheduleSpeakingStance(av->actorFormId, true, true);
+                                if (!av->subtitleText.empty()) {
+                                    av->subtitleActive = true;
+                                    ScheduleSubtitle(av->actorFormId, av->subtitleText, true);
+                                }
+                            }
                             activeVoices.push_back(std::move(av));
                         }
                     }
@@ -404,7 +790,30 @@ void SpatialAudioPlayer::WorkerLoop() {
             auto& av = *it;
             XAUDIO2_VOICE_STATE state{};
             av->voice->GetState(&state);
-            if (state.BuffersQueued == 0) {
+            const bool streamTimedOut = av->isStream &&
+                (std::chrono::steady_clock::now() - av->lastStreamActivity > std::chrono::seconds(12));
+            const bool shouldReap = av->isStream
+                ? ((av->streamEof && state.BuffersQueued == 0) || streamTimedOut)
+                : (state.BuffersQueued == 0);
+            if (shouldReap) {
+                if (av->stanceEngaged) {
+                    ScheduleSpeakingStance(av->actorFormId, false, false);
+                    av->stanceEngaged = false;
+                }
+                if (av->subtitleActive) {
+                    ScheduleSubtitle(av->actorFormId, {}, false);
+                    av->subtitleActive = false;
+                }
+                ScheduleLipSyncReset(av->actorFormId);
+                if (av->isStream) {
+                    SKSE::log::info("SpatialAudioPlayer: stream finished '{}' (chunks={}, timed_out={})",
+                        av->streamId, av->streamBuffers.size(), streamTimedOut);
+                    std::lock_guard<std::mutex> lock(queueMutex_);
+                    pendingStreams_.erase(
+                        std::remove_if(pendingStreams_.begin(), pendingStreams_.end(),
+                            [&](const std::shared_ptr<PendingStream>& s) { return s->streamId == av->streamId; }),
+                        pendingStreams_.end());
+                }
                 av->voice->Stop(0);
                 av->voice->DestroyVoice();
                 it = activeVoices.erase(it);
@@ -431,6 +840,37 @@ void SpatialAudioPlayer::WorkerLoop() {
                 }
             }
 
+            // M40-2 (journal#720, #742): ~30Hz audio-driven lip-sync mouth animation from live PCM RMS.
+            if (av->actorFormId != 0) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now - av->lastLipSyncTick >= std::chrono::milliseconds(33)) {
+                    av->lastLipSyncTick = now;
+                    av->lipSyncTick++;
+                    float amp = 0.0f;
+                    if (av->isStream) {
+                        amp = av->latestStreamRms;
+                        av->latestStreamRms *= 0.86f; // smooth decay between chunks
+                    } else if (av->bitsPerSample == 16 && !av->pcmData.empty()) {
+                        const size_t bytesPerFrame = static_cast<size_t>(av->srcChannels) * 2;
+                        const size_t cursorByte = static_cast<size_t>(state.SamplesPlayed) * bytesPerFrame;
+                        const size_t windowBytes = static_cast<size_t>(av->sampleRate / 25) * bytesPerFrame; // 40ms window
+                        if (cursorByte < av->pcmData.size()) {
+                            const size_t avail = (std::min)(windowBytes, av->pcmData.size() - cursorByte);
+                            amp = ComputePcm16Rms(av->pcmData.data() + cursorByte, avail);
+                        }
+                    }
+                    ScheduleLipSync(av->actorFormId, amp, av->lipSyncTick);
+                }
+            }
+
+            if (av->stanceEngaged && av->actorFormId != 0) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now - av->lastStanceRefresh >= std::chrono::milliseconds(120)) {
+                    av->lastStanceRefresh = now;
+                    ScheduleSpeakingStance(av->actorFormId, true, false);
+                }
+            }
+
             if (av->spatial3d) {
                 SpatialSnapshot snap{};
                 {
@@ -443,10 +883,19 @@ void SpatialAudioPlayer::WorkerLoop() {
             ++it;
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
     }
 
     for (auto& av : activeVoices) {
+        if (av->stanceEngaged) {
+            ScheduleSpeakingStance(av->actorFormId, false, false);
+            av->stanceEngaged = false;
+        }
+        if (av->subtitleActive) {
+            ScheduleSubtitle(av->actorFormId, {}, false);
+            av->subtitleActive = false;
+        }
+        ScheduleLipSyncReset(av->actorFormId);
         if (av->voice) {
             av->voice->Stop(0);
             av->voice->DestroyVoice();

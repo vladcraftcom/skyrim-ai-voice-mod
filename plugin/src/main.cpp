@@ -124,10 +124,12 @@ SKSEPluginLoad(const LoadInterface* a_skse) {
         WriteDebugFile("WARNING: Failed to get ScriptEventSourceHolder");
     }
     
-    // Инициализируем AudioDeviceManager (для получения списка аудиоустройств)
+    // Инициализируем AudioDeviceManager (для получения списка аудиоустройств + DualSense Mic PTT)
     auto* audioDeviceManager = AudioDeviceManager::GetSingleton();
     audioDeviceManager->Initialize();
-    WriteDebugFile("AudioDeviceManager initialized");
+    audioDeviceManager->StartDualSenseMicMonitor();
+    DialogueListener::GetSingleton()->StartMicHotkeyWatcher();
+    WriteDebugFile("AudioDeviceManager + DualSense Mic + Hold-V PTT initialized");
     
     // Инициализируем SettingsManager (загружает настройки, включая выбранное аудиоустройство)
     auto* settingsManager = SettingsManager::GetSingleton();

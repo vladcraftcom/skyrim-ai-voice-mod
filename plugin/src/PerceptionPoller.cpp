@@ -295,14 +295,29 @@ void PerceptionPoller::PollOnMainThread() {
         firstObs = false;
 
         std::string baseFormId;
+        std::string voiceTypeId;
         if (auto* actorBase = npc->GetActorBase()) {
             baseFormId = WitnessResolver::FormatFormId(actorBase->GetFormID());
+            RE::BGSVoiceType* vt = actorBase->GetVoiceType();
+            if (!vt && actorBase->race) {
+                const auto sex = actorBase->IsFemale() ? RE::SEXES::kFemale : RE::SEXES::kMale;
+                vt = actorBase->race->defaultVoiceTypes[sex];
+            }
+            if (vt) {
+                const char* edid = vt->GetFormEditorID();
+                if (edid && edid[0] != '\0') {
+                    voiceTypeId = edid;
+                }
+            }
         }
 
         arr << "{"
             << "\"npc_id\":\"" << EscapeJsonStr(npcId) << "\",";
         if (!baseFormId.empty()) {
             arr << "\"base_form_id\":\"" << EscapeJsonStr(baseFormId) << "\",";
+        }
+        if (!voiceTypeId.empty()) {
+            arr << "\"voice_type\":\"" << EscapeJsonStr(voiceTypeId) << "\",";
         }
         arr << "\"npc_name\":\"" << EscapeJsonStr(npcName) << "\","
             << "\"location_id\":\"" << EscapeJsonStr(locationId) << "\","

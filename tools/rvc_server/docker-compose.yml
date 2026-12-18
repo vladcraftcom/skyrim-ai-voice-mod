@@ -1,0 +1,53 @@
+services:
+  # GPU profile (NVIDIA CUDA, e.g. RTX 4060):
+  #   docker compose --profile gpu up -d --build
+  rvc-gpu:
+    profiles: ["gpu"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        TORCH_INDEX_URL: https://download.pytorch.org/whl/cu124
+    ports:
+      - "17426:17426"
+    environment:
+      - RVC_HOST=0.0.0.0
+      - RVC_PORT=17426
+      - RVC_MODELS_DIR=/app/rvc_models
+      - RVC_F0_METHOD=rmvpe
+    volumes:
+      - ../../data/rvc_models:/app/rvc_models:ro
+      - rvc-hubert:/root/.cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+
+  # CPU / Unified-Memory Linux profile (e.g. 48GB Linux host without NVIDIA GPU):
+  #   docker compose --profile cpu up -d --build
+  rvc-cpu:
+    profiles: ["cpu"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        TORCH_INDEX_URL: https://download.pytorch.org/whl/cpu
+    ports:
+      - "17426:17426"
+    environment:
+      - RVC_HOST=0.0.0.0
+      - RVC_PORT=17426
+      - RVC_DEVICE=cpu
+      - RVC_MODELS_DIR=/app/rvc_models
+      - RVC_F0_METHOD=rmvpe
+    volumes:
+      - ../../data/rvc_models:/app/rvc_models:ro
+      - rvc-hubert:/root/.cache
+    restart: unless-stopped
+
+volumes:
+  rvc-hubert:

@@ -379,6 +379,9 @@ impl LauncherController {
         if !cfg.debug_mode {
             cmd.env_remove("MULTITOOL_CALLBACK_URL");
         }
+        if cfg.language.trim().is_empty() || cfg.language.eq_ignore_ascii_case("auto") {
+            cmd.env_remove("SKYRIM_AI_LANGUAGE");
+        }
         for (k, v) in cfg.build_sidecar_env(project_root) {
             cmd.env(k, v);
         }

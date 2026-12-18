@@ -54,6 +54,10 @@ pub struct DialogueSessionState {
     pub turn_count: u32,
     pub last_tool_called: Option<String>,
     pub active_quest_hint: Option<String>,
+    #[serde(default)]
+    pub last_kg_commit_id: Option<String>,
+    #[serde(default)]
+    pub last_kg_nodes_count: usize,
 }
 
 impl Default for DialogueSessionState {
@@ -63,14 +67,17 @@ impl Default for DialogueSessionState {
             turn_count: 0,
             last_tool_called: None,
             active_quest_hint: None,
+            last_kg_commit_id: None,
+            last_kg_nodes_count: 0,
         }
     }
 }
 
 /// Core durability reminder injected on every spoken-dialogue phase so the model
 /// never fakes physical actions with `*asterisks*` or leaks out-of-ACL facts, while
-/// explicitly allowing pre-speech read-only Query tools (journal#160).
-const CORE_SPEECH_CONTRACT: &str = "PASM CONTRACT: If you need facts before answering (such as checking your relationship with someone via `get_relationship`, inspecting surroundings via `perceive_surroundings`, or listing timers via `list_callbacks`), you MAY call read-only query tool(s) FIRST before speaking. Otherwise, speak ONLY as your character in plain spoken words (1-3 concise sentences). NEVER narrate physical actions with *asterisks* or stage directions (e.g. never write *hands over gold* or *turns around*). Physical world actions are executed exclusively via native tool calls, never text. Respect your knowledge ACL: never claim facts not in your visible knowledge.";
+/// explicitly grounding every reply in the fresh Knowledge Graph snapshot loaded
+/// before each turn (journal#160, journal#754).
+const CORE_SPEECH_CONTRACT: &str = "PASM CONTRACT: A fresh Knowledge Graph snapshot for this exact turn has been queried and injected into your context — ALWAYS ground your answer in those fresh known facts/rumors/relationships. If you need additional live facts before answering (such as checking your relationship with someone via `get_relationship`, inspecting surroundings via `perceive_surroundings`, or listing timers via `list_callbacks`), you MAY call read-only query tool(s) FIRST before speaking. Otherwise, speak ONLY as your character in plain spoken words (1-3 concise sentences). NEVER narrate physical actions with *asterisks* or stage directions (e.g. never write *hands over gold* or *turns around*). Physical world actions are executed exclusively via native tool calls, never text. Respect your knowledge ACL: never claim facts not in your visible knowledge.";
 
 /// Thread-safe per-NPC PASM State-Based Prompt Augmentation state machine.
 #[derive(Debug, Default)]
@@ -93,6 +100,15 @@ impl DialogueStateMachine {
             .get(npc_id)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// M41-1 (journal#754): Records that a fresh Knowledge Graph subgraph was queried
+    /// for `npc_id` right before generating a reply on `commit_id`.
+    pub fn record_kg_refresh(&self, npc_id: &str, commit_id: &str, nodes_count: usize) {
+        let mut map = self.sessions.write().unwrap();
+        let entry = map.entry(npc_id.to_string()).or_default();
+        entry.last_kg_commit_id = Some(commit_id.to_string());
+        entry.last_kg_nodes_count = nodes_count;
     }
 
     /// Starts a new spoken turn (Step 1 of a Communication Iteration) for `npc_id`.

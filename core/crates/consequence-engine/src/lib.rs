@@ -216,6 +216,7 @@ mod tests {
                 "director:signal_evaluated",
                 "director:theme_selected",
                 "director:consequence_committed",
+                "director:arc_stage_evolved",
                 "director:directives_dispatched"
             ]
         );
@@ -373,7 +374,8 @@ mod tests {
             EvaluationOutcome::Triggered { plan, .. } => {
                 assert!(!plan.generated_by_llm);
                 assert_eq!(plan.primary_actor_name.as_deref(), Some("Alvor"));
-                assert!(plan.aftermath_summary.contains("Alvor's Frostbite Blade"));
+                assert!(plan.aftermath_summary.contains("Alvor"));
+                assert!(plan.aftermath_summary.contains("Riverwood"));
             }
             _ => panic!("expected fallback Triggered"),
         }
@@ -777,5 +779,111 @@ mod tests {
             .filter(|n| n.as_str() == "director:actor_decision_committed")
             .count();
         assert_eq!(dec_callbacks, 3);
+    }
+
+    #[tokio::test]
+    async fn m40_3_diverse_items_and_evolving_multipart_arc_progression_never_repeat() {
+        // 1. Verify 3 distinct cities/signals get distinct item names (no repeated Морозный Укус).
+        let i1 = catalogs::pick_diverse_item_spec("legendary_blade_forged", "Whiterun|sig_1", true);
+        let i2 = catalogs::pick_diverse_item_spec("legendary_blade_forged", "Windhelm|sig_2", true);
+        let i3 = catalogs::pick_diverse_item_spec("legendary_blade_forged", "Markarth|sig_3", true);
+        assert!(
+            i1.0 != i2.0 || i2.0 != i3.0,
+            "different cities/signals must pick diverse items from the pool"
+        );
+
+        // 2. Verify Parts 1, 2, 3 of the SAME arc have strictly distinct evolving contract bodies
+        //    and Part 3 emits GameDirective::CompleteQuest (autonomous resolution) + director:arc_stage_evolved!
+        let kg = Arc::new(MockKnowledgeAdapter {
+            snapshot: KnowledgeSnapshot {
+                location_name: "Whiterun".into(),
+                ..KnowledgeSnapshot::default()
+            },
+            committed: Mutex::new(Vec::new()),
+        });
+        let stream = Arc::new(MockGameStreamAdapter {
+            dispatched: Mutex::new(Vec::new()),
+        });
+        let telemetry = Arc::new(RecordingTelemetry::new());
+        let policy = ConsequencePolicy {
+            enabled: true,
+            use_llm: false,
+            min_significance: 0.5,
+            cooldown_secs: 0,
+            per_arc_cooldown_secs: 0,
+            max_per_session: 50,
+            experimental_quest_sequels: true,
+        };
+
+        let dir = ConsequenceDirector::new(
+            catalogs::skyrim_director_catalog_ru(),
+            kg,
+            stream,
+            Arc::new(NoopDirectorLlm),
+            telemetry.clone(),
+            policy,
+        );
+
+        let mut bodies = Vec::new();
+        let mut part3_resolved = false;
+        let mut root_arc_id: Option<String> = None;
+
+        for depth in 0u8..3u8 {
+            let mut meta = HashMap::new();
+            meta.insert("cascade_depth".into(), serde_json::json!(depth));
+            if let Some(ref arc) = root_arc_id {
+                meta.insert("root_arc_id".into(), serde_json::json!(arc));
+            }
+            let sig = InboundWorldSignal {
+                signal_id: format!("sig_arc_p{}", depth + 1),
+                game_id: "skyrim".into(),
+                event_kind: "legendary_forging".into(),
+                category: "craft".into(),
+                location_id: "whiterun".into(),
+                location_name: "Whiterun".into(),
+                primary_actor_id: Some("0x0001A683".into()),
+                primary_actor_name: Some("Eorlund Gray-Mane".into()),
+                secondary_actor_id: None,
+                secondary_actor_name: None,
+                summary: format!("Part {} forging signal", depth + 1),
+                significance: 0.9,
+                game_time_hours: 10.0 + (depth as f64) * 24.0,
+                metadata: meta,
+            };
+            let plan = match dir.evaluate_signal(&sig, None, None, true).await.unwrap() {
+                EvaluationOutcome::Triggered { plan, .. } => plan,
+                other => panic!("expected triggered plan, got {other:?}"),
+            };
+            if root_arc_id.is_none() {
+                root_arc_id = Some(plan.consequence_id.clone());
+            }
+            let body = plan
+                .game_directives
+                .iter()
+                .find_map(|d| match d {
+                    GameDirective::DeliverContract { body, .. } => Some(body.clone()),
+                    _ => None,
+                })
+                .expect("expected DeliverContract");
+            bodies.push(body);
+            if depth == 2 {
+                part3_resolved = plan
+                    .game_directives
+                    .iter()
+                    .any(|d| matches!(d, GameDirective::CompleteQuest { .. }));
+            }
+        }
+
+        assert_ne!(bodies[0], bodies[1], "Part 1 and Part 2 bodies must evolve, never repeat!");
+        assert_ne!(bodies[1], bodies[2], "Part 2 and Part 3 bodies must evolve, never repeat!");
+        assert_ne!(bodies[0], bodies[2], "Part 1 and Part 3 bodies must differ!");
+        assert!(part3_resolved, "Part 3 must autonomously close/resolve the quest via CompleteQuest!");
+
+        let evs = telemetry.events.lock().unwrap();
+        let evolved_cbs = evs
+            .iter()
+            .filter(|n| n.as_str() == "director:arc_stage_evolved")
+            .count();
+        assert_eq!(evolved_cbs, 3, "expected 3 director:arc_stage_evolved callbacks");
     }
 }

@@ -1,3 +1,20 @@
+pub mod bsa_extractor;
+pub mod lightweight;
+pub mod rvc;
+pub mod xtts;
+pub use bsa_extractor::{
+    ExtractionReport, VoiceReferenceEntry, VoiceReferenceManifest,
+    extract_all_skyrim_voice_references, extract_voices_from_bsa, find_ffmpeg_binary,
+    parse_voice_type_from_folder, strip_fuz_to_xwm,
+};
+pub use lightweight::{
+    CpuVoiceDspProfile, LightweightCpuVoiceTtsAdapter, shape_pcm16_wav_pitch,
+};
+pub use rvc::{
+    DEFAULT_RVC_SERVER_URL, RvcModelEntry, RvcModelManifest, RvcStreamingVoiceConverter,
+};
+pub use xtts::{DEFAULT_XTTS_SERVER_URL, XttsLocalCloneTtsAdapter};
+
 use async_trait::async_trait;
 use domain::{
     DebugCallbackPort, DomainError, DomainResult, NoopDebugCallback, NpcProfile, TTSPort,
@@ -591,10 +608,18 @@ impl TTSPort for LocalProcessTtsAdapter {
         let wav_bytes = tokio::fs::read(&out_path)
             .await
             .map_err(|e| DomainError::TtsError(format!("failed to read synthesized wav: {e}")))?;
-        if wav_bytes.len() < 12 || &wav_bytes[0..4] != b"RIFF" {
-            return Err(DomainError::TtsError(
-                "synthesized file is not a valid RIFF/WAVE file".to_string(),
-            ));
+        if wav_bytes.len() <= 64 || &wav_bytes[0..4] != b"RIFF" {
+            tracing::warn!(
+                bytes = wav_bytes.len(),
+                backend = backend,
+                "Local TTS produced empty/invalid WAV (likely missing OS voice for language); returning text-only"
+            );
+            let _ = tokio::fs::remove_file(&out_path).await;
+            return Ok(TtsResult {
+                audio_path: None,
+                duration_ms: estimate_text_duration_ms(trimmed),
+                voice_profile: profile.clone(),
+            });
         }
 
         let duration_ms = estimate_wav_duration_ms(&wav_bytes, trimmed);
@@ -624,10 +649,287 @@ impl TTSPort for LocalProcessTtsAdapter {
     }
 }
 
-/// Composite hexagonal `TTSPort`: prefers `AndroidCompanionTtsAdapter` (Google Neural RU+EN
-/// voices) whenever the Android Companion worker is online, transparently falling back to
-/// `LocalProcessTtsAdapter` (Piper CLI / Windows SAPI5) when offline or on timeout.
+/// Repairs streaming RIFF/WAVE headers where `RIFF` size or `data` chunk size is `0xFFFFFFFF`
+/// or out-of-bounds (standard behavior of OpenAI `/v1/audio/speech` with `response_format="wav"`).
+pub fn normalize_streaming_wav_header(wav: &mut [u8]) {
+    if wav.len() < 44 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return;
+    }
+    let riff_size = (wav.len().saturating_sub(8)) as u32;
+    wav[4..8].copy_from_slice(&riff_size.to_le_bytes());
+
+    let mut offset = 12usize;
+    while offset + 8 <= wav.len() {
+        let is_data = &wav[offset..offset + 4] == b"data";
+        let chunk_size = u32::from_le_bytes([
+            wav[offset + 4],
+            wav[offset + 5],
+            wav[offset + 6],
+            wav[offset + 7],
+        ]) as usize;
+        let payload_start = offset + 8;
+        if is_data {
+            let actual_data = wav.len().saturating_sub(payload_start) as u32;
+            if chunk_size == 0xFFFF_FFFF || payload_start.saturating_add(chunk_size) > wav.len() {
+                wav[offset + 4..offset + 8].copy_from_slice(&actual_data.to_le_bytes());
+            }
+            break;
+        }
+        let padded = chunk_size.saturating_add(chunk_size % 2);
+        let next = payload_start.saturating_add(padded);
+        if next <= offset || next > wav.len() {
+            break;
+        }
+        offset = next;
+    }
+}
+
+pub const DEFAULT_OPENAI_TTS_SPEED: f32 = 1.28;
+
+/// Clamps TTS speech speed to natural range (`0.25..=1.50`, default `1.28`; M49-1, journal#868).
+pub fn clamp_openai_tts_speed(speed: f32) -> f32 {
+    if !speed.is_finite() {
+        DEFAULT_OPENAI_TTS_SPEED
+    } else {
+        speed.clamp(0.25, 1.50)
+    }
+}
+
+pub fn tts_speech_speed_from_env() -> f32 {
+    std::env::var("VOICE_SPEECH_SPEED")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .map(clamp_openai_tts_speed)
+        .unwrap_or(DEFAULT_OPENAI_TTS_SPEED)
+}
+
+/// Fast, studio-quality OpenAI Audio Speech TTS adapter (`POST /v1/audio/speech`,
+/// `gpt-4o-mini-tts` with `tts-1` fallback, `response_format="wav"`).
+/// Produces 24kHz 16-bit mono PCM WAV files ready for 3D spatial XAudio2 playback in Skyrim.
+pub struct OpenAiTtsAdapter {
+    base_url: String,
+    api_key: String,
+    model: String,
+    male_voice: String,
+    female_voice: String,
+    speed: f32,
+    output_dir: PathBuf,
+    client: reqwest::Client,
+    debug_cb: Arc<dyn DebugCallbackPort>,
+}
+
+impl OpenAiTtsAdapter {
+    pub fn from_env(output_dir: PathBuf, debug_cb: Arc<dyn DebugCallbackPort>) -> Option<Self> {
+        let provider_pref = std::env::var("TTS_PROVIDER")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(provider_pref.as_str(), "local" | "android" | "off" | "disabled") {
+            return None;
+        }
+        let api_key = std::env::var("TTS_API_KEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("LIVE_LLM_API_KEY").ok().filter(|s| s.trim().starts_with("sk-")))
+            .or_else(|| std::env::var("OPENAI_API_KEY").ok().filter(|s| s.trim().starts_with("sk-")))
+            .or_else(|| std::env::var("LLM_API_KEY").ok().filter(|s| s.trim().starts_with("sk-")))?;
+
+        let base_url = std::env::var("TTS_BASE_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
+        let model = std::env::var("OPENAI_TTS_MODEL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "gpt-4o-mini-tts".to_string());
+        let male_voice = std::env::var("OPENAI_TTS_MALE_VOICE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "onyx".to_string());
+        let female_voice = std::env::var("OPENAI_TTS_FEMALE_VOICE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "nova".to_string());
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        Some(Self {
+            base_url,
+            api_key: api_key.trim().to_string(),
+            model,
+            male_voice,
+            female_voice,
+            speed: tts_speech_speed_from_env(),
+            output_dir,
+            client,
+            debug_cb,
+        })
+    }
+
+    pub fn with_explicit(
+        base_url: impl Into<String>,
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+        output_dir: PathBuf,
+        debug_cb: Arc<dyn DebugCallbackPort>,
+    ) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            base_url: base_url.into(),
+            api_key: api_key.into(),
+            model: model.into(),
+            male_voice: "onyx".to_string(),
+            female_voice: "nova".to_string(),
+            speed: tts_speech_speed_from_env(),
+            output_dir,
+            client,
+            debug_cb,
+        }
+    }
+
+    pub fn with_speech_speed(mut self, speed: f32) -> Self {
+        self.speed = clamp_openai_tts_speed(speed);
+        self
+    }
+
+    pub fn speech_speed(&self) -> f32 {
+        self.speed
+    }
+}
+
+#[async_trait]
+impl TTSPort for OpenAiTtsAdapter {
+    fn resolve_voice_profile(&self, npc: &NpcProfile) -> VoiceProfile {
+        MvpTwoVoiceRoster::resolve(npc)
+    }
+
+    async fn synthesize(&self, text: &str, profile: &VoiceProfile) -> DomainResult<TtsResult> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_alphanumeric()) {
+            return Ok(TtsResult {
+                audio_path: None,
+                duration_ms: 0,
+                voice_profile: profile.clone(),
+            });
+        }
+
+        tokio::fs::create_dir_all(&self.output_dir)
+            .await
+            .map_err(|e| DomainError::TtsError(format!("failed to create tts output dir: {e}")))?;
+
+        let is_female = MvpTwoVoiceRoster::is_female(&profile.gender)
+            || profile.voice_id == MVP_FEMALE_VOICE_ID;
+        let voice = if is_female {
+            self.female_voice.as_str()
+        } else {
+            self.male_voice.as_str()
+        };
+
+        let url = format!("{}/audio/speech", self.base_url.trim_end_matches('/'));
+        let models_to_try: Vec<String> = if self.model == "tts-1" {
+            vec![self.model.clone()]
+        } else {
+            vec![self.model.clone(), "tts-1".to_string()]
+        };
+
+        let mut last_err = String::new();
+        let mut wav_bytes: Option<Vec<u8>> = None;
+        let mut used_model = self.model.clone();
+
+        for model in models_to_try {
+            let payload = json!({
+                "model": model,
+                "input": trimmed,
+                "voice": voice,
+                "speed": self.speed,
+                "response_format": "wav",
+            });
+            match self
+                .client
+                .post(&url)
+                .bearer_auth(&self.api_key)
+                .json(&payload)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                    Ok(bytes) if bytes.len() > 64 && &bytes[0..4] == b"RIFF" => {
+                        let mut vec = bytes.to_vec();
+                        normalize_streaming_wav_header(&mut vec);
+                        used_model = model;
+                        wav_bytes = Some(vec);
+                        break;
+                    }
+                    Ok(bytes) => {
+                        last_err = format!("OpenAI TTS ({model}) returned invalid/short WAV ({} bytes)", bytes.len());
+                    }
+                    Err(e) => {
+                        last_err = format!("OpenAI TTS ({model}) body read error: {e}");
+                    }
+                },
+                Ok(resp) => {
+                    let status = resp.status();
+                    let err_text = resp.text().await.unwrap_or_default();
+                    last_err = format!("OpenAI TTS ({model}) HTTP {status}: {err_text}");
+                }
+                Err(e) => {
+                    last_err = format!("OpenAI TTS ({model}) request error: {e}");
+                }
+            }
+        }
+
+        let Some(wav_bytes) = wav_bytes else {
+            return Err(DomainError::TtsError(last_err));
+        };
+
+        let out_path = self
+            .output_dir
+            .join(format!("openai_{}.wav", Uuid::new_v4().simple()));
+        tokio::fs::write(&out_path, &wav_bytes)
+            .await
+            .map_err(|e| DomainError::TtsError(format!("failed to write openai tts wav: {e}")))?;
+
+        let duration_ms = estimate_wav_duration_ms(&wav_bytes, trimmed);
+        let path_str = out_path.to_string_lossy().to_string();
+        let language = detect_text_language(trimmed);
+
+        self.debug_cb
+            .emit(
+                "tts:synthesized",
+                json!({
+                    "backend": "openai_tts",
+                    "model": used_model,
+                    "voice": voice,
+                    "voice_id": profile.voice_id,
+                    "gender": profile.gender,
+                    "language": language,
+                    "audio_path": path_str,
+                    "bytes": wav_bytes.len(),
+                    "duration_ms": duration_ms,
+                }),
+            )
+            .await;
+
+        Ok(TtsResult {
+            audio_path: Some(path_str),
+            duration_ms,
+            voice_profile: profile.clone(),
+        })
+    }
+}
+
+/// Composite hexagonal `TTSPort`:
+/// 1. `OpenAiTtsAdapter` (`gpt-4o-mini-tts` / `tts-1`, studio-quality RU/EN WAV) when an OpenAI API key is active,
+/// 2. `AndroidCompanionTtsAdapter` (Google Neural RU+EN voices) when the Android Companion worker is online,
+/// 3. `LocalProcessTtsAdapter` (Piper CLI / Windows SAPI5) as offline fallback.
 pub struct CompositeTtsAdapter {
+    openai: Option<Arc<OpenAiTtsAdapter>>,
     android: Arc<AndroidCompanionTtsAdapter>,
     local: Arc<LocalProcessTtsAdapter>,
 }
@@ -637,7 +939,16 @@ impl CompositeTtsAdapter {
         android: Arc<AndroidCompanionTtsAdapter>,
         local: Arc<LocalProcessTtsAdapter>,
     ) -> Self {
-        Self { android, local }
+        Self {
+            openai: None,
+            android,
+            local,
+        }
+    }
+
+    pub fn with_openai(mut self, openai: Option<Arc<OpenAiTtsAdapter>>) -> Self {
+        self.openai = openai;
+        self
     }
 
     pub fn from_bridge(
@@ -648,13 +959,15 @@ impl CompositeTtsAdapter {
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(4_000);
+        let output_dir = bridge.output_dir().to_path_buf();
+        let openai = OpenAiTtsAdapter::from_env(output_dir, debug_cb.clone()).map(Arc::new);
         let android = Arc::new(AndroidCompanionTtsAdapter::new(
             bridge,
             Duration::from_millis(timeout_ms),
             debug_cb.clone(),
         ));
         let local = Arc::new(LocalProcessTtsAdapter::from_env(debug_cb));
-        Self::new(android, local)
+        Self::new(android, local).with_openai(openai)
     }
 
     pub fn noop_for_tests() -> Self {
@@ -671,6 +984,18 @@ impl TTSPort for CompositeTtsAdapter {
     }
 
     async fn synthesize(&self, text: &str, profile: &VoiceProfile) -> DomainResult<TtsResult> {
+        if let Some(ref openai) = self.openai {
+            match openai.synthesize(text, profile).await {
+                Ok(res) if res.audio_path.is_some() => return Ok(res),
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "OpenAiTtsAdapter failed; falling back to Android/Local TTS"
+                    );
+                }
+            }
+        }
         if self.android.is_worker_online() {
             match self.android.synthesize(text, profile).await {
                 Ok(res) => return Ok(res),
@@ -850,5 +1175,192 @@ mod tests {
         assert_eq!(&bytes[0..4], b"RIFF");
 
         let _ = tokio::fs::remove_dir_all(&out_dir).await;
+    }
+
+    #[test]
+    fn normalize_streaming_wav_header_repairs_unknown_sizes() {
+        let mut wav = vec![0u8; 44 + 1000];
+        wav[0..4].copy_from_slice(b"RIFF");
+        wav[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        wav[8..12].copy_from_slice(b"WAVE");
+        wav[12..16].copy_from_slice(b"fmt ");
+        wav[16..20].copy_from_slice(&16u32.to_le_bytes());
+        wav[36..40].copy_from_slice(b"data");
+        wav[40..44].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+
+        normalize_streaming_wav_header(&mut wav);
+        assert_eq!(u32::from_le_bytes(wav[4..8].try_into().unwrap()), 1036);
+        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 1000);
+    }
+
+    #[tokio::test]
+    #[ignore = "hits live OpenAI /v1/audio/speech using OPENAI_API_KEY/LLM_API_KEY from .env"]
+    async fn live_openai_tts_wav_smoke_test() {
+        let key = std::env::var("OPENAI_API_KEY")
+            .ok()
+            .filter(|s| s.trim().starts_with("sk-"))
+            .or_else(|| {
+                let env_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("..")
+                    .join("..")
+                    .join("..")
+                    .join(".env");
+                let text = std::fs::read_to_string(env_path).ok()?;
+                for line in text.lines() {
+                    let trimmed = line.trim();
+                    for prefix in ["OPENAI_API_KEY=", "LLM_API_KEY="] {
+                        if let Some(rest) = trimmed.strip_prefix(prefix) {
+                            let v = rest.trim().trim_matches('"').trim_matches('\'');
+                            if v.starts_with("sk-") {
+                                return Some(v.to_string());
+                            }
+                        }
+                    }
+                }
+                None
+            })
+            .expect("OpenAI sk- key required in env or .env");
+
+        let out_dir = std::env::temp_dir().join(format!("skyrim_openai_tts_smoke_{}", Uuid::new_v4().simple()));
+        let cb: Arc<dyn DebugCallbackPort> = Arc::new(NoopDebugCallback);
+        let tts = OpenAiTtsAdapter::with_explicit(
+            "https://api.openai.com/v1",
+            key,
+            "gpt-4o-mini-tts",
+            out_dir.clone(),
+            cb,
+        );
+        let profile = MvpTwoVoiceRoster::resolve(&sample_npc("Amren", "Male", None));
+        let res = tts
+            .synthesize("Всё спокойно, путник! Добро пожаловать в Вайтран.", &profile)
+            .await
+            .expect("live OpenAI TTS should succeed");
+        let wav_path = res.audio_path.expect("expected real WAV path");
+        let bytes = tokio::fs::read(&wav_path).await.unwrap();
+        let data_size = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
+        println!(
+            "LIVE_OPENAI_TTS_OK: path={wav_path} bytes={} duration_ms={} data_size={data_size}",
+            bytes.len(),
+            res.duration_ms
+        );
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert!(bytes.len() > 20_000, "expected real speech PCM audio, got {} bytes", bytes.len());
+        assert!(data_size > 20_000, "expected normalized data chunk size > 20000, got {data_size}");
+        let _ = tokio::fs::remove_dir_all(&out_dir).await;
+    }
+
+    #[tokio::test]
+    async fn m41_3_xtts_local_clone_and_lightweight_cpu_voice_adapters() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Build a tiny valid 16-bit mono PCM WAV (200 samples)
+        let mut fake_wav = Vec::new();
+        let data_len: u32 = 400;
+        fake_wav.extend_from_slice(b"RIFF");
+        fake_wav.extend_from_slice(&(36u32 + data_len).to_le_bytes());
+        fake_wav.extend_from_slice(b"WAVEfmt ");
+        fake_wav.extend_from_slice(&16u32.to_le_bytes());
+        fake_wav.extend_from_slice(&1u16.to_le_bytes());
+        fake_wav.extend_from_slice(&1u16.to_le_bytes());
+        fake_wav.extend_from_slice(&24000u32.to_le_bytes());
+        fake_wav.extend_from_slice(&48000u32.to_le_bytes());
+        fake_wav.extend_from_slice(&2u16.to_le_bytes());
+        fake_wav.extend_from_slice(&16u16.to_le_bytes());
+        fake_wav.extend_from_slice(b"data");
+        fake_wav.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..200i16 {
+            fake_wav.extend_from_slice(&(i.wrapping_mul(100)).to_le_bytes());
+        }
+
+        // 2. Verify LightweightCpuVoiceTtsAdapter pitch shaping produces valid distinct WAV
+        let guard_dsp = CpuVoiceDspProfile::for_voice_type("MaleGuard", false);
+        let young_dsp = CpuVoiceDspProfile::for_voice_type("FemaleYoungEager", true);
+        assert!(guard_dsp.pitch_factor < 0.95);
+        assert!(young_dsp.pitch_factor > 1.05);
+        let shaped = shape_pcm16_wav_pitch(&fake_wav, guard_dsp.pitch_factor).unwrap();
+        assert_eq!(&shaped[0..4], b"RIFF");
+        assert!(shaped.len() > fake_wav.len(), "lower pitch factor must stretch sample count");
+
+        // 3. Spin up a local mock XTTS HTTP server and verify XttsLocalCloneTtsAdapter + callback
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let wav_reply = fake_wav.clone();
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                assert!(req_str.contains("POST /synthesize"), "got: {req_str}");
+                assert!(req_str.contains("maleguard"), "must pass resolved VoiceType: {req_str}");
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    wav_reply.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&wav_reply).await;
+            }
+        });
+
+        let mut manifest = VoiceReferenceManifest::default();
+        manifest.en.insert(
+            "maleguard".into(),
+            VoiceReferenceEntry {
+                voice_type: "maleguard".into(),
+                lang: "en".into(),
+                path: "data/voice_references/en/maleguard.wav".into(),
+                source_file: "guard.fuz".into(),
+                audio_bytes: 72000,
+                format: "wav".into(),
+            },
+        );
+        #[derive(Default)]
+        struct TestCb(Mutex<Vec<String>>);
+        #[async_trait]
+        impl DebugCallbackPort for TestCb {
+            async fn emit(&self, label: &str, _payload: serde_json::Value) {
+                self.0.lock().unwrap().push(label.to_string());
+            }
+        }
+        let out_dir = std::env::temp_dir().join(format!("skyrim_xtts_test_{}", Uuid::new_v4().simple()));
+        let cb = Arc::new(TestCb::default());
+        let adapter = XttsLocalCloneTtsAdapter::new(format!("http://{addr}"), manifest, out_dir.clone())
+            .with_debug_callback(cb.clone());
+        let npc = sample_npc("Whiterun Guard", "Male", None);
+        let profile = adapter.resolve_voice_profile(&npc);
+        assert_eq!(profile.voice_id, "maleguard");
+
+        let res = adapter
+            .synthesize("А ну стоять, путник!", &profile)
+            .await
+            .expect("mock XTTS synthesis must succeed");
+        assert!(res.audio_path.is_some());
+        assert_eq!(
+            res.voice_profile.clone_reference_path.as_deref(),
+            Some("data/voice_references/en/maleguard.wav")
+        );
+        let events = cb.0.lock().unwrap();
+        assert!(
+            events.iter().any(|e| e == "tts:voice_cloned"),
+            "must emit tts:voice_cloned callback"
+        );
+        let _ = server_task.await;
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn m49_1_openai_tts_speech_speed_defaults_and_clamps() {
+        assert!((clamp_openai_tts_speed(f32::NAN) - DEFAULT_OPENAI_TTS_SPEED).abs() < 1e-6);
+        assert!((clamp_openai_tts_speed(0.1) - 0.25).abs() < 1e-6);
+        assert!((clamp_openai_tts_speed(3.0) - 1.50).abs() < 1e-6);
+        let adapter = OpenAiTtsAdapter::with_explicit(
+            "https://api.openai.com/v1",
+            "sk-test",
+            "gpt-4o-mini-tts",
+            std::env::temp_dir(),
+            Arc::new(NoopDebugCallback),
+        )
+        .with_speech_speed(1.30);
+        assert!((adapter.speech_speed() - 1.30).abs() < 1e-6);
     }
 }
