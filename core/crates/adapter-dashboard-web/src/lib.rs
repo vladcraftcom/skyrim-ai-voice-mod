@@ -163,6 +163,7 @@ pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
         .route("/api/gossip", get(gossip_handler))
         .route("/api/awareness", get(awareness_list_handler))
         .route("/api/awareness/{npc_id}", get(awareness_one_handler))
+        .route("/api/behaviors/active", get(behaviors_active_handler))
         .route("/api/dev/status", get(dev_status_handler))
         .route("/api/llm/status", get(llm_status_handler))
         .route("/api/dev/command", post(dev_command_handler))
@@ -1603,6 +1604,18 @@ async fn commits_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResp
         )
             .into_response(),
     }
+}
+
+async fn behaviors_active_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
+    let pipelines = rt.list_behavior_pipelines();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "count": pipelines.len(),
+            "pipelines": pipelines,
+        })),
+    )
+        .into_response()
 }
 
 async fn awareness_list_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
@@ -5156,5 +5169,113 @@ mod tests {
         let labels = cb.0.lock().unwrap().clone();
         assert!(labels.contains(&"voice:rvc_pipeline_active".to_string()));
         assert!(labels.contains(&"voice:rvc_chunk_converted".to_string()));
+    }
+
+    #[tokio::test]
+    async fn m51_3_sidecar_action_pipeline_and_behaviors_active_api() {
+        let wp_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("worlds")
+            .join("skyrim")
+            .join("world_pack.json");
+        let wp_raw = std::fs::read_to_string(&wp_path).unwrap();
+        let wp = Arc::new(serde_json::from_str::<WorldPack>(&wp_raw).unwrap());
+        let kg: Arc<dyn KnowledgeGraphPort> = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone()),
+        );
+        kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let cb: Arc<dyn domain::DebugCallbackPort> = Arc::new(domain::NoopDebugCallback);
+        let orch = Arc::new(domain::AgentOrchestrator::new(
+            wp.clone(),
+            kg.clone(),
+            Arc::new(domain::GraphDistancePropagator),
+            Arc::new(adapter_llm::MockLlmAdapter),
+            Arc::new(adapter_tts::ProfileStubTtsAdapter),
+            Arc::new(adapter_mcp_world::PortableWorldMcpAdapter::new(
+                wp.supported_tools.clone(),
+            )),
+        ));
+        let rt = Arc::new(SidecarRuntime::new(wp, kg, orch, cb));
+        let mut cmd_rx = rt.subscribe_outbound_commands();
+
+        // Execute a 3-step pipeline: ApproachActor -> SpeakAmbient -> FleeFrom
+        let plan = domain::parse_action_graph_plan(
+            "0x00013BA1",
+            &serde_json::json!({
+                "goal": "Approach Ralof, warn him, then retreat",
+                "steps": [
+                    { "id": "walk", "kind": "approach_actor", "target": "Ralof" },
+                    { "id": "warn", "kind": "speak_ambient", "line": "Watch out, trouble is coming!" },
+                    { "id": "flee", "kind": "flee_from", "threat": "player", "distance_m": 12.0 }
+                ]
+            }),
+            0,
+        )
+        .unwrap();
+        let rec = rt.execute_action_pipeline(plan, "whiterun").await.unwrap();
+        assert_eq!(rec.status, domain::ActionPlanStatus::Completed);
+        assert_eq!(rec.executed_nodes.len(), 3);
+
+        let mut saw_approach = false;
+        let mut saw_ambient = false;
+        let mut saw_flee = false;
+        while let Ok(env) = cmd_rx.try_recv() {
+            match env.body {
+                domain::GameCommand::ApproachActor { .. } => saw_approach = true,
+                domain::GameCommand::NpcSpeakAmbient { .. } => saw_ambient = true,
+                domain::GameCommand::FleeFromActor { .. } => saw_flee = true,
+                _ => {}
+            }
+        }
+        assert!(saw_approach, "must push GameCommand::ApproachActor");
+        assert!(saw_ambient, "must push GameCommand::NpcSpeakAmbient");
+        assert!(saw_flee, "must push GameCommand::FleeFromActor");
+
+        // Verify GET /api/behaviors/active returns the recorded pipeline
+        let app = dashboard_router(rt.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let res: serde_json::Value = client
+            .get(format!("http://{addr}/api/behaviors/active"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(res["count"], 1);
+        assert_eq!(res["pipelines"][0]["executed_nodes"].as_array().unwrap().len(), 3);
+
+        if let Ok(cb_url) = std::env::var("MULTITOOL_CALLBACK_URL")
+            && !cb_url.trim().is_empty()
+        {
+            let payload = serde_json::json!({
+                "uuid": uuid::Uuid::new_v4().to_string(),
+                "type": "notification",
+                "label": "behavior:sidecar_pipeline_verified",
+                "text": "M51-3 verified: SidecarActionExecutionAdapter dispatched ApproachActor + NpcSpeakAmbient + FleeFromActor and GET /api/behaviors/active returned 3-step pipeline state."
+            });
+            let _ = std::process::Command::new("curl")
+                .args([
+                    "-sS",
+                    "-X",
+                    "POST",
+                    "-H",
+                    "Content-Type: application/json",
+                    "-d",
+                    &payload.to_string(),
+                    cb_url.trim(),
+                ])
+                .output();
+        }
     }
 }

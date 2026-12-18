@@ -1,3 +1,4 @@
+pub mod action_graph;
 pub mod audit;
 pub mod behavior_protocols;
 pub mod consolidation;
@@ -35,10 +36,19 @@ pub use audit::{
     SessionAuditInfo, SessionAuditPage, SessionAuditPort, SessionAuditQuery, SessionAuditRecord,
     SessionAuditStep,
 };
+pub use action_graph::{
+    ActionExecutionPort, ActionGraphGuardrails, ActionGraphPlan, ActionGraphRunner,
+    ActionGraphValidationError, ActionKind, ActionNode, ActionPlanExecutionRecord,
+    ActionPlanStatus, ActionStepResult, DEFAULT_MAX_ACTION_GRAPH_NODES, DEFAULT_MAX_CASCADE_DEPTH,
+    DialogueOutcomeTag, ExecutedNodeTrace, InterruptReason, MovementPace,
+    lower_social_verification_to_plan, parse_action_graph_plan,
+};
 pub use behavior_protocols::{
-    COGNITIVE_CLAIM_VERIFICATION_PROTOCOL_DIRECTIVE, SocialVerificationOutcome,
-    SocialVerificationRequest, TOOL_VERIFY_CLAIM_WITH_NPC, parse_social_verification_request,
-    social_verification_tool_definition,
+    BEHAVIORAL_PIPELINE_PROTOCOL_DIRECTIVE, COGNITIVE_CLAIM_VERIFICATION_PROTOCOL_DIRECTIVE,
+    SocialVerificationOutcome, SocialVerificationRequest, TOOL_EXECUTE_ACTION_PIPELINE,
+    TOOL_SCAN_NEARBY_ACTORS, TOOL_VERIFY_CLAIM_WITH_NPC,
+    execute_action_pipeline_tool_definition, parse_social_verification_request,
+    scan_nearby_actors_tool_definition, social_verification_tool_definition,
 };
 pub use consolidation::{
     ConsolidationConfig, ConsolidationPromotion, DEFAULT_CONSOLIDATION_COOLDOWN_HOURS,

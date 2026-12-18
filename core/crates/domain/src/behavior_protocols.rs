@@ -1,13 +1,14 @@
-//! Standalone Game-Agnostic NPC Behavioral Primitives Layer (M50-4, journal#891, journal#892, journal#893).
+//! Standalone Game-Agnostic NPC Behavioral Primitives Layer (M50-4 / M51-1, journal#891, #893, #906).
 //!
 //! Deliberately decoupled from BOTH the Knowledge Graph (`KnowledgeGraphPort`) and
-//! game-specific adapters (Skyrim SKSE, future S.T.A.L.K.E.R. bridge, etc.).
+//! game-specific adapters (portable across RPGs, immersive sims, and future worlds).
 //!
 //! The Knowledge Graph stores pure epistemic memory & provenance (`INV-1`).
-//! This module defines reusable cognitive & social behavioral primitives that any
-//! NPC-controlling agent in any game world can invoke:
-//! - Incoming Claim Evaluation Protocol (`COGNITIVE_CLAIM_VERIFICATION_PROTOCOL_DIRECTIVE`)
-//! - Targeted Social Claim Verification (`verify_claim_with_npc` tool schema + request/outcome types)
+//! This module defines reusable behavioral primitives and a non-prescriptive protocol
+//! describing how NPC-controlling agents may optionally compose multi-step action pipelines:
+//! - `BEHAVIORAL_PIPELINE_PROTOCOL_DIRECTIVE` (non-prescriptive examples, zero forced scripts)
+//! - `execute_action_pipeline` & `scan_nearby_actors` universal MCP tools
+//! - `verify_claim_with_npc` backward-compatible macro (lowers into `ActionGraphPlan`)
 
 use crate::model::{CommitId, EntityId};
 use crate::ports::{ToolCall, ToolDefinition, ToolKind};
@@ -15,22 +16,37 @@ use crate::protocol::GameCommand;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-/// Universal game-agnostic MCP tool name for physically approaching another NPC
-/// and initiating a targeted verification dialogue about a player's claim.
+/// Universal game-agnostic MCP tool for composing and executing a bounded multi-step
+/// NPC action pipeline (DAG of physical, social, and world primitives).
+pub const TOOL_EXECUTE_ACTION_PIPELINE: &str = "execute_action_pipeline";
+
+/// Universal game-agnostic query tool returning currently nearby living actors,
+/// their distances, and basic status so an agent can plan interactions accurately.
+pub const TOOL_SCAN_NEARBY_ACTORS: &str = "scan_nearby_actors";
+
+/// Backward-compatible macro MCP tool for approaching another NPC to verify a claim
+/// (compiles directly into a 3-node `ActionGraphPlan`).
 pub const TOOL_VERIFY_CLAIM_WITH_NPC: &str = "verify_claim_with_npc";
 
-/// Game-agnostic cognitive protocol instructing NPC agents WHEN to actively verify
-/// a player's claim by walking over and asking another reachable NPC vs. reacting
-/// naturally without over-triggering on casual chatter.
-pub const COGNITIVE_CLAIM_VERIFICATION_PROTOCOL_DIRECTIVE: &str = "\
-COGNITIVE CLAIM-VERIFICATION PROTOCOL (BEHAVIORAL PRIMITIVE):
-- When the player makes a casual remark or harmless banter: react naturally in-character. Do NOT invoke verification tools for trivial chat.
-- When the player makes a HIGH-STAKES, PERSONAL, OR SUSPICIOUS CLAIM attributed to a specific person or authority who is reachable nearby (for example: 'your boss fired you', 'the commander cancelled your pay', 'your partner sent me to collect the debt') AND you have no direct memory of it:
-  1. React with brief, natural human emotion (1 short sentence of shock, disbelief, or resolve — e.g., deciding to go ask them yourself).
-  2. Silently invoke `verify_claim_with_npc(target_npc, claim_summary, question_to_ask)` so you physically walk over and ask that person directly.
-  3. NEVER narrate the tool name or mechanics aloud.";
+/// Concise, non-prescriptive game-agnostic behavioral protocol explaining what an
+/// action pipeline is and giving brief illustrative examples (never rigid obligations).
+pub const BEHAVIORAL_PIPELINE_PROTOCOL_DIRECTIVE: &str = "\
+BEHAVIORAL ACTION PIPELINES (OPTIONAL WORLD-INTERACTION PRIMITIVE):
+- You are a living person in this world, not a static chatbot. For ordinary conversation, simply speak naturally in-character.
+- Whenever a situation genuinely motivates you to ACT in the world (not just talk), you may optionally compose a short multi-step action pipeline (up to 5 steps) via `execute_action_pipeline`, or inspect who is nearby with `scan_nearby_actors`.
+- Illustrative examples of scenarios where a pipeline can make sense (examples only — never mandatory; choose freely based on your character):
+  * Verifying a suspicious or high-stakes claim with a third party (`approach_actor` -> `talk_to_npc` -> if denied, `confront_player`).
+  * Delegating a task to a subordinate or peer (`call_actor_over` -> `talk_to_npc`).
+  * Retreating from danger or fetching help (`flee_from` -> `approach_actor` guard/ally -> `report_to_authority`).
+  * Warning an ally or passing urgent news to another nearby person (`approach_actor` -> `talk_to_npc`).
+- Optional movement `pace` on locomotion steps: `walk` for calm errands, `run` for urgent personal news (e.g. a family emergency or dismissal), `sprint` for immediate danger/attacks.
+- If you trigger a pipeline, say 1 brief natural in-character sentence and NEVER narrate tool names, steps, or mechanics aloud.";
 
-/// Structured request parsed from a `verify_claim_with_npc` tool call.
+/// Backward-compatible alias for `BEHAVIORAL_PIPELINE_PROTOCOL_DIRECTIVE`.
+pub const COGNITIVE_CLAIM_VERIFICATION_PROTOCOL_DIRECTIVE: &str =
+    BEHAVIORAL_PIPELINE_PROTOCOL_DIRECTIVE;
+
+/// Structured request parsed from a `verify_claim_with_npc` macro tool call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SocialVerificationRequest {
     /// Name, title, or entity ID of the NPC to approach and question.
@@ -59,22 +75,107 @@ pub struct SocialVerificationOutcome {
     pub fact_node_id: EntityId,
 }
 
+/// Returns the universal game-agnostic MCP `ToolDefinition` for `execute_action_pipeline`.
+pub fn execute_action_pipeline_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: TOOL_EXECUTE_ACTION_PIPELINE.into(),
+        description: "Compose and run a short (1-5 step) in-world behavioral action pipeline (DAG) of movement, social, or consequence steps with optional outcome branches. Use only when your character genuinely wants to act in the world; never mention this tool aloud.".into(),
+        kind: ToolKind::Action,
+        parameters_schema: json!({
+            "type": "object",
+            "properties": {
+                "goal": {
+                    "type": "string",
+                    "description": "Short summary of what you intend to accomplish with this pipeline."
+                },
+                "steps": {
+                    "type": "array",
+                    "maxItems": 5,
+                    "description": "Ordered or branching list of 1-5 atomic steps.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" },
+                            "kind": {
+                                "type": "string",
+                                "enum": [
+                                    "approach_actor",
+                                    "call_actor_over",
+                                    "talk_to_npc",
+                                    "confront_player",
+                                    "report_to_authority",
+                                    "flee_from",
+                                    "attack_target",
+                                    "speak_ambient",
+                                    "wait_seconds"
+                                ]
+                            },
+                            "target": { "type": "string" },
+                            "pace": {
+                                "type": "string",
+                                "enum": ["walk", "run", "sprint"],
+                                "description": "Movement urgency: walk (calm), run (urgent personal news), sprint (immediate danger/attack)."
+                            },
+                            "topic": { "type": "string" },
+                            "question": { "type": "string" },
+                            "tone": { "type": "string" },
+                            "authority": { "type": "string" },
+                            "offender": { "type": "string" },
+                            "summary": { "type": "string" },
+                            "threat": { "type": "string" },
+                            "line": { "type": "string" },
+                            "seconds": { "type": "integer" },
+                            "on_ok": { "type": "string" },
+                            "on_fail": { "type": "string" },
+                            "outcome_branches": {
+                                "type": "object",
+                                "description": "Optional map from dialogue outcome (confirmed, denied, referred_to, refused, hostile, neutral) to next step id."
+                            }
+                        },
+                        "required": ["kind"]
+                    }
+                }
+            },
+            "required": ["goal", "steps"]
+        }),
+    }
+}
+
+/// Returns the universal game-agnostic MCP `ToolDefinition` for `scan_nearby_actors`.
+pub fn scan_nearby_actors_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: TOOL_SCAN_NEARBY_ACTORS.into(),
+        description: "Inspect nearby living actors (names, IDs, distances, states) so you know who is physically reachable before planning an action pipeline.".into(),
+        kind: ToolKind::Query,
+        parameters_schema: json!({
+            "type": "object",
+            "properties": {
+                "radius_meters": {
+                    "type": "number",
+                    "description": "Optional search radius in meters (default 25)."
+                }
+            },
+            "required": []
+        }),
+    }
+}
+
 /// Returns the universal, game-agnostic MCP `ToolDefinition` for `verify_claim_with_npc`.
 pub fn social_verification_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: TOOL_VERIFY_CLAIM_WITH_NPC.into(),
-        description: "Physically walk over to a nearby named NPC or authority and ask them directly to verify a high-stakes or suspicious claim the player just made about them. Never call for trivial chat; never mention this tool aloud.".into(),
+        description: "Shortcut macro for an action pipeline that walks over to a nearby named NPC or authority and asks them directly to verify a suspicious claim. Never call for trivial chat; never mention this tool aloud.".into(),
         kind: ToolKind::Action,
         parameters_schema: json!({
             "type": "object",
             "properties": {
                 "target_npc": {
                     "type": "string",
-                    "description": "Name, title, or ID of the nearby NPC to walk over to and question (e.g. 'Jarl Balgruuf', 'Ярл Балгруф', 'Commander', '0x0001A677')."
+                    "description": "Name, title, or ID of the nearby NPC to walk over to and question."
                 },
                 "claim_summary": {
                     "type": "string",
-                    "description": "Short summary of the claim to verify (e.g. 'Player claims the Jarl fired Gerda')."
+                    "description": "Short summary of the claim to verify."
                 },
                 "question_to_ask": {
                     "type": "string",
@@ -125,20 +226,28 @@ mod tests {
     fn m50_4_behavior_protocol_is_game_agnostic_and_parses_requests() {
         let def = social_verification_tool_definition();
         assert_eq!(def.name, TOOL_VERIFY_CLAIM_WITH_NPC);
+        assert_eq!(
+            execute_action_pipeline_tool_definition().name,
+            TOOL_EXECUTE_ACTION_PIPELINE
+        );
+        assert_eq!(
+            scan_nearby_actors_tool_definition().name,
+            TOOL_SCAN_NEARBY_ACTORS
+        );
         assert!(
-            !COGNITIVE_CLAIM_VERIFICATION_PROTOCOL_DIRECTIVE
+            !BEHAVIORAL_PIPELINE_PROTOCOL_DIRECTIVE
                 .to_ascii_lowercase()
                 .contains("skyrim"),
-            "behavior_protocols must remain strictly game-agnostic (portable to S.T.A.L.K.E.R. and other worlds)"
+            "behavior_protocols must remain strictly game-agnostic"
         );
 
         let req = parse_social_verification_request(&json!({
-            "target_npc": "Ярл Балгруф",
-            "claim_summary": "Игрок заявил, что Ярл уволил Герду",
-            "question_to_ask": "Мой ярл, это правда, что вы меня уволили?"
+            "target_npc": "Commander",
+            "claim_summary": "Player claimed I was dismissed",
+            "question_to_ask": "Did you actually dismiss me?"
         }))
         .expect("valid social verification request");
-        assert_eq!(req.target_npc, "Ярл Балгруф");
-        assert!(req.question_to_ask.contains("уволили"));
+        assert_eq!(req.target_npc, "Commander");
+        assert!(req.question_to_ask.contains("dismiss"));
     }
 }

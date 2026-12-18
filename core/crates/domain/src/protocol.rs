@@ -457,6 +457,19 @@ pub enum GameCommand {
         walk_speed: f32,
         #[serde(default = "default_approach_stop_distance")]
         stop_distance_m: f32,
+        #[serde(default = "default_pace_walk")]
+        pace: String,
+    },
+    /// M51-3 (journal#909): Game-agnostic behavioral primitive command asking the game adapter
+    /// to move/path `npc_id` away from `threat_actor_id` by `distance_meters` on navmesh.
+    FleeFromActor {
+        request_id: String,
+        npc_id: EntityId,
+        threat_actor_id: EntityId,
+        #[serde(default = "default_flee_distance_m")]
+        distance_meters: f32,
+        #[serde(default = "default_pace_sprint")]
+        pace: String,
     },
     /// Autonomous Dev Router: toggles player God Mode (`tgm`) for safe live E2E combat testing (M14-1, journal#300).
     SetGodMode {
@@ -685,7 +698,19 @@ fn default_approach_walk_speed() -> f32 {
 }
 
 fn default_approach_stop_distance() -> f32 {
-    2.5
+    1.8
+}
+
+fn default_pace_walk() -> String {
+    "walk".to_string()
+}
+
+fn default_pace_sprint() -> String {
+    "sprint".to_string()
+}
+
+fn default_flee_distance_m() -> f32 {
+    15.0
 }
 
 fn default_spatial_3d() -> bool {
@@ -767,8 +792,9 @@ mod tests {
             request_id: "req_approach_1".into(),
             npc_id: "0x000D16DD".into(),
             target_actor_id: "0x0001A677".into(),
-            walk_speed: 0.75,
-            stop_distance_m: 2.5,
+            walk_speed: 1.0,
+            stop_distance_m: 1.8,
+            pace: "run".into(),
         };
         let encoded = serde_json::to_string(&cmd).expect("serialize approach_actor");
         assert!(encoded.contains("\"type\":\"approach_actor\""));

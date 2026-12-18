@@ -1929,7 +1929,8 @@ impl AgentOrchestrator {
                 conversation_id: None,
             })
             .await?;
-        let target_reply_line = resp_target.reply_text.trim().to_string();
+        let raw_target_reply = resp_target.reply_text.trim().to_string();
+        let target_reply_line = strip_speaker_prefix(&raw_target_reply, &target.name);
 
         // Execute any follow-up MCP tools chosen by Target (e.g., adjust_relationship on player)
         let mut extra_deltas: Vec<GraphDelta> = Vec::new();
@@ -1947,10 +1948,10 @@ impl AgentOrchestrator {
             }
         }
 
-        // Turn 3: Brief natural closing reaction from Asker (1 short sentence).
+        // Turn 3: Brief natural closing reaction from Asker (1 short sentence), grounded right in front of Target.
         let closing_dir = format!(
-            "{} just answered your question. React naturally in 1 short spoken sentence (relief, anger at the player for lying, or shock). Stay 100% in-character.\n{}",
-            target.name, lang_directive
+            "You are standing RIGHT IN FRONT of {} and they just answered you. React directly to {} in 1 short spoken sentence (relief, anger at the player for lying, or shock). Do NOT say you will 'go talk to {}' since you are already talking to them. Never prefix your reply with your own name.\n{}",
+            target.name, target.name, target.name, lang_directive
         );
         let closing_prompt = self
             .prompt_engine
@@ -1972,7 +1973,7 @@ impl AgentOrchestrator {
                 conversation_id: None,
             })
             .await?;
-        let asker_closing_line = resp_closing.reply_text.trim().to_string();
+        let asker_closing_line = strip_speaker_prefix(resp_closing.reply_text.trim(), &asker.name);
 
         // Commit verified [FACT] node scoped strictly to physical witnesses (INV-1 preserved).
         let fact_node_id = format!("fact_verify_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
@@ -2082,6 +2083,45 @@ impl AgentOrchestrator {
         })
     }
 
+    /// M51-2 (journal#908): Generalized NPC-to-NPC dialogue node for `ActionGraphRunner`,
+    /// returning a structured `DialogueOutcomeTag` (`Confirmed`, `Denied`, `ReferredTo`,
+    /// `Refused`, `Hostile`, `Neutral`) alongside the full `SocialVerificationOutcome`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_npc_to_npc_dialogue_node(
+        &self,
+        commit_id: &CommitId,
+        asker_id: &EntityId,
+        target_id: &EntityId,
+        topic: &str,
+        question: &str,
+        location_id: &EntityId,
+        witnesses: &[EntityId],
+        current_game_time: f64,
+    ) -> DomainResult<(
+        crate::behavior_protocols::SocialVerificationOutcome,
+        crate::action_graph::DialogueOutcomeTag,
+        Option<String>,
+    )> {
+        let req = crate::behavior_protocols::SocialVerificationRequest {
+            target_npc: target_id.clone(),
+            claim_summary: topic.to_string(),
+            question_to_ask: question.to_string(),
+        };
+        let outcome = self
+            .handle_npc_verification_dialogue(
+                commit_id,
+                asker_id,
+                target_id,
+                &req,
+                location_id,
+                witnesses,
+                current_game_time,
+            )
+            .await?;
+        let (tag, referred) = classify_dialogue_outcome(&outcome.target_reply_line);
+        Ok((outcome, tag, referred))
+    }
+
     /// Executes a read-only `ToolKind::Query` MCP tool (journal#160) before the NPC speaks,
     /// returning its JSON observation string and emitting `mcp:query_executed`.
     async fn execute_query_tool(
@@ -2101,6 +2141,37 @@ impl AgentOrchestrator {
                 })
                 .to_string(),
             },
+            crate::behavior_protocols::TOOL_SCAN_NEARBY_ACTORS => {
+                let radius = call
+                    .arguments
+                    .get("radius_meters")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(25.0) as f32;
+                let actors: Vec<serde_json::Value> = self
+                    .live_perception
+                    .list_fresh()
+                    .into_iter()
+                    .filter(|obs| {
+                        !obs.npc_id.eq_ignore_ascii_case(&npc.id)
+                            && obs.distance_to_player_meters <= radius
+                    })
+                    .map(|obs| {
+                        serde_json::json!({
+                            "id": obs.npc_id,
+                            "name": obs.npc_name,
+                            "location_id": obs.location_id,
+                            "distance_meters": obs.distance_to_player_meters,
+                            "within_conversation_range": obs.distance_to_player_meters <= 2.5,
+                            "in_combat": obs.npc_in_combat,
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "nearby_actors": actors,
+                    "count": actors.len(),
+                })
+                .to_string()
+            }
             "get_relationship" => {
                 let target = call
                     .arguments
@@ -3791,4 +3862,108 @@ pub(crate) fn is_hold_guard(npc: &NpcProfile) -> bool {
             .factions
             .iter()
             .any(|f| f.to_lowercase().contains("guard"))
+}
+
+/// Strips accidental `"Speaker Name: "` prefixes (and surrounding outer quotes) that
+/// smaller chat models occasionally emit during NPC-to-NPC dialogue turns.
+pub(crate) fn strip_speaker_prefix(raw: &str, speaker_name: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((prefix, rest)) = trimmed.split_once(':') {
+        let p = prefix.trim().to_lowercase();
+        let s = speaker_name.trim().to_lowercase();
+        if !p.is_empty()
+            && p.chars().count() <= 36
+            && (s.contains(&p)
+                || p.contains(&s)
+                || p.contains("ярл")
+                || p.contains("jarl")
+                || p.contains("балгруф")
+                || p.contains("герда"))
+        {
+            return rest
+                .trim()
+                .trim_matches('"')
+                .trim_matches('«')
+                .trim_matches('»')
+                .trim()
+                .to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Infers a structured `DialogueOutcomeTag` (and optional referred NPC name) from a
+/// target NPC's spoken reply in an NPC-to-NPC dialogue node.
+pub(crate) fn classify_dialogue_outcome(
+    reply: &str,
+) -> (crate::action_graph::DialogueOutcomeTag, Option<String>) {
+    use crate::action_graph::DialogueOutcomeTag;
+    let lower = reply.to_lowercase();
+
+    if lower.contains("убирайся")
+        || lower.contains("атаку")
+        || lower.contains("убью")
+        || lower.contains("стража!")
+        || lower.contains("guards!")
+        || lower.contains("attack")
+    {
+        return (DialogueOutcomeTag::Hostile, None);
+    }
+
+    if lower.contains("спроси у ")
+        || lower.contains("обратись к ")
+        || lower.contains("поговори с ")
+        || lower.contains("ask ")
+        || lower.contains("talk to ")
+    {
+        for marker in ["спроси у ", "обратись к ", "поговори с ", "ask ", "talk to "] {
+            if let Some(idx) = lower.find(marker) {
+                let tail = &reply[idx + marker.len()..];
+                let candidate: String = tail
+                    .split(|c: char| !c.is_alphanumeric() && c != ' ' && c != '-')
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !candidate.is_empty() {
+                    return (DialogueOutcomeTag::ReferredTo, Some(candidate));
+                }
+            }
+        }
+    }
+
+    if lower.contains("не увольнял")
+        || lower.contains("неправда")
+        || lower.contains("ложь")
+        || lower.contains("чушь")
+        || lower.contains("врань")
+        || lower.contains("never fired")
+        || lower.contains("that's a lie")
+        || lower.contains("nonsense")
+        || lower.contains("not true")
+    {
+        return (DialogueOutcomeTag::Denied, None);
+    }
+
+    if lower.contains("да, это правда")
+        || lower.contains("подтверждаю")
+        || lower.contains("верно")
+        || lower.contains("yes, it's true")
+        || lower.contains("i did")
+        || lower.contains("confirmed")
+    {
+        return (DialogueOutcomeTag::Confirmed, None);
+    }
+
+    if lower.contains("не твоё дело")
+        || lower.contains("отстань")
+        || lower.contains("none of your business")
+        || lower.contains("leave me alone")
+    {
+        return (DialogueOutcomeTag::Refused, None);
+    }
+
+    (DialogueOutcomeTag::Neutral, None)
 }

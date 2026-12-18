@@ -353,7 +353,7 @@ impl PromptTemplateEngine {
                 &format!(
                     "{}\n\n{}",
                     ANTI_FOURTH_WALL_AND_NATURAL_SPEECH_DIRECTIVE,
-                    crate::behavior_protocols::COGNITIVE_CLAIM_VERIFICATION_PROTOCOL_DIRECTIVE
+                    crate::behavior_protocols::BEHAVIORAL_PIPELINE_PROTOCOL_DIRECTIVE
                 ),
             );
             let trimmed = text.trim().to_string();

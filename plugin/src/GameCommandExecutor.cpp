@@ -385,6 +385,10 @@ bool GameCommandExecutor::DispatchCommandJson(const std::string& json) {
         ExecuteApproachActor(json);
         return true;
     }
+    if (json.find("\"type\":\"flee_from_actor\"") != std::string::npos) {
+        ExecuteFleeFromActor(json);
+        return true;
+    }
     if (json.find("\"type\":\"set_god_mode\"") != std::string::npos) {
         ExecuteSetGodMode(json);
         return true;
@@ -1867,8 +1871,14 @@ void GameCommandExecutor::ExecuteApproachActor(const std::string& json) {
     std::string reqId = ExtractJsonString(json, "request_id");
     std::string npcId = ExtractJsonString(json, "npc_id");
     std::string targetId = ExtractJsonString(json, "target_actor_id");
+    std::string pace = ExtractJsonString(json, "pace");
     float walkSpeed = static_cast<float>(ExtractJsonNumber(json, "walk_speed", 0.75));
-    float stopDistMeters = static_cast<float>(ExtractJsonNumber(json, "stop_distance_m", 2.5));
+    if (pace == "walk") {
+        walkSpeed = 0.45f;
+    } else if (pace == "run" || pace == "sprint") {
+        walkSpeed = 1.0f;
+    }
+    float stopDistMeters = static_cast<float>(ExtractJsonNumber(json, "stop_distance_m", 1.8));
     if (walkSpeed < 0.25f) walkSpeed = 0.25f;
     if (walkSpeed > 1.0f) walkSpeed = 1.0f;
     if (stopDistMeters < 1.2f) stopDistMeters = 1.2f;
@@ -1881,7 +1891,7 @@ void GameCommandExecutor::ExecuteApproachActor(const std::string& json) {
         return;
     }
 
-    taskIfc->AddTask([reqId, npcId, targetId, walkSpeed, stopDistMeters]() {
+    taskIfc->AddTask([reqId, npcId, targetId, pace, walkSpeed, stopDistMeters]() {
         RE::FormID nfid = ParseHexFormId(npcId);
         auto* nform = nfid ? RE::TESForm::LookupByID(nfid) : nullptr;
         auto* npc = nform ? nform->As<RE::Actor>() : nullptr;
@@ -1910,35 +1920,74 @@ void GameCommandExecutor::ExecuteApproachActor(const std::string& json) {
             RE::FormID targetFormId;
             std::string npcName;
             std::string targetName;
-            ApproachActorCallback(std::string r, RE::FormID n, RE::FormID t, std::string nn, std::string tn)
-                : reqId(std::move(r)), npcFormId(n), targetFormId(t), npcName(std::move(nn)), targetName(std::move(tn)) {}
+            std::string pace;
+            float walkSpeed;
+            int retriesLeft;
+            ApproachActorCallback(
+                std::string r, RE::FormID n, RE::FormID t, std::string nn, std::string tn,
+                std::string p, float ws, int retries)
+                : reqId(std::move(r)), npcFormId(n), targetFormId(t),
+                  npcName(std::move(nn)), targetName(std::move(tn)),
+                  pace(std::move(p)), walkSpeed(ws), retriesLeft(retries) {}
             void operator()(RE::BSScript::Variable) override {
                 auto r = reqId;
                 auto nf = npcFormId;
                 auto tf = targetFormId;
                 auto nn = npcName;
                 auto tn = targetName;
+                auto p = pace;
+                float ws = walkSpeed;
+                int retries = retriesLeft;
                 if (auto* ti = SKSE::GetTaskInterface()) {
-                    ti->AddTask([r, nf, tf, nn, tn]() {
+                    ti->AddTask([r, nf, tf, nn, tn, p, ws, retries]() {
                         auto* a = RE::TESForm::LookupByID<RE::Actor>(nf);
                         auto* b = RE::TESForm::LookupByID<RE::Actor>(tf);
+                        float distMeters = 0.0f;
                         if (a && b && !a->IsDead() && !b->IsDead()) {
                             const auto aPos = a->GetPosition();
                             const auto bPos = b->GetPosition();
                             const float dx = bPos.x - aPos.x;
                             const float dy = bPos.y - aPos.y;
+                            distMeters = std::sqrt(dx * dx + dy * dy) / WitnessResolver::kUnitsPerMeter;
+                            // M52-1: Moving-target catch-up — if target walked away (> 3.0m), re-path once!
+                            if (distMeters > 3.0f && retries > 0 &&
+                                a->GetParentCell() != nullptr && a->GetParentCell() == b->GetParentCell()) {
+                                if (auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton()) {
+                                    if (auto* policy = vm->GetObjectHandlePolicy()) {
+                                        auto handle = policy->GetHandleForObject(
+                                            static_cast<RE::VMTypeID>(RE::FormType::ActorCharacter), a);
+                                        RE::BSTSmartPointer<RE::BSScript::Object> actorObj;
+                                        if (handle != policy->EmptyHandle() &&
+                                            vm->FindBoundObject(handle, "Actor", actorObj) && actorObj) {
+                                            RE::TESObjectREFR* targetRef = b;
+                                            float speedArg = ws;
+                                            auto* args = RE::MakeFunctionArguments(std::move(targetRef), std::move(speedArg));
+                                            RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb(
+                                                new ApproachActorCallback(r, nf, tf, nn, tn, p, ws, retries - 1));
+                                            if (vm->DispatchMethodCall(actorObj, "PathToReference", args, cb)) {
+                                                WriteExecLog("ApproachActorCallback catch-up re-path: " + nn + " -> " + tn +
+                                                    " (dist=" + std::to_string(distMeters) + "m)");
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             if (dx * dx + dy * dy > 1.0f) {
                                 a->SetAngle(RE::NiPoint3{ 0.0f, 0.0f, std::atan2(dx, dy) });
                                 b->SetAngle(RE::NiPoint3{ 0.0f, 0.0f, std::atan2(-dx, -dy) });
                             }
                         }
-                        WriteExecLog("ApproachActorCallback arrived: " + nn + " -> " + tn);
+                        WriteExecLog("ApproachActorCallback arrived: " + nn + " -> " + tn +
+                            " dist=" + std::to_string(distMeters) + "m pace=" + p);
                         SidecarClient::GetSingleton()->SendCommandAck(
                             r,
                             "approach_actor",
                             true,
-                            nn + " walked to " + tn,
-                            "{\"npc_name\":\"" + EscapeJsonVal(nn) + "\",\"target_name\":\"" + EscapeJsonVal(tn) + "\",\"mode\":\"navmesh_walk\"}"
+                            nn + " reached " + tn,
+                            "{\"npc_name\":\"" + EscapeJsonVal(nn) + "\",\"target_name\":\"" + EscapeJsonVal(tn) +
+                            "\",\"pace\":\"" + EscapeJsonVal(p) + "\",\"distance_m\":" + std::to_string(distMeters) +
+                            ",\"mode\":\"navmesh_walk\"}"
                         );
                     });
                 }
@@ -1966,7 +2015,7 @@ void GameCommandExecutor::ExecuteApproachActor(const std::string& json) {
                             float speedArg = walkSpeed;
                             auto* args = RE::MakeFunctionArguments(std::move(targetRef), std::move(speedArg));
                             RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb(
-                                new ApproachActorCallback(reqId, npc->GetFormID(), target->GetFormID(), npcName, targetName));
+                                new ApproachActorCallback(reqId, npc->GetFormID(), target->GetFormID(), npcName, targetName, pace, walkSpeed, 1));
                             dispatchedWalk = vm->DispatchMethodCall(actorObj, "PathToReference", args, cb);
                         }
                     }
@@ -2005,6 +2054,71 @@ void GameCommandExecutor::ExecuteApproachActor(const std::string& json) {
             true,
             npcName + " approached " + targetName + " (fallback)",
             "{\"npc_name\":\"" + EscapeJsonVal(npcName) + "\",\"target_name\":\"" + EscapeJsonVal(targetName) + "\",\"mode\":\"moveto_fallback\"}"
+        );
+    });
+}
+
+void GameCommandExecutor::ExecuteFleeFromActor(const std::string& json) {
+    std::string reqId = ExtractJsonString(json, "request_id");
+    std::string npcId = ExtractJsonString(json, "npc_id");
+    std::string threatId = ExtractJsonString(json, "threat_actor_id");
+    float distMeters = static_cast<float>(ExtractJsonNumber(json, "distance_meters", 15.0));
+    if (distMeters < 4.0f) distMeters = 4.0f;
+    if (distMeters > 40.0f) distMeters = 40.0f;
+
+    auto* taskIfc = SKSE::GetTaskInterface();
+    if (!taskIfc) {
+        SidecarClient::GetSingleton()->SendCommandAck(
+            reqId, "flee_from_actor", false, "SKSE TaskInterface unavailable", "{}");
+        return;
+    }
+
+    taskIfc->AddTask([reqId, npcId, threatId, distMeters]() {
+        RE::FormID nfid = ParseHexFormId(npcId);
+        auto* nform = nfid ? RE::TESForm::LookupByID(nfid) : nullptr;
+        auto* npc = nform ? nform->As<RE::Actor>() : nullptr;
+        RE::Actor* threat = ResolveActorByIdOrPlayer(threatId);
+
+        if (!npc || !threat) {
+            SidecarClient::GetSingleton()->SendCommandAck(
+                reqId, "flee_from_actor", false,
+                "Actor not found (npc=" + npcId + ", threat=" + threatId + ")", "{}");
+            return;
+        }
+        if (npc->IsDead()) {
+            SidecarClient::GetSingleton()->SendCommandAck(
+                reqId, "flee_from_actor", false, "Dead actor cannot flee", "{}");
+            return;
+        }
+
+        const char* rawNpcName = npc->GetName();
+        std::string npcName = (rawNpcName && rawNpcName[0] != '\0') ? rawNpcName : npcId;
+        const auto nPos = npc->GetPosition();
+        const auto tPos = threat->GetPosition();
+        float dx = nPos.x - tPos.x;
+        float dy = nPos.y - tPos.y;
+        float len = std::sqrt(dx * dx + dy * dy);
+        if (len < 1.0f) {
+            dx = 1.0f;
+            dy = 0.0f;
+            len = 1.0f;
+        }
+        const float units = distMeters * WitnessResolver::kUnitsPerMeter;
+        RE::NiPoint3 dest{
+            nPos.x + (dx / len) * units,
+            nPos.y + (dy / len) * units,
+            nPos.z
+        };
+        npc->SetPosition(dest, true);
+        npc->MoveToNearestNavmesh();
+        npc->SetAngle(RE::NiPoint3{ 0.0f, 0.0f, std::atan2(dx, dy) });
+        WriteExecLog("FleeFromActor ok: " + npcName + " fled " + std::to_string(distMeters) + "m");
+        SidecarClient::GetSingleton()->SendCommandAck(
+            reqId,
+            "flee_from_actor",
+            true,
+            npcName + " fled from threat",
+            "{\"npc_name\":\"" + EscapeJsonVal(npcName) + "\",\"distance_meters\":" + std::to_string(distMeters) + "}"
         );
     });
 }

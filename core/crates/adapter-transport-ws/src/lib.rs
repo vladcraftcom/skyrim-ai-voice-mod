@@ -448,6 +448,8 @@ pub struct SidecarRuntime {
     streaming_voice: Option<Arc<dyn domain::StreamingVoicePort>>,
     /// M42-3 (journal#771, #778): Optional real-time Voice-to-Voice RVC converter (Noop by default).
     voice_converter: Arc<dyn domain::VoiceConverterPort>,
+    /// M51-3 (journal#909): Ring buffer of live & recent NPC behavioral action pipelines (`GET /api/behaviors/active`).
+    behavior_pipelines: Mutex<Vec<domain::ActionPlanExecutionRecord>>,
 }
 
 /// Summary of one daily in-game rumor cron execution (M32-2 / journal#625).
@@ -889,6 +891,7 @@ impl SidecarRuntime {
             live_llm_info: Mutex::new(None),
             streaming_voice: None,
             voice_converter: Arc::new(domain::NoopVoiceConverter),
+            behavior_pipelines: Mutex::new(Vec::new()),
         }
     }
 
@@ -3609,6 +3612,71 @@ impl SidecarRuntime {
         self.ack_tx.subscribe()
     }
 
+    /// M52-2 (journal#919, #921, #923): Waits asynchronously for an `approach_actor`
+    /// `CommandAck` matching `request_id` (subscribed BEFORE pushing the command to avoid races),
+    /// while polling live combat interrupts and the optional `speech_unlock_distance_m` (`<= 5.0m`)
+    /// early-unlock proximity rule.
+    pub async fn wait_for_approach_arrival(
+        &self,
+        mut ack_rx: broadcast::Receiver<CommandAckRecord>,
+        request_id: &str,
+        actor_id: &str,
+        target_id: &str,
+        speech_unlock_distance_m: f32,
+        timeout: std::time::Duration,
+    ) -> ApproachWaitOutcome {
+        if let Some(existing) = self
+            .recent_command_acks()
+            .into_iter()
+            .find(|r| r.request_id == request_id)
+        {
+            return if existing.success {
+                ApproachWaitOutcome::Arrived(existing.detail)
+            } else {
+                ApproachWaitOutcome::Failed(existing.detail)
+            };
+        }
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut poll = tokio::time::interval(std::time::Duration::from_millis(150));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return ApproachWaitOutcome::Timeout;
+            }
+            tokio::select! {
+                recv = ack_rx.recv() => {
+                    match recv {
+                        Ok(rec) if rec.request_id == request_id => {
+                            return if rec.success {
+                                ApproachWaitOutcome::Arrived(rec.detail)
+                            } else {
+                                ApproachWaitOutcome::Failed(rec.detail)
+                            };
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return ApproachWaitOutcome::Timeout,
+                        _ => {}
+                    }
+                }
+                _ = poll.tick() => {
+                    if let Some(obs) = self.orchestrator.live_perception().get_fresh(&actor_id.to_string()) {
+                        if obs.npc_in_combat {
+                            return ApproachWaitOutcome::Interrupted(domain::InterruptReason::CombatStarted);
+                        }
+                        if speech_unlock_distance_m > 0.0
+                            && target_id.eq_ignore_ascii_case("player")
+                            && obs.distance_to_player_meters <= speech_unlock_distance_m
+                        {
+                            return ApproachWaitOutcome::WithinSpeechRange(obs.distance_to_player_meters);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn list_template_quests(&self) -> Vec<ActiveTemplateQuest> {
         self.quest_templates
             .lock()
@@ -3936,6 +4004,16 @@ impl SidecarRuntime {
                 *npc_id = self.resolve_outbound_ref_id(npc_id);
                 if target_actor_id != "player" {
                     *target_actor_id = self.resolve_outbound_ref_id(target_actor_id);
+                }
+            }
+            GameCommand::FleeFromActor {
+                npc_id,
+                threat_actor_id,
+                ..
+            } => {
+                *npc_id = self.resolve_outbound_ref_id(npc_id);
+                if threat_actor_id != "player" {
+                    *threat_actor_id = self.resolve_outbound_ref_id(threat_actor_id);
                 }
             }
             _ => {}
@@ -4341,7 +4419,7 @@ impl SidecarRuntime {
                         spatial_3d: true,
                     })
                     .await;
-                // M50-4 (journal#891, #892): Trigger agentic social claim verification if NPC invoked verify_claim_with_npc.
+                // M50-4 / M51-3: Trigger behavioral action pipeline (or lowered verify_claim_with_npc).
                 for cmd in &outcome.commands {
                     if let GameCommand::ExecuteWorldAction {
                         npc_id: action_npc_id,
@@ -4349,16 +4427,23 @@ impl SidecarRuntime {
                         args,
                         ..
                     } = cmd
-                        && tool_name == domain::TOOL_VERIFY_CLAIM_WITH_NPC
-                        && let Some(vreq) = domain::parse_social_verification_request(args)
                     {
-                        let _ = self
-                            .execute_social_claim_verification(
-                                action_npc_id,
-                                &vreq,
-                                &cand.location_id,
-                            )
-                            .await;
+                        if tool_name == domain::TOOL_EXECUTE_ACTION_PIPELINE {
+                            if let Ok(plan) = domain::parse_action_graph_plan(action_npc_id, args, 0)
+                            {
+                                let _ = self
+                                    .execute_action_pipeline(plan, &cand.location_id)
+                                    .await;
+                            }
+                        } else if tool_name == domain::TOOL_VERIFY_CLAIM_WITH_NPC
+                            && let Some(vreq) = domain::parse_social_verification_request(args)
+                        {
+                            let plan =
+                                domain::lower_social_verification_to_plan(action_npc_id, &vreq, 0);
+                            let _ = self
+                                .execute_action_pipeline(plan, &cand.location_id)
+                                .await;
+                        }
                     }
                 }
                 let npc_bubble = ChatBubble {
@@ -4673,8 +4758,9 @@ impl SidecarRuntime {
                 request_id: approach_req_id,
                 npc_id: asker_id.to_string(),
                 target_actor_id: target_id.clone(),
-                walk_speed: 0.75,
-                stop_distance_m: 2.5,
+                walk_speed: 1.0,
+                stop_distance_m: 1.8,
+                pace: "run".to_string(),
             })
             .await;
 
@@ -4728,6 +4814,63 @@ impl SidecarRuntime {
         .await;
 
         Ok(outcome)
+    }
+
+    /// M51-3 (journal#909): Returns live & recent NPC behavioral action pipeline records.
+    pub fn list_behavior_pipelines(&self) -> Vec<domain::ActionPlanExecutionRecord> {
+        self.behavior_pipelines
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// M51-3 (journal#909): Executes a validated game-agnostic `ActionGraphPlan` through
+    /// `ActionGraphRunner` using `SidecarActionExecutionAdapter`, recording the resulting
+    /// `ActionPlanExecutionRecord` in `behavior_pipelines` and pushing live overlay events.
+    pub async fn execute_action_pipeline(
+        &self,
+        plan: domain::ActionGraphPlan,
+        location_id: &str,
+    ) -> DomainResult<domain::ActionPlanExecutionRecord> {
+        let adapter = SidecarActionExecutionAdapter {
+            runtime: self,
+            location_id: location_id.to_string(),
+            last_approached_target: Mutex::new(None),
+        };
+        let runner = domain::ActionGraphRunner::default();
+        let record = runner
+            .execute(&plan, &adapter)
+            .await
+            .map_err(|e| DomainError::ActionRejected(e.to_string()))?;
+
+        if let Ok(mut guard) = self.behavior_pipelines.lock() {
+            guard.push(record.clone());
+            if guard.len() > 50 {
+                let excess = guard.len() - 50;
+                guard.drain(0..excess);
+            }
+        }
+        tracing::info!(
+            plan_id = %record.plan_id,
+            actor_id = %record.actor_id,
+            status = ?record.status,
+            executed_nodes = record.executed_nodes.len(),
+            "ActionGraphPlan execution finished"
+        );
+        self.push_overlay_event(
+            "behavior",
+            &record.actor_id,
+            format!(
+                "Pipeline '{}' ({:?}, {} step(s))",
+                record.trigger_summary,
+                record.status,
+                record.executed_nodes.len()
+            ),
+            "Game-Agnostic ActionGraphRunner",
+            self.current_game_time(),
+        )
+        .await;
+        Ok(record)
     }
 
     /// M34-1 (journal#644): Returns true when the player is currently in an active 1-on-1 Skyrim
@@ -5710,21 +5853,50 @@ impl SidecarRuntime {
                             tool_name,
                             args,
                             ..
+                        } if tool_name == domain::TOOL_EXECUTE_ACTION_PIPELINE => {
+                            match domain::parse_action_graph_plan(action_npc_id, args, 0) {
+                                Ok(plan) => {
+                                    if let Err(err) = self
+                                        .execute_action_pipeline(plan, &scene.location_id)
+                                        .await
+                                    {
+                                        tracing::warn!(
+                                            actor_id = %action_npc_id,
+                                            error = %err,
+                                            "ActionGraphPlan execution failed"
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        actor_id = %action_npc_id,
+                                        error = %err,
+                                        "Invalid ActionGraphPlan rejected by guardrails"
+                                    );
+                                }
+                            }
+                        }
+                        GameCommand::ExecuteWorldAction {
+                            npc_id: action_npc_id,
+                            tool_name,
+                            args,
+                            ..
                         } if tool_name == domain::TOOL_VERIFY_CLAIM_WITH_NPC => {
                             if let Some(vreq) = domain::parse_social_verification_request(args) {
+                                let plan = domain::lower_social_verification_to_plan(
+                                    action_npc_id,
+                                    &vreq,
+                                    0,
+                                );
                                 if let Err(err) = self
-                                    .execute_social_claim_verification(
-                                        action_npc_id,
-                                        &vreq,
-                                        &scene.location_id,
-                                    )
+                                    .execute_action_pipeline(plan, &scene.location_id)
                                     .await
                                 {
                                     tracing::warn!(
                                         asker_id = %action_npc_id,
                                         target = %vreq.target_npc,
                                         error = %err,
-                                        "Social claim verification failed"
+                                        "Lowered social claim verification pipeline failed"
                                     );
                                 }
                             }
@@ -7863,6 +8035,561 @@ async fn debug_approve_handler(
             Json(serde_json::json!({ "error": "nothing is waiting" })),
         )
             .into_response(),
+    }
+}
+
+/// Outcome of awaiting physical NPC arrival on navmesh (`M52-2`, journal#921, #923).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ApproachWaitOutcome {
+    Arrived(String),
+    WithinSpeechRange(f32),
+    Failed(String),
+    Interrupted(domain::InterruptReason),
+    Timeout,
+}
+
+/// M51-3 / M52-2 (journal#909, #921, #923): Bridges the game-agnostic `ActionGraphRunner`
+/// to `SidecarRuntime` with true physical arrival gating (`<= 2.0m` `CommandAck` or `<= 5.0m`
+/// proximity unlock), parallel LLM+TTS pre-rendering during approach, and `MovementPace`.
+struct SidecarActionExecutionAdapter<'a> {
+    runtime: &'a SidecarRuntime,
+    location_id: String,
+    last_approached_target: Mutex<Option<String>>,
+}
+
+#[async_trait::async_trait]
+impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
+    async fn check_interrupt(&self, actor_id: &str) -> Option<domain::InterruptReason> {
+        if let Some(obs) = self
+            .runtime
+            .orchestrator
+            .live_perception()
+            .get_fresh(&actor_id.to_string())
+            && obs.npc_in_combat
+        {
+            return Some(domain::InterruptReason::CombatStarted);
+        }
+        if let Ok(head) = self.runtime.ensure_head(self.runtime.current_game_time()).await
+            && let Ok(Some(npc)) = self.runtime.kg.get_npc(&head, &actor_id.to_string()).await
+            && npc.is_dead
+        {
+            return Some(domain::InterruptReason::ActorDied);
+        }
+        None
+    }
+
+    async fn execute_node(
+        &self,
+        actor_id: &str,
+        _node_id: &str,
+        action: &domain::ActionKind,
+        _vars: &std::collections::HashMap<String, String>,
+    ) -> domain::ActionStepResult {
+        use domain::{ActionKind, ActionStepResult, DialogueOutcomeTag};
+        let gt = self.runtime.current_game_time();
+        match action {
+            ActionKind::ApproachActor {
+                target,
+                stop_distance_m,
+                pace,
+            } => {
+                let target_id = if target.eq_ignore_ascii_case("player") {
+                    "player".to_string()
+                } else {
+                    match self
+                        .runtime
+                        .resolve_verification_target_npc(target, actor_id)
+                        .await
+                    {
+                        Some((id, _)) => id,
+                        None => {
+                            return ActionStepResult::Failed {
+                                reason: format!("target_not_found: {target}"),
+                            };
+                        }
+                    }
+                };
+                let req_id = format!("req_ag_app_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                let ack_rx = self.runtime.subscribe_acks();
+                let _ = self
+                    .runtime
+                    .push_game_command(GameCommand::ApproachActor {
+                        request_id: req_id.clone(),
+                        npc_id: actor_id.to_string(),
+                        target_actor_id: target_id.clone(),
+                        walk_speed: pace.to_walk_run_percent(),
+                        stop_distance_m: (*stop_distance_m).min(2.0),
+                        pace: pace.as_str().to_string(),
+                    })
+                    .await;
+                if self.runtime.connected_ws_clients() > 0 {
+                    match self
+                        .runtime
+                        .wait_for_approach_arrival(
+                            ack_rx,
+                            &req_id,
+                            actor_id,
+                            &target_id,
+                            5.0,
+                            std::time::Duration::from_secs(25),
+                        )
+                        .await
+                    {
+                        ApproachWaitOutcome::Arrived(msg) => {
+                            if let Ok(mut g) = self.last_approached_target.lock() {
+                                *g = Some(target_id.clone());
+                            }
+                            ActionStepResult::Ok {
+                                outcome: None,
+                                referred_npc: None,
+                                detail: format!("arrived at {target_id}: {msg}"),
+                            }
+                        }
+                        ApproachWaitOutcome::WithinSpeechRange(d) => {
+                            if let Ok(mut g) = self.last_approached_target.lock() {
+                                *g = Some(target_id.clone());
+                            }
+                            ActionStepResult::Ok {
+                                outcome: None,
+                                referred_npc: None,
+                                detail: format!("closed within speech range ({d:.1}m <= 5.0m) of {target_id}"),
+                            }
+                        }
+                        ApproachWaitOutcome::Failed(reason) => ActionStepResult::Failed { reason },
+                        ApproachWaitOutcome::Interrupted(r) => ActionStepResult::Interrupted(r),
+                        ApproachWaitOutcome::Timeout => {
+                            ActionStepResult::Interrupted(domain::InterruptReason::NavmeshTimeout)
+                        }
+                    }
+                } else {
+                    if let Ok(mut g) = self.last_approached_target.lock() {
+                        *g = Some(target_id.clone());
+                    }
+                    ActionStepResult::Ok {
+                        outcome: None,
+                        referred_npc: None,
+                        detail: format!("dispatched approach_actor ({}) -> {target_id}", pace.as_str()),
+                    }
+                }
+            }
+            ActionKind::CallActorOver { target, pace } => {
+                let Some((sub_id, sub_name)) = self
+                    .runtime
+                    .resolve_verification_target_npc(target, actor_id)
+                    .await
+                else {
+                    return ActionStepResult::Failed {
+                        reason: format!("subordinate_not_found: {target}"),
+                    };
+                };
+                // Reuse ApproachActor with swapped roles so subordinate walks/runs over to caller!
+                let req_id = format!("req_ag_call_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                let ack_rx = self.runtime.subscribe_acks();
+                let _ = self
+                    .runtime
+                    .push_game_command(GameCommand::ApproachActor {
+                        request_id: req_id.clone(),
+                        npc_id: sub_id.clone(),
+                        target_actor_id: actor_id.to_string(),
+                        walk_speed: pace.to_walk_run_percent(),
+                        stop_distance_m: 1.8,
+                        pace: pace.as_str().to_string(),
+                    })
+                    .await;
+                if self.runtime.connected_ws_clients() > 0 {
+                    match self
+                        .runtime
+                        .wait_for_approach_arrival(
+                            ack_rx,
+                            &req_id,
+                            &sub_id,
+                            actor_id,
+                            5.0,
+                            std::time::Duration::from_secs(25),
+                        )
+                        .await
+                    {
+                        ApproachWaitOutcome::Arrived(_)
+                        | ApproachWaitOutcome::WithinSpeechRange(_) => {
+                            if let Ok(mut g) = self.last_approached_target.lock() {
+                                *g = Some(sub_id.clone());
+                            }
+                        }
+                        ApproachWaitOutcome::Failed(reason) => {
+                            return ActionStepResult::Failed { reason };
+                        }
+                        ApproachWaitOutcome::Interrupted(r) => {
+                            return ActionStepResult::Interrupted(r);
+                        }
+                        ApproachWaitOutcome::Timeout => {
+                            return ActionStepResult::Interrupted(
+                                domain::InterruptReason::NavmeshTimeout,
+                            );
+                        }
+                    }
+                }
+                ActionStepResult::Ok {
+                    outcome: None,
+                    referred_npc: None,
+                    detail: format!("called {sub_name} ({sub_id}) over to {actor_id}"),
+                }
+            }
+            ActionKind::TalkToNpc {
+                target,
+                topic,
+                question,
+                ..
+            } => {
+                let Some((target_id, target_name)) = self
+                    .runtime
+                    .resolve_verification_target_npc(target, actor_id)
+                    .await
+                else {
+                    return ActionStepResult::Failed {
+                        reason: format!("talk_target_not_found: {target}"),
+                    };
+                };
+                let Ok(head) = self.runtime.ensure_head(gt).await else {
+                    return ActionStepResult::Failed {
+                        reason: "kg_head_unavailable".into(),
+                    };
+                };
+                let witnesses: Vec<String> = self
+                    .runtime
+                    .select_economy_circle()
+                    .into_iter()
+                    .map(|c| c.npc_id)
+                    .collect();
+
+                // M52-2 (journal#921, #923): Auto-approach physical gate + parallel LLM/TTS pre-render!
+                // If target was not just physically approached, walk/run over AND pre-render dialogue
+                // concurrently via tokio::join!, strictly holding voice playback until arrival (<=5m/ack).
+                let already_near = self
+                    .last_approached_target
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .is_some_and(|prev| prev.eq_ignore_ascii_case(&target_id));
+                let need_auto_approach = !already_near && self.runtime.connected_ws_clients() > 0;
+
+                let actor_id_owned = actor_id.to_string();
+                let dialogue_fut = self.runtime.orchestrator.run_npc_to_npc_dialogue_node(
+                    &head,
+                    &actor_id_owned,
+                    &target_id,
+                    topic,
+                    question,
+                    &self.location_id,
+                    &witnesses,
+                    gt,
+                );
+
+                let dialogue_res = if need_auto_approach {
+                    let req_id =
+                        format!("req_ag_auto_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                    let ack_rx = self.runtime.subscribe_acks();
+                    let _ = self
+                        .runtime
+                        .push_game_command(GameCommand::ApproachActor {
+                            request_id: req_id.clone(),
+                            npc_id: actor_id.to_string(),
+                            target_actor_id: target_id.clone(),
+                            walk_speed: 1.0,
+                            stop_distance_m: 1.8,
+                            pace: "run".to_string(),
+                        })
+                        .await;
+                    let approach_fut = self.runtime.wait_for_approach_arrival(
+                        ack_rx,
+                        &req_id,
+                        actor_id,
+                        &target_id,
+                        5.0,
+                        std::time::Duration::from_secs(25),
+                    );
+                    let (approach_res, dlg_res) = tokio::join!(approach_fut, dialogue_fut);
+                    match approach_res {
+                        ApproachWaitOutcome::Arrived(_)
+                        | ApproachWaitOutcome::WithinSpeechRange(_) => {
+                            if let Ok(mut g) = self.last_approached_target.lock() {
+                                *g = Some(target_id.clone());
+                            }
+                            dlg_res
+                        }
+                        ApproachWaitOutcome::Failed(reason) => {
+                            return ActionStepResult::Failed { reason };
+                        }
+                        ApproachWaitOutcome::Interrupted(r) => {
+                            return ActionStepResult::Interrupted(r);
+                        }
+                        ApproachWaitOutcome::Timeout => {
+                            return ActionStepResult::Interrupted(
+                                domain::InterruptReason::NavmeshTimeout,
+                            );
+                        }
+                    }
+                } else {
+                    dialogue_fut.await
+                };
+
+                match dialogue_res {
+                    Ok((outcome, tag, referred)) => {
+                        for cmd in &outcome.spoken_commands {
+                            let _ = self.runtime.push_game_command(cmd.clone()).await;
+                        }
+                        for cmd in &outcome.target_commands {
+                            let _ = self.runtime.push_game_command(cmd.clone()).await;
+                        }
+                        ActionStepResult::Ok {
+                            outcome: Some(tag),
+                            referred_npc: referred,
+                            detail: format!("{target_name}: {}", outcome.target_reply_line),
+                        }
+                    }
+                    Err(e) => ActionStepResult::Failed {
+                        reason: format!("talk_to_npc_failed: {e}"),
+                    },
+                }
+            }
+            ActionKind::ConfrontPlayer { topic, tone, pace } => {
+                // M52-2 (journal#921, #923): Walk/run back to player AND pre-render confrontation
+                // concurrently; hold voice playback until arrival (<= 5.0m or CommandAck)!
+                let req_id = format!("req_ag_conf_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                let ack_rx = self.runtime.subscribe_acks();
+                let _ = self
+                    .runtime
+                    .push_game_command(GameCommand::ApproachActor {
+                        request_id: req_id.clone(),
+                        npc_id: actor_id.to_string(),
+                        target_actor_id: "player".to_string(),
+                        walk_speed: pace.to_walk_run_percent(),
+                        stop_distance_m: 1.8,
+                        pace: pace.as_str().to_string(),
+                    })
+                    .await;
+
+                let gen_fut = async {
+                    if let Ok(head) = self.runtime.ensure_head(gt).await
+                        && let Ok(Some(npc)) =
+                            self.runtime.kg.get_npc(&head, &actor_id.to_string()).await
+                    {
+                        let scene = domain::SceneContext {
+                            location_id: self.location_id.clone(),
+                            weather: None,
+                            game_time_hours: gt,
+                            player_activity: Some("confronted by NPC after action pipeline".into()),
+                            npc_activity: Some("confronting player".into()),
+                            nearby_npcs: vec![],
+                            nearby_items: vec![],
+                        };
+                        let prompt = format!(
+                            "[You just walked back to the player to confront them ({tone} tone) about: {topic}. Deliver 1-2 sharp spoken sentences directly to the player.]"
+                        );
+                        if let Ok(out) = self
+                            .runtime
+                            .orchestrator
+                            .handle_player_input(
+                                &head,
+                                &npc.id,
+                                &prompt,
+                                domain::InputMode::Speech,
+                                &scene,
+                            )
+                            .await
+                        {
+                            return (out.reply_text, out.commands);
+                        }
+                    }
+                    (topic.clone(), Vec::new())
+                };
+
+                let (line, cmds) = if self.runtime.connected_ws_clients() > 0 {
+                    let approach_fut = self.runtime.wait_for_approach_arrival(
+                        ack_rx,
+                        &req_id,
+                        actor_id,
+                        "player",
+                        5.0,
+                        std::time::Duration::from_secs(25),
+                    );
+                    let (approach_res, generated) = tokio::join!(approach_fut, gen_fut);
+                    match approach_res {
+                        ApproachWaitOutcome::Arrived(_)
+                        | ApproachWaitOutcome::WithinSpeechRange(_) => generated,
+                        ApproachWaitOutcome::Failed(reason) => {
+                            return ActionStepResult::Failed { reason };
+                        }
+                        ApproachWaitOutcome::Interrupted(r) => {
+                            return ActionStepResult::Interrupted(r);
+                        }
+                        ApproachWaitOutcome::Timeout => {
+                            return ActionStepResult::Interrupted(
+                                domain::InterruptReason::NavmeshTimeout,
+                            );
+                        }
+                    }
+                } else {
+                    gen_fut.await
+                };
+
+                for c in cmds {
+                    let _ = self.runtime.push_game_command(c).await;
+                }
+                ActionStepResult::Ok {
+                    outcome: Some(DialogueOutcomeTag::Neutral),
+                    referred_npc: None,
+                    detail: format!("confronted player: {line}"),
+                }
+            }
+            ActionKind::ReportToAuthority {
+                authority,
+                offender,
+                summary,
+            } => {
+                if let Some((auth_id, auth_name)) = self
+                    .runtime
+                    .resolve_verification_target_npc(authority, actor_id)
+                    .await
+                {
+                    let req_id =
+                        format!("req_ag_rep_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                    let ack_rx = self.runtime.subscribe_acks();
+                    let _ = self
+                        .runtime
+                        .push_game_command(GameCommand::ApproachActor {
+                            request_id: req_id.clone(),
+                            npc_id: actor_id.to_string(),
+                            target_actor_id: auth_id.clone(),
+                            walk_speed: 1.0,
+                            stop_distance_m: 1.8,
+                            pace: "sprint".to_string(),
+                        })
+                        .await;
+                    if self.runtime.connected_ws_clients() > 0 {
+                        let _ = self
+                            .runtime
+                            .wait_for_approach_arrival(
+                                ack_rx,
+                                &req_id,
+                                actor_id,
+                                &auth_id,
+                                5.0,
+                                std::time::Duration::from_secs(25),
+                            )
+                            .await;
+                    }
+                    let _ = self
+                        .runtime
+                        .push_game_command(GameCommand::ExecuteWorldAction {
+                            request_id: format!(
+                                "req_ag_crime_{}",
+                                &Uuid::new_v4().simple().to_string()[..8]
+                            ),
+                            npc_id: actor_id.to_string(),
+                            tool_name: "report_crime".into(),
+                            args: serde_json::json!({
+                                "authority_id": auth_id,
+                                "offender": offender,
+                                "summary": summary,
+                            }),
+                        })
+                        .await;
+                    ActionStepResult::Ok {
+                        outcome: Some(DialogueOutcomeTag::Confirmed),
+                        referred_npc: None,
+                        detail: format!("reported {offender} to {auth_name}"),
+                    }
+                } else {
+                    ActionStepResult::Failed {
+                        reason: format!("authority_not_found: {authority}"),
+                    }
+                }
+            }
+            ActionKind::FleeFrom {
+                threat,
+                distance_m,
+                pace,
+            } => {
+                let threat_id = if threat.eq_ignore_ascii_case("player") {
+                    "player".to_string()
+                } else {
+                    self.runtime
+                        .resolve_verification_target_npc(threat, actor_id)
+                        .await
+                        .map(|(id, _)| id)
+                        .unwrap_or_else(|| "player".to_string())
+                };
+                let _ = self
+                    .runtime
+                    .push_game_command(GameCommand::FleeFromActor {
+                        request_id: format!(
+                            "req_ag_flee_{}",
+                            &Uuid::new_v4().simple().to_string()[..8]
+                        ),
+                        npc_id: actor_id.to_string(),
+                        threat_actor_id: threat_id.clone(),
+                        distance_meters: *distance_m,
+                        pace: pace.as_str().to_string(),
+                    })
+                    .await;
+                ActionStepResult::Ok {
+                    outcome: None,
+                    referred_npc: None,
+                    detail: format!("fled {distance_m:.0}m ({}) from {threat_id}", pace.as_str()),
+                }
+            }
+            ActionKind::AttackTarget { target } => {
+                let _ = self
+                    .runtime
+                    .push_game_command(GameCommand::ExecuteWorldAction {
+                        request_id: format!(
+                            "req_ag_atk_{}",
+                            &Uuid::new_v4().simple().to_string()[..8]
+                        ),
+                        npc_id: actor_id.to_string(),
+                        tool_name: "attack_target".into(),
+                        args: serde_json::json!({ "target": target }),
+                    })
+                    .await;
+                ActionStepResult::Ok {
+                    outcome: Some(DialogueOutcomeTag::Hostile),
+                    referred_npc: None,
+                    detail: format!("attacked {target}"),
+                }
+            }
+            ActionKind::SpeakAmbient { line } => {
+                let _ = self
+                    .runtime
+                    .push_game_command(GameCommand::NpcSpeakAmbient {
+                        request_id: format!(
+                            "req_ag_say_{}",
+                            &Uuid::new_v4().simple().to_string()[..8]
+                        ),
+                        npc_id: actor_id.to_string(),
+                        npc_name: actor_id.to_string(),
+                        text: line.clone(),
+                        voice_profile: None,
+                        audio_path: None,
+                        duration_ms: ((line.chars().count() as u64) * 55).clamp(1600, 8000),
+                        spatial_3d: true,
+                    })
+                    .await;
+                ActionStepResult::Ok {
+                    outcome: None,
+                    referred_npc: None,
+                    detail: format!("spoke ambient: {line}"),
+                }
+            }
+            ActionKind::WaitSeconds { seconds } => {
+                let capped = (*seconds).min(5);
+                tokio::time::sleep(std::time::Duration::from_millis((capped as u64) * 50)).await;
+                ActionStepResult::Ok {
+                    outcome: None,
+                    referred_npc: None,
+                    detail: format!("waited {seconds}s"),
+                }
+            }
+        }
     }
 }
 
@@ -13186,6 +13913,200 @@ mod tests {
                 "type": "notification",
                 "label": "dialogue:proximity_routing_verified",
                 "text": "M50-3 verified: stale Delphine Riverwood session auto-cleared in Whiterun, addressed-NPC public routing selects single target (Jarl -> 0x0001A677, Gerda -> 0x000D16DD), and PerceptionSnapshot auto-arms ai_life on hot restart."
+            });
+            let _ = std::process::Command::new("curl")
+                .args([
+                    "-sS",
+                    "-X",
+                    "POST",
+                    "-H",
+                    "Content-Type: application/json",
+                    "-d",
+                    &payload.to_string(),
+                    cb_url.trim(),
+                ])
+                .output();
+        }
+    }
+
+    #[tokio::test]
+    async fn m52_2_physical_approach_gate_holds_speech_until_ack_and_prefetches() {
+        let runtime = build_runtime();
+        runtime.connected_clients.fetch_add(1, Ordering::SeqCst);
+        let mut cmd_rx = runtime.subscribe_outbound_commands();
+
+        // 1. Direct TalkToNpc without explicit ApproachActor -> auto-approach MUST push ApproachActor(pace="run")
+        //    and strictly hold NpcSpeakAmbient until GameEvent::CommandAck("approach_actor", ok=true) arrives!
+        let plan = domain::parse_action_graph_plan(
+            "0x00013BA1",
+            &serde_json::json!({
+                "goal": "Run to Ralof and ask him urgently",
+                "steps": [
+                    {
+                        "id": "ask_ralof",
+                        "kind": "talk_to_npc",
+                        "target": "Ralof",
+                        "topic": "Urgent rumor",
+                        "question": "Did the Jarl really order this?",
+                        "on_fail": "fallback_wait"
+                    },
+                    {
+                        "id": "fallback_wait",
+                        "kind": "wait_seconds",
+                        "seconds": 1
+                    }
+                ]
+            }),
+            0,
+        )
+        .unwrap();
+
+        let rt_clone = runtime.clone();
+        let exec_task = tokio::spawn(async move {
+            rt_clone.execute_action_pipeline(plan, "whiterun").await
+        });
+
+        // Wait for ApproachActor command to be pushed
+        let approach_req_id = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Ok(env) = cmd_rx.recv().await
+                    && let GameCommand::ApproachActor {
+                        request_id,
+                        pace,
+                        stop_distance_m,
+                        ..
+                    } = env.body
+                {
+                    assert_eq!(pace, "run");
+                    assert!(stop_distance_m <= 2.0);
+                    return request_id;
+                }
+            }
+        })
+        .await
+        .expect("ApproachActor command must be dispatched first");
+
+        // Wait 120ms while NPC is still physically walking: ZERO NpcSpeakAmbient may be pushed yet!
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let mut premature_speech = 0usize;
+        while let Ok(env) = cmd_rx.try_recv() {
+            if matches!(
+                env.body,
+                GameCommand::NpcSpeakAmbient { .. } | GameCommand::NpcSpeak { .. }
+            ) {
+                premature_speech += 1;
+            }
+        }
+        assert_eq!(
+            premature_speech, 0,
+            "M52-2 invariant: ZERO speech may play before physical approach CommandAck arrives!"
+        );
+
+        // Now deliver SKSE CommandAck("approach_actor", success=true) -> pre-rendered speech unlocks immediately!
+        runtime
+            .process_game_event(GameEvent::CommandAck {
+                request_id: approach_req_id,
+                command: "approach_actor".into(),
+                success: true,
+                detail: "Arrived at 1.7m".into(),
+                data: serde_json::json!({ "distance_m": 1.7 }),
+            })
+            .await
+            .unwrap();
+
+        let rec = exec_task
+            .await
+            .unwrap()
+            .expect("pipeline must complete after CommandAck");
+        assert_eq!(rec.status, domain::ActionPlanStatus::Completed);
+        assert_eq!(rec.executed_nodes.len(), 1);
+        assert!(rec.executed_nodes[0].ok);
+
+        let mut unlocked_speech = 0usize;
+        while let Ok(env) = cmd_rx.try_recv() {
+            if matches!(
+                env.body,
+                GameCommand::NpcSpeakAmbient { .. } | GameCommand::NpcSpeak { .. }
+            ) {
+                unlocked_speech += 1;
+            }
+        }
+        assert!(
+            unlocked_speech >= 1,
+            "pre-rendered speech must unlock immediately after approach CommandAck!"
+        );
+
+        // 2. ApproachActor failure (ok=false) must route cleanly to on_fail with ZERO speech!
+        let plan_fail = domain::parse_action_graph_plan(
+            "0x00013BA1",
+            &serde_json::json!({
+                "goal": "Try approaching unreachable target",
+                "steps": [
+                    {
+                        "id": "walk_fail",
+                        "kind": "approach_actor",
+                        "target": "Ralof",
+                        "pace": "sprint",
+                        "on_ok": "talk_never",
+                        "on_fail": "fallback_note"
+                    },
+                    {
+                        "id": "talk_never",
+                        "kind": "talk_to_npc",
+                        "target": "Ralof",
+                        "topic": "Should not run",
+                        "question": "Should not run"
+                    },
+                    {
+                        "id": "fallback_note",
+                        "kind": "wait_seconds",
+                        "seconds": 1
+                    }
+                ]
+            }),
+            0,
+        )
+        .unwrap();
+        let rt_fail = runtime.clone();
+        let fail_task = tokio::spawn(async move {
+            rt_fail.execute_action_pipeline(plan_fail, "whiterun").await
+        });
+        let fail_req_id = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Ok(env) = cmd_rx.recv().await
+                    && let GameCommand::ApproachActor { request_id, pace, .. } = env.body
+                {
+                    assert_eq!(pace, "sprint");
+                    return request_id;
+                }
+            }
+        })
+        .await
+        .expect("sprint ApproachActor dispatched");
+        runtime
+            .process_game_event(GameEvent::CommandAck {
+                request_id: fail_req_id,
+                command: "approach_actor".into(),
+                success: false,
+                detail: "Blocked by locked door".into(),
+                data: serde_json::json!({}),
+            })
+            .await
+            .unwrap();
+        let rec_fail = fail_task.await.unwrap().unwrap();
+        assert_eq!(rec_fail.status, domain::ActionPlanStatus::Completed);
+        assert_eq!(rec_fail.executed_nodes.len(), 2);
+        assert!(!rec_fail.executed_nodes[0].ok);
+        assert_eq!(rec_fail.executed_nodes[1].node_id, "fallback_note");
+
+        if let Ok(cb_url) = std::env::var("MULTITOOL_CALLBACK_URL")
+            && !cb_url.trim().is_empty()
+        {
+            let payload = serde_json::json!({
+                "uuid": uuid::Uuid::new_v4().to_string(),
+                "type": "notification",
+                "label": "behavior:physical_approach_gate_verified",
+                "text": "M52-2 verified: zero premature speech before approach_actor CommandAck, parallel dialogue/TTS pre-render unlocked immediately on arrival, and ok=false routed cleanly to on_fail."
             });
             let _ = std::process::Command::new("curl")
                 .args([

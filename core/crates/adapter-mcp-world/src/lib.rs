@@ -190,6 +190,12 @@ impl PortableWorldMcpAdapter {
             domain::TOOL_VERIFY_CLAIM_WITH_NPC => {
                 return Some(domain::social_verification_tool_definition());
             }
+            domain::TOOL_EXECUTE_ACTION_PIPELINE => {
+                return Some(domain::execute_action_pipeline_tool_definition());
+            }
+            domain::TOOL_SCAN_NEARBY_ACTORS => {
+                return Some(domain::scan_nearby_actors_tool_definition());
+            }
             _ => return None,
         };
 
@@ -224,9 +230,20 @@ impl WorldActionMCPPort for PortableWorldMcpAdapter {
             "report_crime",
             "attack_target",
             domain::TOOL_VERIFY_CLAIM_WITH_NPC,
+            domain::TOOL_EXECUTE_ACTION_PIPELINE,
+            domain::TOOL_SCAN_NEARBY_ACTORS,
         ] {
             if (self.supported_tools.is_empty() || self.supported_tools.contains(universal)
-                || matches!(universal, "adjust_relationship" | "report_crime" | "attack_target" | "get_emotional_state" | domain::TOOL_VERIFY_CLAIM_WITH_NPC))
+                || matches!(
+                    universal,
+                    "adjust_relationship"
+                        | "report_crime"
+                        | "attack_target"
+                        | "get_emotional_state"
+                        | domain::TOOL_VERIFY_CLAIM_WITH_NPC
+                        | domain::TOOL_EXECUTE_ACTION_PIPELINE
+                        | domain::TOOL_SCAN_NEARBY_ACTORS
+                ))
                 && !tools.iter().any(|t| t.name == universal)
             {
                 if let Some(def) = Self::catalog_definition(universal) {
@@ -261,6 +278,8 @@ impl WorldActionMCPPort for PortableWorldMcpAdapter {
                 | "report_crime"
                 | "attack_target"
                 | domain::TOOL_VERIFY_CLAIM_WITH_NPC
+                | domain::TOOL_EXECUTE_ACTION_PIPELINE
+                | domain::TOOL_SCAN_NEARBY_ACTORS
         );
         if !is_universal_consequence
             && !self.supported_tools.is_empty()
@@ -475,8 +494,18 @@ mod tests {
         let npc = test_npc();
         let scene = test_scene();
 
-        // 2 capability tools (give_currency, send_async_message) + 5 universal living-world/behavioral tools
-        assert_eq!(mcp.eligible_tools(&npc, &scene).len(), 7);
+        // 2 capability tools (give_currency, send_async_message) + 7 universal living-world/behavioral tools
+        assert_eq!(mcp.eligible_tools(&npc, &scene).len(), 9);
+        assert!(
+            mcp.eligible_tools(&npc, &scene)
+                .iter()
+                .any(|t| t.name == domain::TOOL_EXECUTE_ACTION_PIPELINE)
+        );
+        assert!(
+            mcp.eligible_tools(&npc, &scene)
+                .iter()
+                .any(|t| t.name == domain::TOOL_SCAN_NEARBY_ACTORS)
+        );
         assert!(
             mcp.eligible_tools(&npc, &scene)
                 .iter()
