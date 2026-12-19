@@ -478,6 +478,7 @@ mod tests {
             heard_signals: vec![],
             nearby_living_npcs: vec![],
             nearby_dead_npcs: vec![],
+            nearby_items: vec![],
             updated_game_time: 10.5,
             updated_wall_ms: 0,
         }]);
@@ -509,6 +510,7 @@ mod tests {
             heard_signals: vec![],
             nearby_living_npcs: vec![],
             nearby_dead_npcs: vec![],
+            nearby_items: vec![],
             updated_game_time: 14.5,
             updated_wall_ms: 0,
         }]);

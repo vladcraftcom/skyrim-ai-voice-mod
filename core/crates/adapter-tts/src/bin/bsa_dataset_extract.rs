@@ -6,7 +6,8 @@
 //! `voice:bsa_gap_datasets_extracted` when `MULTITOOL_CALLBACK_URL` is set.
 
 use adapter_tts::bsa_extractor::{
-    TrainingDatasetReport, extract_training_dataset_for_voice_type, find_ffmpeg_binary,
+    TrainingDatasetReport, extract_all_skyrim_voice_references,
+    extract_training_dataset_for_voice_type, find_ffmpeg_binary,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -114,6 +115,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut force = false;
     let mut callback_label = String::from("voice:bsa_gap_datasets_extracted");
     let mut custom_voices: Vec<(String, String, String)> = Vec::new();
+    let mut extract_all_refs_dir: Option<PathBuf> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -124,6 +126,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--out-dir" if i + 1 < args.len() => {
                 out_root = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--extract-all-refs" if i + 1 < args.len() => {
+                extract_all_refs_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--target-secs" if i + 1 < args.len() => {
@@ -173,6 +179,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let ffmpeg = find_ffmpeg_binary(Some(&root));
+    if let Some(refs_dir) = extract_all_refs_dir {
+        println!(
+            "Extracting all bilingual EN+RU BSA references from {} -> {} (ffmpeg={:?})",
+            skyrim_data.display(),
+            refs_dir.display(),
+            ffmpeg
+        );
+        let rep = extract_all_skyrim_voice_references(
+            &skyrim_data,
+            &refs_dir,
+            ffmpeg.as_deref(),
+            None,
+        )
+        .await?;
+        println!(
+            "ALL_REFS_EXTRACTED en={} ru={} total={} manifest={}",
+            rep.en_count,
+            rep.ru_count,
+            rep.total_voices,
+            rep.manifest_path
+        );
+        return Ok(());
+    }
     println!(
         "[M47-1] BSA Batch Extractor | data={} | out={} | target_secs={:.0} | ffmpeg={:?} | voices={}",
         skyrim_data.display(),

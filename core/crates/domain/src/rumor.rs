@@ -2,7 +2,7 @@ use crate::model::{
     AclGrant, AclScope, EDGE_BLAST_RADIUS, EDGE_WITNESSED_BY, EntityId, GraphEdge, NpcProfile,
     PropagationRadius, ReputationSnapshot, SettlementTier, WorldEvent,
 };
-use crate::ports::PropagationPolicyPort;
+use crate::ports::{PropagationPolicyPort, ToolDefinition, ToolKind};
 use crate::world_pack::WorldPack;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -17,6 +17,152 @@ pub fn game_day_index(game_time_hours: f64) -> i64 {
         return 0;
     }
     (game_time_hours / GAME_HOURS_PER_DAY).floor() as i64
+}
+
+/// Neutral universal MCP tool name for spreading everyday gossip, local news, or deliberate bait
+/// across settlements via word of mouth (Milestone 58 / journal#1013, journal#1018).
+pub const TOOL_SPREAD_WORD: &str = "spread_word";
+
+/// Backward-compatible alias for `TOOL_SPREAD_WORD` (journal#1014).
+pub const TOOL_SEED_RUMOR: &str = "seed_rumor";
+
+/// Conscious loyalty & risk discretion directive injected into NPC prompts (journal#1018).
+pub const WORD_OF_MOUTH_DISCRETION_DIRECTIVE: &str = "[WORD OF MOUTH & DISCRETION]: You have the `spread_word` tool to pass local talk, street gossip, sightings, or deliberate stories along to townsfolk so they travel across Skyrim. Share harmless everyday gossip and local happenings freely (e.g. a stranger waving a weapon in the market, strange sightings, tavern chatter). However, exercise conscious loyalty and self-preservation: NEVER casually leak sensitive, compromising, or dangerous secrets that would endanger your hold, your Jarl, your allies, or yourself (such as exposing a covert trap) UNLESS spreading that exact cover story is an explicit mission/order or serves your deliberate motive.";
+
+/// Semantic framing of a word-of-mouth rumor (Milestone 58 / journal#1018).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RumorKind {
+    /// Everyday street chatter, tavern talk, local observations.
+    #[default]
+    Gossip,
+    /// Public news or warnings worth passing along the roads.
+    News,
+    /// Deliberate cover story / honeypot planted to draw out a specific party or antagonist.
+    Bait,
+}
+
+impl RumorKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RumorKind::Gossip => "gossip",
+            RumorKind::News => "news",
+            RumorKind::Bait => "bait",
+        }
+    }
+}
+
+/// Game-agnostic validated request produced by `spread_word` / `seed_rumor` (Milestone 58 / P-1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeedRumorRequest {
+    pub topic: String,
+    pub summary: String,
+    #[serde(default)]
+    pub rumor_kind: RumorKind,
+    #[serde(default)]
+    pub is_bait: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_archetype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendezvous_location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_location: Option<String>,
+}
+
+/// Neutral universal MCP tool definition for `spread_word` (journal#1014, journal#1018).
+pub fn spread_word_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: TOOL_SPREAD_WORD.to_string(),
+        description: "Pass along everyday street gossip, local news, sightings, or a deliberate cover story/bait to people in your hold so word spreads from person to person across settlements. Use freely for ordinary local talk; for sensitive or compromising secrets, only spread them if it is an approved cover story/mission or serves your deliberate goal.".to_string(),
+        parameters_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "topic": {
+                    "type": "string",
+                    "description": "Short 2-6 word subject of the talk (e.g. 'Necromancer Staff in Whiterun', 'Armed stranger in market')."
+                },
+                "summary": {
+                    "type": "string",
+                    "description": "1-2 natural in-world sentences describing what people will repeat."
+                },
+                "rumor_kind": {
+                    "type": "string",
+                    "enum": ["gossip", "news", "bait"],
+                    "description": "Type of word-of-mouth: 'gossip' (everyday talk), 'news' (local event/warning), or 'bait' (deliberate honeypot/lure story). Defaults to 'gossip'."
+                },
+                "is_bait": {
+                    "type": "boolean",
+                    "description": "Optional boolean flag; true when this story is intentionally planted to draw out someone interested (automatically true when rumor_kind is 'bait')."
+                },
+                "target_archetype": {
+                    "type": "string",
+                    "description": "Optional archetype who might take interest in this story (e.g. 'necromancer', 'bandit', 'assassin', 'merchant')."
+                },
+                "rendezvous_location": {
+                    "type": "string",
+                    "description": "Optional settlement or hold where an interested party might seek contact (e.g. 'whiterun', 'riverwood', 'rorikstead')."
+                },
+                "origin_location": {
+                    "type": "string",
+                    "description": "Optional settlement where the word starts; defaults to your current location."
+                }
+            },
+            "required": ["topic", "summary"]
+        }),
+        kind: ToolKind::Action,
+    }
+}
+
+/// Parses and validates a `spread_word` / `seed_rumor` tool JSON payload.
+pub fn parse_seed_rumor_request(args: &serde_json::Value) -> Option<SeedRumorRequest> {
+    let topic = args
+        .get("topic")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let summary = args
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+
+    let raw_kind = args
+        .get("rumor_kind")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase());
+    let explicit_bait = args
+        .get("is_bait")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let rumor_kind = match raw_kind.as_deref() {
+        Some("bait") | Some("honeypot") | Some("lure") => RumorKind::Bait,
+        Some("news") | Some("warning") => RumorKind::News,
+        Some("gossip") | Some("chatter") => RumorKind::Gossip,
+        _ if explicit_bait => RumorKind::Bait,
+        _ => RumorKind::Gossip,
+    };
+    let is_bait = explicit_bait || rumor_kind == RumorKind::Bait;
+
+    let clean_opt = |key: &str| -> Option<String> {
+        args.get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+
+    Some(SeedRumorRequest {
+        topic,
+        summary,
+        rumor_kind,
+        is_bait,
+        target_archetype: clean_opt("target_archetype"),
+        rendezvous_location: clean_opt("rendezvous_location"),
+        origin_location: clean_opt("origin_location"),
+    })
 }
 
 /// Active rumor propagation strategy (M32-1, journal#625).
@@ -1436,5 +1582,64 @@ mod m32_tests {
             "expected city-to-city road edge (whiterun, riverwood) in write_edges: {:?}",
             captured[0].edge_pairs
         );
+    }
+
+    #[test]
+    fn m58_1_parse_seed_rumor_request_handles_gossip_news_and_bait() {
+        let def = spread_word_tool_definition();
+        assert_eq!(def.name, TOOL_SPREAD_WORD);
+        assert_eq!(def.kind, ToolKind::Action);
+
+        // Everyday gossip defaults cleanly
+        let gossip = parse_seed_rumor_request(&serde_json::json!({
+            "topic": "Armed stranger in Whiterun market",
+            "summary": "A traveler kept drawing his sword in the market square and startling the stalls."
+        }))
+        .expect("valid everyday gossip");
+        assert_eq!(gossip.rumor_kind, RumorKind::Gossip);
+        assert!(!gossip.is_bait);
+        assert!(gossip.target_archetype.is_none());
+
+        // Deliberate honeypot bait sets is_bait=true automatically from rumor_kind="bait"
+        let bait = parse_seed_rumor_request(&serde_json::json!({
+            "topic": "Necromancer Staff in Whiterun",
+            "summary": "Word has it a rogue in Whiterun stumbled onto a powerful Necromancer Staff and wants to sell it.",
+            "rumor_kind": "bait",
+            "target_archetype": "necromancer",
+            "rendezvous_location": "riverwood"
+        }))
+        .expect("valid bait rumor");
+        assert_eq!(bait.rumor_kind, RumorKind::Bait);
+        assert!(bait.is_bait);
+        assert_eq!(bait.target_archetype.as_deref(), Some("necromancer"));
+        assert_eq!(bait.rendezvous_location.as_deref(), Some("riverwood"));
+
+        // Rejects empty topic or summary
+        assert!(parse_seed_rumor_request(&serde_json::json!({
+            "topic": "   ",
+            "summary": "Something happened"
+        }))
+        .is_none());
+        assert!(parse_seed_rumor_request(&serde_json::json!({
+            "topic": "Something",
+            "summary": ""
+        }))
+        .is_none());
+    }
+
+    #[test]
+    fn m58_1_epistemic_provenance_seeded_rumor_round_trips() {
+        let prov = EpistemicProvenance::SeededRumor {
+            seeder_name: "Jarl Balgruuf".into(),
+            rumor_kind: "bait".into(),
+            is_bait: true,
+        };
+        let json = serde_json::to_string(&prov).unwrap();
+        let back: EpistemicProvenance = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, prov);
+        assert_eq!(back.epistemic_tag(), Some("RUMOR/BAIT"));
+        let desc = back.describe_for_prompt(0.85);
+        assert!(desc.contains("Jarl Balgruuf"));
+        assert!(desc.contains("bait"));
     }
 }

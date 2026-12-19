@@ -89,13 +89,14 @@ pub fn world_language_label(code: &str) -> &'static str {
 #[serde(rename_all = "snake_case")]
 pub enum VoiceEngineChoice {
     CloudOpenAi,
+    LocalOmniVoice,
     LocalXttsCuda,
     LocalLightweightCpu,
 }
 
 impl Default for VoiceEngineChoice {
     fn default() -> Self {
-        VoiceEngineChoice::CloudOpenAi
+        VoiceEngineChoice::LocalOmniVoice
     }
 }
 
@@ -103,6 +104,7 @@ impl VoiceEngineChoice {
     pub fn label(self) -> &'static str {
         match self {
             VoiceEngineChoice::CloudOpenAi => "Cloud OpenAI (Realtime / TTS)",
+            VoiceEngineChoice::LocalOmniVoice => "Local Authentic Skyrim Voices (OmniVoice CUDA)",
             VoiceEngineChoice::LocalXttsCuda => "Local Authentic Skyrim Voices (XTTS-v2 CUDA)",
             VoiceEngineChoice::LocalLightweightCpu => "Local Lightweight Voices (CPU / iGPU)",
         }
@@ -111,6 +113,7 @@ impl VoiceEngineChoice {
     pub fn env_value(self) -> &'static str {
         match self {
             VoiceEngineChoice::CloudOpenAi => "cloud_openai",
+            VoiceEngineChoice::LocalOmniVoice => "local_omnivoice",
             VoiceEngineChoice::LocalXttsCuda => "local_xtts_cuda",
             VoiceEngineChoice::LocalLightweightCpu => "local_lightweight_cpu",
         }
@@ -178,6 +181,9 @@ pub struct LauncherConfig {
     pub voice_engine: VoiceEngineChoice,
     #[serde(default = "default_xtts_server_url")]
     pub xtts_server_url: String,
+    /// M55-3 (journal#959, #963): Local k2-fsa/OmniVoice CUDA zero-shot voice cloning server URL.
+    #[serde(default = "default_omnivoice_server_url")]
+    pub omnivoice_server_url: String,
     /// M42-3 (journal#771, #778): Optional Streaming RVC Voice-to-Voice augmentation (local RTX or remote LAN 48GB Linux host).
     #[serde(default)]
     pub rvc_enabled: bool,
@@ -195,6 +201,10 @@ fn default_voice_speech_speed() -> f32 {
 
 fn default_xtts_server_url() -> String {
     "http://127.0.0.1:17425".to_string()
+}
+
+fn default_omnivoice_server_url() -> String {
+    "http://127.0.0.1:8789".to_string()
 }
 
 fn default_rvc_server_url() -> String {
@@ -240,8 +250,9 @@ impl Default for LauncherConfig {
             fast_live_dialogue_enabled: false,
             live_dialogue_model: default_live_dialogue_model(),
             language: default_language(),
-            voice_engine: VoiceEngineChoice::CloudOpenAi,
+            voice_engine: VoiceEngineChoice::LocalOmniVoice,
             xtts_server_url: default_xtts_server_url(),
+            omnivoice_server_url: default_omnivoice_server_url(),
             rvc_enabled: false,
             rvc_server_url: default_rvc_server_url(),
             voice_speech_speed: default_voice_speech_speed(),
@@ -323,15 +334,9 @@ impl LauncherConfig {
             cfg.live_dialogue_model = "gpt-5.4-nano".to_string();
         }
         if cfg.openai_api_key.trim().is_empty() {
-            if let Ok(k) = std::env::var("OPENAI_API_KEY") {
-                if !k.trim().is_empty() {
-                    cfg.openai_api_key = k.trim().to_string();
-                }
-            }
-        }
-        if cfg.openai_api_key.trim().is_empty() {
-            if let Some(k) = read_dotenv_key(project_root, "OPENAI_API_KEY") {
-                cfg.openai_api_key = k;
+            let resolved = cfg.resolved_openai_api_key(project_root);
+            if !resolved.is_empty() {
+                cfg.openai_api_key = resolved;
             }
         }
         cfg
@@ -397,11 +402,7 @@ impl LauncherConfig {
                 } else {
                     self.openai_model.trim().to_string()
                 };
-                let api_key = if !self.openai_api_key.trim().is_empty() {
-                    self.openai_api_key.trim().to_string()
-                } else {
-                    read_dotenv_key(project_root, "OPENAI_API_KEY").unwrap_or_default()
-                };
+                let api_key = self.resolved_openai_api_key(project_root);
                 env.push(("LLM_BASE_URL".to_string(), base_url.clone()));
                 env.push(("LLM_MODEL".to_string(), model.clone()));
                 env.push(("LLM_API_KEY".to_string(), api_key.clone()));
@@ -459,6 +460,12 @@ impl LauncherConfig {
             env.push((
                 "XTTS_SERVER_URL".to_string(),
                 self.xtts_server_url.trim().to_string(),
+            ));
+        }
+        if !self.omnivoice_server_url.trim().is_empty() {
+            env.push((
+                "OMNIVOICE_URL".to_string(),
+                self.omnivoice_server_url.trim().to_string(),
             ));
         }
 
@@ -594,6 +601,140 @@ pub fn is_local_host(url: &str) -> bool {
         host.to_ascii_lowercase().as_str(),
         "localhost" | "127.0.0.1" | "::1" | "0.0.0.0" | ""
     )
+}
+
+/// Extracts the TCP port from an HTTP/WS URL (e.g. `http://127.0.0.1:17426` -> `17426`),
+/// falling back to `default_port` if omitted or invalid.
+pub fn url_port(url: &str, default_port: u16) -> u16 {
+    let stripped = url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| url.trim().strip_prefix("https://"))
+        .or_else(|| url.trim().strip_prefix("ws://"))
+        .or_else(|| url.trim().strip_prefix("wss://"))
+        .unwrap_or(url.trim());
+    let authority = stripped.split('/').next().unwrap_or("");
+    let port_part = if let Some((_, after_bracket)) = authority.rsplit_once(']') {
+        after_bracket.strip_prefix(':')
+    } else {
+        authority.rsplit_once(':').map(|(_, p)| p)
+    };
+    port_part
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(default_port)
+}
+
+/// Detects the Python executable inside `tools/rvc_server/.venv`.
+pub fn detect_rvc_python(project_root: &Path) -> Option<PathBuf> {
+    let candidates = [
+        project_root
+            .join("tools")
+            .join("rvc_server")
+            .join(".venv")
+            .join("Scripts")
+            .join("python.exe"),
+        project_root
+            .join("tools")
+            .join("rvc_server")
+            .join(".venv")
+            .join("bin")
+            .join("python"),
+    ];
+    candidates.into_iter().find(|p| p.exists())
+}
+
+pub fn detect_rvc_server_script(project_root: &Path) -> Option<PathBuf> {
+    let p = project_root.join("tools").join("rvc_server").join("server.py");
+    p.exists().then_some(p)
+}
+
+/// Detects the Python executable inside `tools/xtts_server/.venv`.
+pub fn detect_xtts_python(project_root: &Path) -> Option<PathBuf> {
+    let candidates = [
+        project_root
+            .join("tools")
+            .join("xtts_server")
+            .join(".venv")
+            .join("Scripts")
+            .join("python.exe"),
+        project_root
+            .join("tools")
+            .join("xtts_server")
+            .join(".venv")
+            .join("bin")
+            .join("python"),
+    ];
+    candidates.into_iter().find(|p| p.exists())
+}
+
+pub fn detect_xtts_server_script(project_root: &Path) -> Option<PathBuf> {
+    let p = project_root.join("tools").join("xtts_server").join("server.py");
+    p.exists().then_some(p)
+}
+
+/// Detects the Python executable inside `tools/omnivoice_server/.venv`.
+pub fn detect_omnivoice_python(project_root: &Path) -> Option<PathBuf> {
+    let candidates = [
+        project_root
+            .join("tools")
+            .join("omnivoice_server")
+            .join(".venv")
+            .join("Scripts")
+            .join("python.exe"),
+        project_root
+            .join("tools")
+            .join("omnivoice_server")
+            .join(".venv")
+            .join("bin")
+            .join("python"),
+    ];
+    candidates.into_iter().find(|p| p.exists())
+}
+
+pub fn detect_omnivoice_server_script(project_root: &Path) -> Option<PathBuf> {
+    let p = project_root
+        .join("tools")
+        .join("omnivoice_server")
+        .join("server.py");
+    p.exists().then_some(p)
+}
+
+/// Detects Skyrim SE `skse64_loader.exe` in standard Steam library locations.
+pub fn detect_skse_loader() -> Option<PathBuf> {
+    let candidates = [
+        PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Skyrim Special Edition\skse64_loader.exe"),
+        PathBuf::from(r"D:\SteamLibrary\steamapps\common\Skyrim Special Edition\skse64_loader.exe"),
+        PathBuf::from(r"E:\SteamLibrary\steamapps\common\Skyrim Special Edition\skse64_loader.exe"),
+    ];
+    candidates.into_iter().find(|p| p.exists())
+}
+
+/// Snapshot of which local adapters/binaries are currently installed on this machine.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AdapterInstallStatus {
+    pub sidecar_installed: bool,
+    pub ollama_installed: bool,
+    pub rvc_installed: bool,
+    pub xtts_installed: bool,
+    pub omnivoice_installed: bool,
+    pub skse_found: bool,
+}
+
+impl AdapterInstallStatus {
+    pub fn detect(project_root: &Path, cfg: &LauncherConfig) -> Self {
+        Self {
+            sidecar_installed: detect_sidecar_binary(project_root, cfg.sidecar_path.as_deref())
+                .is_some(),
+            ollama_installed: detect_ollama_binary(cfg.ollama_bin_path.as_deref()).is_some(),
+            rvc_installed: detect_rvc_python(project_root).is_some()
+                && detect_rvc_server_script(project_root).is_some(),
+            xtts_installed: detect_xtts_python(project_root).is_some()
+                && detect_xtts_server_script(project_root).is_some(),
+            omnivoice_installed: detect_omnivoice_python(project_root).is_some()
+                && detect_omnivoice_server_script(project_root).is_some(),
+            skse_found: detect_skse_loader().is_some(),
+        }
+    }
 }
 
 pub fn read_dotenv_key(project_root: &Path, key: &str) -> Option<String> {
@@ -811,6 +952,38 @@ mod tests {
         let env_fast: std::collections::HashMap<_, _> =
             loaded_fast.build_sidecar_env(&tmp).into_iter().collect();
         assert_eq!(env_fast.get("VOICE_SPEECH_SPEED").map(String::as_str), Some("1.35"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn m55_3_launcher_omnivoice_config_and_lifecycle() {
+        let tmp = std::env::temp_dir().join(format!(
+            "skyrim_launcher_m55_3_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mut cfg = LauncherConfig::default();
+        assert_eq!(cfg.omnivoice_server_url, "http://127.0.0.1:8789");
+        cfg.voice_engine = VoiceEngineChoice::LocalOmniVoice;
+        cfg.omnivoice_server_url = "http://127.0.0.1:9789".to_string();
+        cfg.save(&tmp).expect("save omnivoice config");
+
+        let loaded = LauncherConfig::load_or_default(&tmp);
+        assert_eq!(loaded.voice_engine, VoiceEngineChoice::LocalOmniVoice);
+        assert_eq!(loaded.omnivoice_server_url, "http://127.0.0.1:9789");
+
+        let env: std::collections::HashMap<_, _> =
+            loaded.build_sidecar_env(&tmp).into_iter().collect();
+        assert_eq!(
+            env.get("TTS_ENGINE").map(String::as_str),
+            Some("local_omnivoice")
+        );
+        assert_eq!(
+            env.get("OMNIVOICE_URL").map(String::as_str),
+            Some("http://127.0.0.1:9789")
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

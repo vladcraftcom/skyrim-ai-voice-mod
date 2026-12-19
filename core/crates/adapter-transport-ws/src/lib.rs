@@ -178,16 +178,16 @@ fn default_economy_radius_m() -> f32 {
     25.0
 }
 fn default_life_tick_secs() -> u64 {
-    25
+    10
 }
 fn default_banter_cooldown_secs() -> u64 {
-    60
+    20
 }
 fn default_worldview_cooldown_secs() -> u64 {
     30
 }
 fn default_max_llm_per_min() -> u32 {
-    6
+    12
 }
 
 impl Default for AiLifeLoopConfig {
@@ -460,6 +460,41 @@ pub struct DailyRumorCronTick {
     pub new_grants_count: usize,
     pub reached_locations: Vec<String>,
     pub road_hops: Vec<(String, String)>,
+}
+
+/// Outcome returned when an NPC spreads word-of-mouth gossip, news, or honeypot bait
+/// via `spread_word` / `seed_rumor` (Milestone 58 / journal#1013, #1015, #1018).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeededRumorOutcome {
+    pub rumor_id: String,
+    pub commit_id: String,
+    pub topic: String,
+    pub summary: String,
+    pub rumor_kind: String,
+    pub is_bait: bool,
+    pub target_archetype: Option<String>,
+    pub rendezvous_location: Option<String>,
+    pub origin_location: String,
+    pub seeder_npc_id: String,
+    pub seeder_npc_name: String,
+    pub witness_count: usize,
+}
+
+/// Outcome returned when a propagated honeypot bait rumor triggers a negotiable antagonist bite
+/// (`WICourier` trap letter + non-hostile `PendingScenarioQueue` spawn + deferred quest, #1015, #1017).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RumorBiteOutcome {
+    pub rumor_id: String,
+    pub topic: String,
+    pub hops_reached: u32,
+    pub reached_locations: Vec<String>,
+    pub archetype: String,
+    pub antagonist_npc_id: String,
+    pub antagonist_name: String,
+    pub rendezvous_location: String,
+    pub quest_id: String,
+    pub arc_id: String,
+    pub hostile_to_player: bool,
 }
 
 /// Thread-safe broadcast bus + bounded ring buffer of live Knowledge Graph activity pulses
@@ -1199,7 +1234,7 @@ impl SidecarRuntime {
                 .await?;
             if !grants.is_empty() {
                 self.record_journal(
-                    Some(next),
+                    Some(next.clone()),
                     "rumor_propagated",
                     format!(
                         "Time t={new_game_time_hours:.1}h: {} new rumor ACL grants",
@@ -1207,6 +1242,9 @@ impl SidecarRuntime {
                     ),
                     serde_json::to_value(&grants).unwrap_or_default(),
                 );
+                let _ = self
+                    .evaluate_seeded_rumor_bites(&next, new_game_time_hours)
+                    .await;
             }
             return Ok(Vec::new());
         }
@@ -1308,6 +1346,10 @@ impl SidecarRuntime {
             }
             ticks.push(tick);
         }
+
+        let _ = self
+            .evaluate_seeded_rumor_bites(&head, new_game_time_hours)
+            .await;
 
         Ok(ticks)
     }
@@ -2550,37 +2592,17 @@ impl SidecarRuntime {
         canonical_or_ref_id.to_string()
     }
 
-    /// M26-1 (journal#526): Returns true only when at least one NPC in the banter pair has a
-    /// concrete conversational hook (local rumor/gossip, known world event, personal memory/worldview
-    /// opinion, or a reasoned relationship edge), preventing empty "0 gossip shared" filler small talk.
+    /// Allows nearby NPCs to initiate autonomous banter both when they have concrete local
+    /// rumors/events AND when they are idle in the same settlement (discussing weather, work,
+    /// daily life, or global Skyrim politics like the Thalmor/Empire/Civil War).
     async fn pair_has_banter_hook(
         &self,
-        head: &domain::CommitId,
-        npc_a_id: &str,
-        npc_b_id: &str,
-        game_time: f64,
+        _head: &domain::CommitId,
+        _npc_a_id: &str,
+        _npc_b_id: &str,
+        _game_time: f64,
     ) -> bool {
-        let has_hook_in_view = |view: &domain::SubgraphView| -> bool {
-            view.nodes.iter().any(|n| {
-                matches!(
-                    n.kind,
-                    domain::NodeKind::Gossip
-                        | domain::NodeKind::Event
-                        | domain::NodeKind::PersonalFact
-                )
-            })
-        };
-        if let Ok(view_a) = self.kg.query_for_npc(head, &npc_a_id.to_string(), game_time).await
-            && has_hook_in_view(&view_a)
-        {
-            return true;
-        }
-        if let Ok(view_b) = self.kg.query_for_npc(head, &npc_b_id.to_string(), game_time).await
-            && has_hook_in_view(&view_b)
-        {
-            return true;
-        }
-        false
+        true
     }
 
     /// Auto-registers any newly observed living NPC from `PerceptionSnapshot` into the KG
@@ -2624,11 +2646,28 @@ impl SidecarRuntime {
             } else {
                 default_loc.clone()
             };
+            let live_vt = obs
+                .voice_type
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let inferred_gender = match live_vt.as_deref() {
+                Some(vt) if vt.contains("female") => "Female".to_string(),
+                Some(vt) if vt.contains("male") => "Male".to_string(),
+                _ => "Unknown".to_string(),
+            };
+            let inferred_voice_profile = live_vt.map(|vt| domain::VoiceProfile {
+                voice_id: vt,
+                race: "Nord".into(),
+                gender: inferred_gender.clone(),
+                pitch: 1.0,
+                clone_reference_path: None,
+            });
             let npc = NpcProfile {
                 id: obs.npc_id.clone(),
                 name: obs.npc_name.clone(),
                 race: "Nord".into(),
-                gender: "Unknown".into(),
+                gender: inferred_gender,
                 current_location: loc.clone(),
                 factions: vec![],
                 traits: vec!["citizen".into()],
@@ -2642,7 +2681,7 @@ impl SidecarRuntime {
                     "adjust_relationship".into(),
                     "think_aloud".into(),
                 ],
-                voice_profile: None,
+                voice_profile: inferred_voice_profile,
                 backstory: String::new(),
                 motivations: vec![],
                 values_and_taboos: vec![],
@@ -2878,78 +2917,177 @@ impl SidecarRuntime {
             }
         }
 
-        // 3. Radiant NPC-to-NPC Banter between the 2 nearest Economy Circle NPCs.
-        let still_under_budget = {
+        // 3. Radiant NPC-to-NPC Banter between the 2 nearest compatible Economy Circle NPCs.
+        // Live playtest fix: require same interior/exterior zone, <= 25m from player, and when a
+        // live game client is connected, physically walk npc_a to within <= 3.0m of npc_b via
+        // `ApproachActor` (parallelized with LLM+TTS pre-render) before unlocking speech.
+        let (still_under_budget, prev_banter_pair) = {
             let st = self.ai_life.lock().unwrap();
-            st.llm_calls_in_window + llm_used_this_tick < st.config.max_llm_calls_per_minute
+            (
+                st.llm_calls_in_window + llm_used_this_tick < st.config.max_llm_calls_per_minute,
+                st.last_banter_pair.clone(),
+            )
         };
         if can_banter && still_under_budget && circle.len() >= 2 {
-            let npc_a = &circle[0];
-            let npc_b = &circle[1];
-            let has_hook = self
-                .pair_has_banter_hook(&head, &npc_a.npc_id, &npc_b.npc_id, sim_gt)
-                .await;
-            let witnesses: Vec<String> = circle.iter().map(|c| c.npc_id.clone()).collect();
-            if has_hook
-                && let Ok(banter) = self
-                .orchestrator
-                .handle_radiant_banter(
-                    &head,
-                    &npc_a.npc_id,
-                    &npc_b.npc_id,
-                    &npc_a.location_id,
-                    &witnesses,
-                    sim_gt,
-                )
-                .await
-            {
-                banter_pair = Some((npc_a.npc_id.clone(), npc_b.npc_id.clone()));
-                banter_lines_count = banter.lines.len();
-                llm_used_this_tick += 2;
-                for (idx, (speaker_id, line_text)) in banter.lines.iter().enumerate() {
-                    let speaker_name = if speaker_id == &npc_a.npc_id {
-                        &npc_a.npc_name
-                    } else if speaker_id == &npc_b.npc_id {
-                        &npc_b.npc_name
-                    } else {
-                        speaker_id
-                    };
-                    let listener_name = if idx % 2 == 0 {
-                        &npc_b.npc_name
-                    } else {
-                        &npc_a.npc_name
-                    };
-                    self.push_overlay_event(
-                        "banter",
-                        speaker_name,
-                        format!("to {}: {}", listener_name, line_text),
-                        format!("{} <-> {} @ {}", npc_a.npc_name, npc_b.npc_name, npc_a.location_id),
-                        sim_gt,
-                    )
+            // Collect all compatible pairs within 25m in the same interior/exterior zone,
+            // preferring a fresh pair different from `last_banter_pair` so townsfolk rotate naturally.
+            let mut compatible_pairs: Vec<(&EconomyCircleNpc, &EconomyCircleNpc)> = Vec::new();
+            for (i, a) in circle.iter().enumerate() {
+                if a.distance_meters > 25.0 {
+                    continue;
+                }
+                let a_int = self
+                    .orchestrator
+                    .live_perception()
+                    .get_fresh(&a.npc_id)
+                    .map(|o| o.is_interior);
+                for b in &circle[i + 1..] {
+                    let b_int = self
+                        .orchestrator
+                        .live_perception()
+                        .get_fresh(&b.npc_id)
+                        .map(|o| o.is_interior);
+                    if b.distance_meters <= 25.0
+                        && a.location_id == b.location_id
+                        && a_int == b_int
+                    {
+                        compatible_pairs.push((a, b));
+                    }
+                }
+            }
+            let pair = compatible_pairs
+                .iter()
+                .copied()
+                .find(|(a, b)| {
+                    prev_banter_pair.as_ref().is_none_or(|(pa, pb)| {
+                        !((pa == &a.npc_id && pb == &b.npc_id)
+                            || (pa == &b.npc_id && pb == &a.npc_id))
+                    })
+                })
+                .or_else(|| compatible_pairs.first().copied());
+            if let Some((npc_a, npc_b)) = pair {
+                let has_hook = self
+                    .pair_has_banter_hook(&head, &npc_a.npc_id, &npc_b.npc_id, sim_gt)
                     .await;
+                let witnesses: Vec<String> = circle.iter().map(|c| c.npc_id.clone()).collect();
+                if has_hook {
+                    let live_connected = self.connected_ws_clients() > 0;
+                    let (banter_res, approach_ok) = if live_connected {
+                        let approach_req_id =
+                            format!("req_banter_app_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                        let ack_rx = self.subscribe_acks();
+                        let _ = self
+                            .push_game_command(GameCommand::ApproachActor {
+                                request_id: approach_req_id.clone(),
+                                npc_id: npc_a.npc_id.clone(),
+                                target_actor_id: npc_b.npc_id.clone(),
+                                walk_speed: 1.0,
+                                stop_distance_m: 2.0,
+                                pace: "walk".to_string(),
+                            })
+                            .await;
+                        commands_pushed += 1;
+                        let (b_res, wait_res) = tokio::join!(
+                            self.orchestrator.handle_radiant_banter(
+                                &head,
+                                &npc_a.npc_id,
+                                &npc_b.npc_id,
+                                &npc_a.location_id,
+                                &witnesses,
+                                sim_gt,
+                            ),
+                            self.wait_for_approach_arrival(
+                                ack_rx,
+                                &approach_req_id,
+                                &npc_a.npc_id,
+                                &npc_b.npc_id,
+                                2.0,
+                                std::time::Duration::from_secs(25),
+                            )
+                        );
+                        let ok = matches!(
+                            wait_res,
+                            ApproachWaitOutcome::Arrived(_)
+                                | ApproachWaitOutcome::WithinSpeechRange(_)
+                        );
+                        if !ok {
+                            tracing::info!(
+                                npc_a = %npc_a.npc_name,
+                                npc_b = %npc_b.npc_name,
+                                outcome = ?wait_res,
+                                "Radiant banter suppressed: NPCs did not reach <=2.0m proximity"
+                            );
+                        }
+                        (b_res, ok)
+                    } else {
+                        (
+                            self.orchestrator
+                                .handle_radiant_banter(
+                                    &head,
+                                    &npc_a.npc_id,
+                                    &npc_b.npc_id,
+                                    &npc_a.location_id,
+                                    &witnesses,
+                                    sim_gt,
+                                )
+                                .await,
+                            true,
+                        )
+                    };
+
+                    if approach_ok && let Ok(banter) = banter_res {
+                        banter_pair = Some((npc_a.npc_id.clone(), npc_b.npc_id.clone()));
+                        banter_lines_count = banter.lines.len();
+                        llm_used_this_tick += 2;
+                        for (idx, (speaker_id, line_text)) in banter.lines.iter().enumerate() {
+                            let speaker_name = if speaker_id == &npc_a.npc_id {
+                                &npc_a.npc_name
+                            } else if speaker_id == &npc_b.npc_id {
+                                &npc_b.npc_name
+                            } else {
+                                speaker_id
+                            };
+                            let listener_name = if idx % 2 == 0 {
+                                &npc_b.npc_name
+                            } else {
+                                &npc_a.npc_name
+                            };
+                            self.push_overlay_event(
+                                "banter",
+                                speaker_name,
+                                format!("to {}: {}", listener_name, line_text),
+                                format!(
+                                    "{} <-> {} @ {}",
+                                    npc_a.npc_name, npc_b.npc_name, npc_a.location_id
+                                ),
+                                sim_gt,
+                            )
+                            .await;
+                        }
+                        for cmd in banter.commands {
+                            let _ = self.push_game_command(cmd).await;
+                            commands_pushed += 1;
+                        }
+                        self.record_journal(
+                            Some(banter.new_commit_id),
+                            "life_loop_banter",
+                            format!(
+                                "Economy Circle Banter: {} <-> {} @ {} ({} lines, {} gossip shared)",
+                                npc_a.npc_name,
+                                npc_b.npc_name,
+                                npc_a.location_id,
+                                banter_lines_count,
+                                banter.shared_gossip_count
+                            ),
+                            serde_json::json!({
+                                "npc_a": npc_a.npc_id,
+                                "npc_b": npc_b.npc_id,
+                                "lines": banter.lines,
+                                "shared_gossip_count": banter.shared_gossip_count,
+                            }),
+                        );
+                    }
                 }
-                for cmd in banter.commands {
-                    let _ = self.push_game_command(cmd).await;
-                    commands_pushed += 1;
-                }
-                self.record_journal(
-                    Some(banter.new_commit_id),
-                    "life_loop_banter",
-                    format!(
-                        "Economy Circle Banter: {} <-> {} @ {} ({} lines, {} gossip shared)",
-                        npc_a.npc_name,
-                        npc_b.npc_name,
-                        npc_a.location_id,
-                        banter_lines_count,
-                        banter.shared_gossip_count
-                    ),
-                    serde_json::json!({
-                        "npc_a": npc_a.npc_id,
-                        "npc_b": npc_b.npc_id,
-                        "lines": banter.lines,
-                        "shared_gossip_count": banter.shared_gossip_count,
-                    }),
-                );
             }
         }
 
@@ -3168,10 +3306,15 @@ impl SidecarRuntime {
             .advance_time_and_propagate(&new_commit, gt)
             .await;
 
-        // M24-3 (#458) + M26-2 (#527, fixes #515): Localize canonical location & repair small-model typos.
+        // M24-3 (#458) + M26-2 (#527, fixes #515) + journal#978: 100% localized WorldSim HUD
         let active_lang = self.language_tracker.effective().effective_code;
         let canonical_loc = domain::glossary::canonical_location_name(&out.location_name, &active_lang);
-        let norm_summary = domain::glossary::normalize_localized_text(&out.hud_summary, &active_lang);
+        let raw_hud = if active_lang.starts_with("ru") {
+            localize_world_sim_hud_ru(&out, &canonical_loc)
+        } else {
+            out.hud_summary.clone()
+        };
+        let norm_summary = domain::glossary::normalize_localized_text(&raw_hud, &active_lang);
         let loc_changed = canonical_loc != out.location_name;
         if loc_changed || norm_summary.replacements > 0 {
             self.debug_cb
@@ -3187,12 +3330,14 @@ impl SidecarRuntime {
                 )
                 .await;
         }
-        self.push_overlay_event(
-            "world",
+        let world_category = if active_lang.starts_with("ru") { "МИР" } else { "world" };
+        self.push_overlay_event_with_hud(
+            world_category,
             &canonical_loc,
             norm_summary.text,
             format!("{} ({})", out.event.event_kind, out.category),
             gt,
+            Some(true),
         )
         .await;
 
@@ -3799,6 +3944,623 @@ impl SidecarRuntime {
         (active, max_receivers)
     }
 
+    /// M54-4 (journal#943, #947): Validates an NPC's `offer_dynamic_quest` tool call against
+    /// their `NpcSocialTier` and live KG relationship score, materializes it via
+    /// `start_template_quest` + native `BindNativeQuestSlot`, and emits `quest:npc_authored_started`.
+    pub async fn handle_offer_dynamic_quest(
+        &self,
+        npc_id: &str,
+        args: &serde_json::Value,
+    ) -> Result<domain::InstantiatedNpcQuest, domain::QuestOfferRejection> {
+        let offer_req = domain::parse_npc_quest_offer_request(args).ok_or_else(|| {
+            domain::QuestOfferRejection::UnknownTemplate {
+                template_id: "<missing>".into(),
+            }
+        })?;
+        let gt = self.current_game_time();
+        let head = self
+            .ensure_head(gt)
+            .await
+            .unwrap_or_else(|_| "root".to_string());
+        let npc = self
+            .kg
+            .get_npc(&head, &npc_id.to_string())
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| domain::NpcProfile {
+                id: npc_id.to_string(),
+                name: npc_id.to_string(),
+                race: "Nord".into(),
+                gender: "Male".into(),
+                current_location: "whiterun".to_string(),
+                factions: vec![],
+                traits: vec![],
+                base_lore: String::new(),
+                player_relationship: 0.0,
+                capabilities: vec![],
+                voice_profile: None,
+                backstory: String::new(),
+                motivations: vec![],
+                values_and_taboos: vec![],
+                speech_style: String::new(),
+                social_links: vec![],
+                knowledge_boundaries: vec![],
+                quest_archetypes: vec![],
+                is_dead: false,
+                birthsign: None,
+                mood_score: 50,
+            });
+
+        // Query live KG relationship score (falling back to npc.player_relationship)
+        let rel_score = self
+            .kg
+            .get_relationship(&head, &npc.id, "player")
+            .await
+            .map(|r| r.score)
+            .unwrap_or(npc.player_relationship);
+
+        let inst = domain::validate_npc_quest_offer(&npc, rel_score, &offer_req)?;
+
+        // Materialize via template quest engine + native Skyrim quest slot (Menu -> Quests)
+        let (_active, _) = self
+            .start_template_quest(inst.template_request.clone())
+            .await;
+        let _ = self
+            .push_game_command(GameCommand::BindNativeQuestSlot {
+                request_id: format!(
+                    "req_qbind_npc_{}",
+                    &Uuid::new_v4().simple().to_string()[..8]
+                ),
+                quest_id: inst.quest_id.clone(),
+                slot_index: 0,
+                title: inst.title.clone(),
+                summary: format!("{} ({})", inst.objective_summary, inst.giver_name),
+                objective_text: inst.objective_summary.clone(),
+                target_location_id: inst.location_hint.clone(),
+            })
+            .await;
+
+        self.debug_cb
+            .emit(
+                "quest:npc_authored_started",
+                serde_json::to_value(&inst).unwrap_or_default(),
+            )
+            .await;
+        self.record_journal(
+            Some(head),
+            "npc_authored_quest_started",
+            format!(
+                "NPC-Authored Quest Started by {}: {} [{}] (reward {}g)",
+                inst.giver_name, inst.title, inst.template_id, inst.reward_gold
+            ),
+            serde_json::to_value(&inst).unwrap_or_default(),
+        );
+        Ok(inst)
+    }
+
+    /// M58-2 (journal#1013, #1015, #1018): Persists a word-of-mouth rumor, local news, or
+    /// deliberate honeypot bait (`spread_word` / `seed_rumor`) into the save-versioned KG as
+    /// both a `NodeKind::Gossip` node and a propagatable `WorldEvent` scoped strictly to the
+    /// seeder NPC and nearby witnesses (`INV-1`), and emits `rumor:seeded`.
+    pub async fn handle_seed_rumor(
+        &self,
+        npc_id: &str,
+        fallback_location_id: &str,
+        args: &serde_json::Value,
+    ) -> DomainResult<SeededRumorOutcome> {
+        let req = domain::parse_seed_rumor_request(args).ok_or_else(|| {
+            domain::DomainError::ActionRejected(
+                "spread_word requires non-empty 'topic' and 'summary'".into(),
+            )
+        })?;
+        let gt = self.current_game_time();
+        let head = self.ensure_head(gt).await?;
+        let npc = self
+            .kg
+            .get_npc(&head, &npc_id.to_string())
+            .await
+            .ok()
+            .flatten();
+        let seeder_name = npc
+            .as_ref()
+            .map(|n| n.name.clone())
+            .unwrap_or_else(|| npc_id.to_string());
+        let origin_location = req
+            .origin_location
+            .clone()
+            .or_else(|| {
+                npc.as_ref()
+                    .map(|n| n.current_location.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| {
+                if fallback_location_id.trim().is_empty() {
+                    "whiterun".to_string()
+                } else {
+                    fallback_location_id.trim().to_ascii_lowercase()
+                }
+            })
+            .trim()
+            .to_ascii_lowercase();
+
+        // INV-1: Gather the seeder NPC + any nearby living NPCs who overheard the seeding.
+        let mut witness_ids: Vec<String> = vec![npc_id.to_string()];
+        if let Some(obs) = self
+            .orchestrator
+            .live_perception()
+            .get_fresh(&npc_id.to_string())
+        {
+            for near in obs.nearby_living_npcs {
+                if !witness_ids.contains(&near) {
+                    witness_ids.push(near);
+                }
+            }
+        }
+
+        let rumor_id = format!("rumor_seed_{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let mut metadata = std::collections::HashMap::new();
+        metadata.insert("seeded_rumor".into(), serde_json::json!(true));
+        metadata.insert("rumor_kind".into(), serde_json::json!(req.rumor_kind.as_str()));
+        metadata.insert("is_bait".into(), serde_json::json!(req.is_bait));
+        metadata.insert("target_archetype".into(), serde_json::json!(req.target_archetype));
+        metadata.insert(
+            "rendezvous_location".into(),
+            serde_json::json!(req.rendezvous_location),
+        );
+        metadata.insert("origin_location".into(), serde_json::json!(origin_location));
+        metadata.insert("seeder_npc_id".into(), serde_json::json!(npc_id));
+        metadata.insert("seeder_npc_name".into(), serde_json::json!(seeder_name));
+        metadata.insert("hops_reached".into(), serde_json::json!(0u32));
+        metadata.insert("bait_triggered".into(), serde_json::json!(false));
+        metadata.insert("willing_to_share".into(), serde_json::json!(true));
+        metadata.insert("provenance".into(), serde_json::json!("seeded_rumor"));
+
+        let rumor_node = domain::GraphNode {
+            id: rumor_id.clone(),
+            kind: domain::NodeKind::Gossip,
+            label: req.topic.clone(),
+            summary: req.summary.clone(),
+            game_time: gt,
+            metadata,
+        };
+
+        let world_event = domain::WorldEvent {
+            id: rumor_id.clone(),
+            event_kind: if req.is_bait {
+                "seeded_rumor_bait".to_string()
+            } else {
+                "seeded_rumor".to_string()
+            },
+            actor_id: npc_id.to_string(),
+            location_id: origin_location.clone(),
+            game_time: gt,
+            summary: format!("{}: {}", req.topic, req.summary),
+            significance: if req.is_bait { 0.85 } else { 0.45 },
+            perception_radius_meters: 18.0,
+            perception_channel: domain::PerceptionChannel::Hearing,
+            propagation_radius: if req.is_bait {
+                domain::PropagationRadius::Unbounded
+            } else {
+                domain::PropagationRadius::MaxHops(2)
+            },
+            reputation_delta: 0.0,
+            witnesses: witness_ids.clone(),
+            involved_factions: npc
+                .as_ref()
+                .map(|n| n.factions.clone())
+                .unwrap_or_default(),
+        };
+
+        let mut deltas = vec![
+            domain::GraphDelta::UpsertNode(rumor_node),
+            domain::GraphDelta::RecordWorldEvent(world_event),
+        ];
+        for wid in &witness_ids {
+            deltas.push(domain::GraphDelta::GrantAcl(domain::AclGrant {
+                node_id: rumor_id.clone(),
+                scope: AclScope::Npc(wid.clone()),
+                known_since_game_time: gt,
+                certainty: 0.90,
+                distortion_note: None,
+                provenance: Some(domain::EpistemicProvenance::SeededRumor {
+                    seeder_name: seeder_name.clone(),
+                    rumor_kind: req.rumor_kind.as_str().to_string(),
+                    is_bait: req.is_bait,
+                }),
+            }));
+        }
+
+        let next_head = self
+            .kg
+            .append_commit(
+                &head,
+                gt,
+                format!(
+                    "Word of mouth seeded by {} [{}]: {}",
+                    seeder_name,
+                    req.rumor_kind.as_str(),
+                    req.topic
+                ),
+                None,
+                deltas,
+            )
+            .await?;
+        self.kg.checkout(&next_head).await?;
+
+        let outcome = SeededRumorOutcome {
+            rumor_id: rumor_id.clone(),
+            commit_id: next_head.clone(),
+            topic: req.topic.clone(),
+            summary: req.summary.clone(),
+            rumor_kind: req.rumor_kind.as_str().to_string(),
+            is_bait: req.is_bait,
+            target_archetype: req.target_archetype.clone(),
+            rendezvous_location: req.rendezvous_location.clone(),
+            origin_location: origin_location.clone(),
+            seeder_npc_id: npc_id.to_string(),
+            seeder_npc_name: seeder_name.clone(),
+            witness_count: witness_ids.len(),
+        };
+
+        self.debug_cb
+            .emit(
+                "rumor:seeded",
+                serde_json::to_value(&outcome).unwrap_or_default(),
+            )
+            .await;
+        self.record_journal(
+            Some(next_head),
+            "rumor_seeded",
+            format!(
+                "{} spread word [{}] in {}: {}",
+                seeder_name,
+                req.rumor_kind.as_str(),
+                origin_location,
+                req.topic
+            ),
+            serde_json::to_value(&outcome).unwrap_or_default(),
+        );
+        self.push_overlay_event(
+            "rumor",
+            &seeder_name,
+            format!("Spread word [{}]: {}", req.rumor_kind.as_str(), req.topic),
+            format!("loc={origin_location} bait={}", req.is_bait),
+            gt,
+        )
+        .await;
+
+        Ok(outcome)
+    }
+
+    /// M58-2 (journal#1013, #1015, #1017): Evaluates propagated seeded bait rumors. Once a
+    /// honeypot rumor reaches `hops >= 2` (or `>= 2` distinct settlements), fires idempotently:
+    /// 1. Marks `bait_triggered = true` in the KG,
+    /// 2. Registers a living, talkable antagonist NPC profile in the KG (`#1017`),
+    /// 3. Emits `rumor:director_bite_triggered`,
+    /// 4. Dispatches a personalized `WICourier` trap letter + deferred `QuestLifecycleEngine`
+    ///    registration (strictly bound on `BookOpened` per M38-3, emitting `quest:deferred_until_letter_read`),
+    /// 5. Queues a **non-hostile (`hostile_to_player: false`)** antagonist spawn in
+    ///    `PendingScenarioQueue[rendezvous_location]` so the player can negotiate, bluff, ally,
+    ///    double-cross, or fight dynamically!
+    pub async fn evaluate_seeded_rumor_bites(
+        &self,
+        head: &str,
+        game_time_hours: f64,
+    ) -> DomainResult<Vec<RumorBiteOutcome>> {
+        let mut current_head = head.to_string();
+        let full = self.kg.query_full(&current_head).await?;
+        let mut bites = Vec::new();
+        let lang_code = self.language_tracker.effective().effective_code;
+
+        for node in &full.nodes {
+            if node.kind != domain::NodeKind::Gossip {
+                continue;
+            }
+            let is_seeded = node
+                .metadata
+                .get("seeded_rumor")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let is_bait = node
+                .metadata
+                .get("is_bait")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let already_triggered = node
+                .metadata
+                .get("bait_triggered")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !is_seeded || !is_bait || already_triggered {
+                continue;
+            }
+
+            let origin_location = node
+                .metadata
+                .get("origin_location")
+                .and_then(|v| v.as_str())
+                .unwrap_or("whiterun")
+                .to_ascii_lowercase();
+
+            let mut max_hops: u32 = 0;
+            let mut reached_locations: Vec<String> = Vec::new();
+            for g in &full.grants {
+                if g.node_id != node.id {
+                    continue;
+                }
+                if let AclScope::Location(loc) = &g.scope {
+                    let loc_norm = loc.trim().to_ascii_lowercase();
+                    if !loc_norm.is_empty() && !reached_locations.contains(&loc_norm) {
+                        reached_locations.push(loc_norm);
+                    }
+                }
+                if let Some(domain::EpistemicProvenance::RumorViaRoad { hops, .. }) = &g.provenance
+                {
+                    if *hops > max_hops {
+                        max_hops = *hops;
+                    }
+                }
+            }
+            reached_locations.sort();
+
+            if max_hops < 2 && reached_locations.len() < 2 {
+                continue;
+            }
+
+            let archetype = node
+                .metadata
+                .get("target_archetype")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "necromancer".to_string());
+            let rendezvous_location = node
+                .metadata
+                .get("rendezvous_location")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    reached_locations
+                        .iter()
+                        .find(|l| **l != origin_location)
+                        .cloned()
+                })
+                .unwrap_or_else(|| "riverwood".to_string());
+
+            let short_tag = &Uuid::new_v4().simple().to_string()[..8];
+            let antagonist_npc_id = format!("lured_{archetype}_{short_tag}");
+            let antagonist_name = if lang_code == "ru" {
+                match archetype.as_str() {
+                    "necromancer" => "Малкор Некромант".to_string(),
+                    "bandit" => "Райгар Главарь".to_string(),
+                    "thalmor_agent" => "Элендир Юстициар".to_string(),
+                    _ => format!("Загадочный {archetype}"),
+                }
+            } else {
+                match archetype.as_str() {
+                    "necromancer" => "Malkor the Necromancer".to_string(),
+                    "bandit" => "Raigar the Cutthroat".to_string(),
+                    "thalmor_agent" => "Elendir the Justiciar".to_string(),
+                    _ => format!("Mysterious {archetype}"),
+                }
+            };
+
+            let arc_id = format!("arc_bait_{short_tag}");
+            let quest_id = format!("quest_{arc_id}");
+            let encounter_id = format!("enc_bait_{short_tag}");
+
+            // 1. Mark rumor node bait_triggered=true + register living, talkable antagonist in KG (#1017).
+            let mut updated_node = node.clone();
+            updated_node
+                .metadata
+                .insert("bait_triggered".into(), serde_json::json!(true));
+            updated_node
+                .metadata
+                .insert("hops_reached".into(), serde_json::json!(max_hops));
+            updated_node
+                .metadata
+                .insert("arc_id".into(), serde_json::json!(arc_id));
+            updated_node.metadata.insert(
+                "antagonist_npc_id".into(),
+                serde_json::json!(antagonist_npc_id),
+            );
+            updated_node.metadata.insert(
+                "rendezvous_location".into(),
+                serde_json::json!(rendezvous_location),
+            );
+
+            let antagonist_profile = domain::NpcProfile {
+                id: antagonist_npc_id.clone(),
+                name: antagonist_name.clone(),
+                race: "Breton".into(),
+                gender: "Male".into(),
+                current_location: rendezvous_location.clone(),
+                factions: vec![archetype.clone()],
+                traits: vec!["calculating".into(), "ambitious".into(), "suspicious".into()],
+                base_lore: format!(
+                    "Drawn to {rendezvous_location} after hearing rumors across Skyrim about '{}': {}. Willing to negotiate, bargain, or strike a deal before resorting to violence.",
+                    node.label, node.summary
+                ),
+                player_relationship: 0.0,
+                capabilities: vec![
+                    "give_currency".into(),
+                    "request_currency".into(),
+                    "attack_target".into(),
+                    "adjust_relationship".into(),
+                    domain::TOOL_SPREAD_WORD.into(),
+                    domain::TOOL_OFFER_DYNAMIC_QUEST.into(),
+                ],
+                voice_profile: None,
+                backstory: format!(
+                    "Tracked word of mouth about '{}' across {} settlements and sent a courier letter to arrange a private meeting in {}.",
+                    node.label,
+                    reached_locations.len().max(max_hops as usize),
+                    rendezvous_location
+                ),
+                motivations: vec![
+                    format!("Acquire or verify the rumored prize: {}", node.label),
+                    "Protect own power and retaliate if double-crossed".into(),
+                ],
+                values_and_taboos: vec!["Despises being cheated or ambushed".into()],
+                speech_style: "Measured, sharp, pragmatic, cautious in negotiations".into(),
+                social_links: vec![],
+                knowledge_boundaries: vec![],
+                quest_archetypes: vec![],
+                is_dead: false,
+                birthsign: None,
+                mood_score: 50,
+            };
+
+            let next_head = self
+                .kg
+                .append_commit(
+                    &current_head,
+                    game_time_hours,
+                    format!(
+                        "Seeded bait rumor '{}' bit by {} at {}",
+                        node.label, antagonist_name, rendezvous_location
+                    ),
+                    None,
+                    vec![
+                        domain::GraphDelta::UpsertNode(updated_node),
+                        domain::GraphDelta::UpsertNpc(antagonist_profile),
+                        domain::GraphDelta::GrantAcl(domain::AclGrant {
+                            node_id: node.id.clone(),
+                            scope: AclScope::Npc(antagonist_npc_id.clone()),
+                            known_since_game_time: game_time_hours,
+                            certainty: 0.85,
+                            distortion_note: None,
+                            provenance: Some(domain::EpistemicProvenance::RumorViaRoad {
+                                origin_location: origin_location.clone(),
+                                hops: max_hops.max(2),
+                                from_location: reached_locations.last().cloned(),
+                            }),
+                        }),
+                    ],
+                )
+                .await?;
+            current_head = next_head.clone();
+            self.kg.checkout(&next_head).await?;
+
+            let outcome = RumorBiteOutcome {
+                rumor_id: node.id.clone(),
+                topic: node.label.clone(),
+                hops_reached: max_hops,
+                reached_locations: reached_locations.clone(),
+                archetype: archetype.clone(),
+                antagonist_npc_id: antagonist_npc_id.clone(),
+                antagonist_name: antagonist_name.clone(),
+                rendezvous_location: rendezvous_location.clone(),
+                quest_id: quest_id.clone(),
+                arc_id: arc_id.clone(),
+                hostile_to_player: false,
+            };
+
+            // 2. Emit planned callback `rumor:director_bite_triggered`.
+            self.debug_cb
+                .emit(
+                    "rumor:director_bite_triggered",
+                    serde_json::to_value(&outcome).unwrap_or_default(),
+                )
+                .await;
+
+            // 3. Dispatch personalized WICourier trap letter + deferred QuestLifecycleEngine
+            //    registration (bound strictly on BookOpened per M38-3 -> emits `quest:deferred_until_letter_read`).
+            let (letter_title, letter_body) = if lang_code == "ru" {
+                (
+                    format!("Деловое предложение: {}", node.label),
+                    format!(
+                        "До меня дошли слухи о том, что касается '{}'. ({})\n\nЯ готов заплатить щедро — или заключить взаимовыгодную сделку. Приходи в {} и поговорим с глазу на глаз. Я не ищу драки, если ты пришёл торговать, а не предавать.\n\n— {}",
+                        node.label, node.summary, rendezvous_location, antagonist_name
+                    ),
+                )
+            } else {
+                (
+                    format!("A Private Offer: {}", node.label),
+                    format!(
+                        "Word reached me on the roads concerning '{}'. ({})\n\nI am prepared to pay handsomely — or strike a mutually useful bargain. Meet me in {} to discuss terms face to face. I have no quarrel with you so long as you deal honestly.\n\n— {}",
+                        node.label, node.summary, rendezvous_location, antagonist_name
+                    ),
+                )
+            };
+
+            let courier_dir = consequence_engine::GameDirective::DeliverContract {
+                quest_id: quest_id.clone(),
+                sender: antagonist_name.clone(),
+                title: letter_title,
+                body: letter_body,
+                target_location_id: rendezvous_location.clone(),
+                reward_currency: 350,
+                arc_id: Some(arc_id.clone()),
+                part_number: 1,
+            };
+            self.game_stream_adapter
+                .materialize_directive(&courier_dir, game_time_hours)
+                .await;
+
+            // 4. Queue non-hostile negotiable antagonist spawn at rendezvous_location (#1017).
+            let spawn_dir = consequence_engine::GameDirective::SpawnActors {
+                encounter_id,
+                archetype_id: archetype.clone(),
+                count: 1,
+                custom_name: Some(antagonist_name.clone()),
+                location_id: rendezvous_location.clone(),
+                hostile_to_player: false,
+                faction_tag: Some(archetype.clone()),
+            };
+            self.pending_scenarios
+                .enqueue(&rendezvous_location, game_time_hours, spawn_dir);
+
+            // 5. Notify overarching ConsequenceDirector world arc ledger.
+            let mut sig_meta = std::collections::HashMap::new();
+            sig_meta.insert("rumor_id".into(), serde_json::json!(node.id));
+            sig_meta.insert("topic".into(), serde_json::json!(node.label));
+            sig_meta.insert("archetype".into(), serde_json::json!(archetype));
+            sig_meta.insert(
+                "antagonist_npc_id".into(),
+                serde_json::json!(antagonist_npc_id),
+            );
+            sig_meta.insert(
+                "rendezvous_location".into(),
+                serde_json::json!(rendezvous_location),
+            );
+            self.spawn_director_signal(consequence_engine::InboundWorldSignal {
+                signal_id: format!("sig_bait_{short_tag}"),
+                game_id: self.world_pack.game_id.clone(),
+                event_kind: "seeded_rumor_bait".into(),
+                category: "rumor_bait".into(),
+                location_id: rendezvous_location.clone(),
+                location_name: rendezvous_location.clone(),
+                game_time_hours,
+                significance: 0.90,
+                summary: format!(
+                    "{} took the bait on rumor '{}' after {} hop(s) and sent a courier to meet at {}.",
+                    antagonist_name, node.label, max_hops, rendezvous_location
+                ),
+                primary_actor_id: Some(antagonist_npc_id.clone()),
+                primary_actor_name: Some(antagonist_name.clone()),
+                secondary_actor_id: None,
+                secondary_actor_name: None,
+                metadata: sig_meta,
+            });
+
+            self.record_journal(
+                Some(current_head.clone()),
+                "rumor_director_bite",
+                format!(
+                    "Antagonist {} bit on bait rumor '{}' (hops={}) -> courier sent, non-hostile rendezvous queued at {}",
+                    antagonist_name, node.label, max_hops, rendezvous_location
+                ),
+                serde_json::to_value(&outcome).unwrap_or_default(),
+            );
+            bites.push(outcome);
+        }
+
+        Ok(bites)
+    }
+
     /// Asynchronously pushes a `GameCommand` to all connected game WebSocket clients (DEV-1).
     /// Infers the authentic Skyrim BSA `voice_type` for flagship quest NPCs when
     /// `live_perception` has not yet reported `TESNPC::GetVoiceType()` or `voice_profile`
@@ -3991,8 +4753,17 @@ impl SidecarRuntime {
     pub async fn push_game_command(&self, mut cmd: GameCommand) -> usize {
         self.apply_rvc_to_speak_command(&mut cmd).await;
         match &mut cmd {
-            GameCommand::NpcSpeak { npc_id, .. }
-            | GameCommand::NpcSpeakAmbient { npc_id, .. }
+            GameCommand::NpcSpeak {
+                npc_id,
+                listener_npc_id,
+                ..
+            } => {
+                *npc_id = self.resolve_outbound_ref_id(npc_id);
+                if let Some(lid) = listener_npc_id {
+                    *lid = self.resolve_outbound_ref_id(lid);
+                }
+            }
+            GameCommand::NpcSpeakAmbient { npc_id, .. }
             | GameCommand::LookAt { npc_id, .. } => {
                 *npc_id = self.resolve_outbound_ref_id(npc_id);
             }
@@ -4379,12 +5150,12 @@ impl SidecarRuntime {
                 location_id: cand.location_id.clone(),
                 weather: None,
                 game_time_hours: gt,
-                player_activity: Some("shouting to nearby crowd".into()),
+                player_activity: Some("speaking nearby".into()),
                 npc_activity: None,
                 nearby_npcs: nearby_names.clone(),
                 nearby_items: vec![],
             };
-            let crowd_prompt = format!("[Public crowd shout nearby]: {trimmed}");
+            let crowd_prompt = format!("[Nearby speech]: {trimmed}");
             if let Ok(outcome) = self
                 .orchestrator
                 .handle_player_input(&head, &cand.npc_id, &crowd_prompt, mode, &scene)
@@ -4419,30 +5190,66 @@ impl SidecarRuntime {
                         spatial_3d: true,
                     })
                     .await;
-                // M50-4 / M51-3: Trigger behavioral action pipeline (or lowered verify_claim_with_npc).
+                // M50-4 / M51-3 + M54-2 fix: Execute action pipelines AND forward ALL side-effecting
+                // world commands (TransferCurrency, RequestPlayerConsent, BindNativeQuestSlot,
+                // ShowToast, ExecuteWorldAction, etc.) produced by ActionDecision in public/PTT chat!
                 for cmd in &outcome.commands {
-                    if let GameCommand::ExecuteWorldAction {
-                        npc_id: action_npc_id,
-                        tool_name,
-                        args,
-                        ..
-                    } = cmd
-                    {
-                        if tool_name == domain::TOOL_EXECUTE_ACTION_PIPELINE {
+                    match cmd {
+                        GameCommand::NpcSpeak { .. } | GameCommand::NpcSpeakAmbient { .. } => {
+                            // Already forwarded above as NpcSpeakAmbient.
+                        }
+                        GameCommand::ExecuteWorldAction {
+                            npc_id: action_npc_id,
+                            tool_name,
+                            args,
+                            ..
+                        } if tool_name == domain::TOOL_EXECUTE_ACTION_PIPELINE => {
                             if let Ok(plan) = domain::parse_action_graph_plan(action_npc_id, args, 0)
                             {
                                 let _ = self
                                     .execute_action_pipeline(plan, &cand.location_id)
                                     .await;
                             }
-                        } else if tool_name == domain::TOOL_VERIFY_CLAIM_WITH_NPC
-                            && let Some(vreq) = domain::parse_social_verification_request(args)
+                        }
+                        GameCommand::ExecuteWorldAction {
+                            npc_id: action_npc_id,
+                            tool_name,
+                            args,
+                            ..
+                        } if tool_name == domain::TOOL_VERIFY_CLAIM_WITH_NPC => {
+                            if let Some(vreq) = domain::parse_social_verification_request(args) {
+                                let plan = domain::lower_social_verification_to_plan(
+                                    action_npc_id,
+                                    &vreq,
+                                    0,
+                                );
+                                let _ = self
+                                    .execute_action_pipeline(plan, &cand.location_id)
+                                    .await;
+                            }
+                        }
+                        GameCommand::ExecuteWorldAction {
+                            npc_id: action_npc_id,
+                            tool_name,
+                            args,
+                            ..
+                        } if tool_name == domain::TOOL_OFFER_DYNAMIC_QUEST => {
+                            let _ = self.handle_offer_dynamic_quest(action_npc_id, args).await;
+                        }
+                        GameCommand::ExecuteWorldAction {
+                            npc_id: action_npc_id,
+                            tool_name,
+                            args,
+                            ..
+                        } if tool_name == domain::TOOL_SPREAD_WORD
+                            || tool_name == domain::TOOL_SEED_RUMOR =>
                         {
-                            let plan =
-                                domain::lower_social_verification_to_plan(action_npc_id, &vreq, 0);
                             let _ = self
-                                .execute_action_pipeline(plan, &cand.location_id)
+                                .handle_seed_rumor(action_npc_id, &cand.location_id, args)
                                 .await;
+                        }
+                        other => {
+                            let _ = self.push_game_command(other.clone()).await;
                         }
                     }
                 }
@@ -5468,9 +6275,11 @@ impl SidecarRuntime {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string)
-                    && let Ok(mut guard) = self.active_player_name.lock()
                 {
-                    *guard = Some(clean_name);
+                    if let Ok(mut guard) = self.active_player_name.lock() {
+                        *guard = Some(clean_name.clone());
+                    }
+                    self.orchestrator.set_protagonist_name(Some(clean_name));
                 }
                 self.close_active_dialogue(None, self.current_game_time());
                 self.orchestrator.live_perception().clear();
@@ -5897,6 +6706,64 @@ impl SidecarRuntime {
                                         target = %vreq.target_npc,
                                         error = %err,
                                         "Lowered social claim verification pipeline failed"
+                                    );
+                                }
+                            }
+                        }
+                        GameCommand::ExecuteWorldAction {
+                            npc_id: action_npc_id,
+                            tool_name,
+                            args,
+                            ..
+                        } if tool_name == domain::TOOL_OFFER_DYNAMIC_QUEST => {
+                            match self.handle_offer_dynamic_quest(&action_npc_id, &args).await {
+                                Ok(inst) => {
+                                    tracing::info!(
+                                        npc_id = %action_npc_id,
+                                        quest_id = %inst.quest_id,
+                                        template_id = %inst.template_id,
+                                        "NPC-authored dynamic quest validated and materialized"
+                                    );
+                                }
+                                Err(rej) => {
+                                    tracing::warn!(
+                                        npc_id = %action_npc_id,
+                                        rejection = %rej,
+                                        "NPC-authored dynamic quest rejected by role/trust gate"
+                                    );
+                                }
+                            }
+                        }
+                        GameCommand::ExecuteWorldAction {
+                            npc_id: action_npc_id,
+                            tool_name,
+                            args,
+                            ..
+                        } if tool_name == domain::TOOL_SPREAD_WORD
+                            || tool_name == domain::TOOL_SEED_RUMOR =>
+                        {
+                            match self
+                                .handle_seed_rumor(
+                                    &action_npc_id,
+                                    &scribe_in.scene.location_id,
+                                    &args,
+                                )
+                                .await
+                            {
+                                Ok(seeded) => {
+                                    tracing::info!(
+                                        npc_id = %action_npc_id,
+                                        rumor_id = %seeded.rumor_id,
+                                        is_bait = seeded.is_bait,
+                                        topic = %seeded.topic,
+                                        "NPC spread word-of-mouth rumor into KG"
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        npc_id = %action_npc_id,
+                                        error = %err,
+                                        "NPC spread_word execution failed"
                                     );
                                 }
                             }
@@ -8382,8 +9249,9 @@ impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
                             nearby_npcs: vec![],
                             nearby_items: vec![],
                         };
+                        let protagonist_name = self.runtime.orchestrator.protagonist_display_name();
                         let prompt = format!(
-                            "[You just walked back to the player to confront them ({tone} tone) about: {topic}. Deliver 1-2 sharp spoken sentences directly to the player.]"
+                            "[You just walked back to {protagonist_name} to confront them ({tone} tone) about: {topic}. Deliver 1-2 sharp spoken sentences directly to {protagonist_name}. NEVER call them 'player' or 'игрок'.]"
                         );
                         if let Ok(out) = self
                             .runtime
@@ -8578,6 +9446,131 @@ impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
                     outcome: None,
                     referred_npc: None,
                     detail: format!("spoke ambient: {line}"),
+                }
+            }
+            ActionKind::ApproachObject {
+                item_ref_id,
+                item_name,
+                stop_distance_m,
+                pace,
+            } => {
+                // M54-3 (journal#934, #946): Physically walk/run to loose ground object and await CommandAck.
+                let req_id = format!("req_ag_obj_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                let mut ack_rx = self.runtime.subscribe_acks();
+                let _ = self
+                    .runtime
+                    .push_game_command(GameCommand::ApproachObject {
+                        request_id: req_id.clone(),
+                        npc_id: actor_id.to_string(),
+                        item_ref_id: item_ref_id.clone(),
+                        walk_speed: pace.to_walk_run_percent(),
+                        stop_distance_m: *stop_distance_m,
+                        pace: pace.as_str().to_string(),
+                    })
+                    .await;
+                if self.runtime.connected_ws_clients() > 0 {
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(25);
+                    loop {
+                        match tokio::time::timeout_at(deadline, ack_rx.recv()).await {
+                            Ok(Ok(ack))
+                                if ack.request_id == req_id && ack.command == "approach_object" =>
+                            {
+                                if ack.success {
+                                    return ActionStepResult::Ok {
+                                        outcome: None,
+                                        referred_npc: None,
+                                        detail: format!(
+                                            "arrived_at_object:{item_ref_id}({item_name}):{}",
+                                            ack.detail
+                                        ),
+                                    };
+                                } else {
+                                    return ActionStepResult::Failed {
+                                        reason: format!(
+                                            "approach_object_failed:{item_ref_id}:{}",
+                                            ack.detail
+                                        ),
+                                    };
+                                }
+                            }
+                            Ok(Ok(_)) => continue,
+                            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                                continue;
+                            }
+                            Ok(Err(_)) | Err(_) => {
+                                return ActionStepResult::Failed {
+                                    reason: format!("approach_object_timeout:{item_ref_id}"),
+                                };
+                            }
+                        }
+                    }
+                }
+                ActionStepResult::Ok {
+                    outcome: None,
+                    referred_npc: None,
+                    detail: format!(
+                        "dispatched approach_object({item_ref_id}, pace={})",
+                        pace.as_str()
+                    ),
+                }
+            }
+            ActionKind::PickupItem {
+                item_ref_id,
+                item_name,
+            } => {
+                // M54-3 (journal#934, #946): Physically pick up loose ground item (SKSE enforces <= 2.5m reach).
+                let req_id = format!("req_ag_pick_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                let mut ack_rx = self.runtime.subscribe_acks();
+                let _ = self
+                    .runtime
+                    .push_game_command(GameCommand::PickupItem {
+                        request_id: req_id.clone(),
+                        npc_id: actor_id.to_string(),
+                        item_ref_id: item_ref_id.clone(),
+                        item_name: item_name.clone(),
+                    })
+                    .await;
+                if self.runtime.connected_ws_clients() > 0 {
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+                    loop {
+                        match tokio::time::timeout_at(deadline, ack_rx.recv()).await {
+                            Ok(Ok(ack))
+                                if ack.request_id == req_id && ack.command == "pickup_item" =>
+                            {
+                                if ack.success {
+                                    return ActionStepResult::Ok {
+                                        outcome: None,
+                                        referred_npc: None,
+                                        detail: format!(
+                                            "picked_up:{item_ref_id}({item_name}):{}",
+                                            ack.detail
+                                        ),
+                                    };
+                                } else {
+                                    return ActionStepResult::Failed {
+                                        reason: format!(
+                                            "pickup_item_failed:{item_ref_id}:{}",
+                                            ack.detail
+                                        ),
+                                    };
+                                }
+                            }
+                            Ok(Ok(_)) => continue,
+                            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                                continue;
+                            }
+                            Ok(Err(_)) | Err(_) => {
+                                return ActionStepResult::Failed {
+                                    reason: format!("pickup_item_timeout:{item_ref_id}"),
+                                };
+                            }
+                        }
+                    }
+                }
+                ActionStepResult::Ok {
+                    outcome: None,
+                    referred_npc: None,
+                    detail: format!("dispatched pickup_item({item_ref_id})"),
                 }
             }
             ActionKind::WaitSeconds { seconds } => {
@@ -9112,6 +10105,7 @@ mod tests {
             heard_signals: vec![],
             nearby_living_npcs: vec![],
             nearby_dead_npcs: vec![],
+            nearby_items: vec![],
             updated_game_time: 1.0,
             updated_wall_ms: 0,
         };
@@ -9335,6 +10329,7 @@ mod tests {
             heard_signals: vec![],
             nearby_living_npcs: vec![],
             nearby_dead_npcs: vec![],
+            nearby_items: vec![],
             updated_game_time: 12.0,
             updated_wall_ms: 0,
         };
@@ -9666,6 +10661,7 @@ mod tests {
             heard_signals: vec![],
             nearby_living_npcs: vec![],
             nearby_dead_npcs: vec![],
+            nearby_items: vec![],
             updated_game_time: 1.5,
             updated_wall_ms: 0,
         };
@@ -9820,6 +10816,7 @@ mod tests {
                 },
                 nearby_living_npcs: vec![],
                 nearby_dead_npcs: vec![],
+                nearby_items: vec![],
                 updated_game_time: 10.5,
                 updated_wall_ms: 0,
             });
@@ -9941,6 +10938,7 @@ mod tests {
                     heard_signals: vec![],
                     nearby_living_npcs: vec![],
                     nearby_dead_npcs: vec![],
+                    nearby_items: vec![],
                     updated_game_time: t,
                     updated_wall_ms: 0,
                 })
@@ -10171,6 +11169,7 @@ mod tests {
                         seen_entities: vec![],
                         heard_signals: vec![],
                         nearby_dead_npcs: vec![],
+                        nearby_items: vec![],
                         nearby_living_npcs: vec![],
                         updated_game_time: 12.0,
                         updated_wall_ms: 0,
@@ -10196,6 +11195,7 @@ mod tests {
                         seen_entities: vec![],
                         heard_signals: vec![],
                         nearby_dead_npcs: vec![],
+                        nearby_items: vec![],
                         nearby_living_npcs: vec![],
                         updated_game_time: 12.0,
                         updated_wall_ms: 0,
@@ -10340,10 +11340,10 @@ mod tests {
     async fn m14_1_five_npc_pool_rebinds_on_teleport_and_banter_uses_kg_relationships() {
         let runtime = build_runtime();
 
-        // 1. Verify M14-1 defaults: 5-NPC active spawn-zone pool, 60s banter cadence.
+        // 1. Verify lively banter defaults: 5-NPC active spawn-zone pool, 20s banter cadence.
         let cfg = runtime.ai_life_status().config;
         assert_eq!(cfg.economy_circle_max_npcs, 5);
-        assert_eq!(cfg.banter_cooldown_secs, 60);
+        assert_eq!(cfg.banter_cooldown_secs, 20);
 
         // 2. Arm on SessionLoad.
         runtime
@@ -10376,6 +11376,7 @@ mod tests {
             seen_entities: vec![],
             heard_signals: vec![],
             nearby_dead_npcs: vec![],
+            nearby_items: vec![],
             nearby_living_npcs: vec![],
             updated_game_time: gt,
             updated_wall_ms: 0,
@@ -11166,6 +12167,7 @@ mod tests {
             seen_entities: vec![],
             heard_signals: vec![],
             nearby_dead_npcs: vec![],
+            nearby_items: vec![],
             nearby_living_npcs: vec![],
             updated_game_time: t,
             updated_wall_ms: 0,
@@ -12575,6 +13577,7 @@ mod tests {
                 heard_signals: vec![],
                 nearby_living_npcs: vec![],
                 nearby_dead_npcs: vec![],
+                nearby_items: vec![],
                 updated_game_time: 10.0,
                 updated_wall_ms: 0,
             }
@@ -12626,12 +13629,12 @@ mod tests {
         assert!(!gerdur.backstory.is_empty() && !gerdur.motivations.is_empty() && !gerdur.social_links.is_empty());
         assert!(!faendal.backstory.is_empty() && !faendal.motivations.is_empty() && !faendal.social_links.is_empty());
 
-        // 4. Empty-gossip/empty-event banter must be SUPPRESSED (zero filler small talk).
+        // 4. Even without a local rumor/event, Small-Talk protocol allows lively everyday banter.
         let tick_empty = runtime.run_ai_life_tick(true).await.unwrap();
         assert!(tick_empty.ran);
         assert!(
-            tick_empty.banter_pair.is_none(),
-            "Banter must be suppressed when neither NPC has a local rumor, event, or personal hook"
+            tick_empty.banter_pair.is_some(),
+            "Banter should fire via Small-Talk protocol even without a local rumor"
         );
 
         // 5. Once a concrete local Riverwood event is recorded, grounded banter FIRES.
@@ -12663,8 +13666,8 @@ mod tests {
         assert!(tick_grounded.ran);
         assert_eq!(
             tick_grounded.banter_pair,
-            Some(("0x0001347C".into(), "0x00013480".into())),
-            "Grounded banter must fire once a concrete local event hook exists"
+            Some(("0x0001347C".into(), "0x00035533".into())),
+            "Grounded banter must fire and rotate away from the previous banter pair"
         );
     }
 
@@ -12754,6 +13757,7 @@ mod tests {
                     heard_signals: vec![],
                     nearby_living_npcs: vec![],
                     nearby_dead_npcs: vec![],
+                    nearby_items: vec![],
                     updated_game_time: 12.0,
                     updated_wall_ms: 0,
                 }],
@@ -13390,6 +14394,7 @@ mod tests {
                 clone_reference_path: None,
             }),
             duration_ms: 1850,
+            listener_npc_id: None,
         };
         let speak_json = serde_json::to_string(&speak_cmd).unwrap();
         assert!(speak_json.contains("\"type\":\"npc_speak\""));
@@ -13809,6 +14814,7 @@ mod tests {
             heard_signals: vec![],
             nearby_living_npcs: vec![],
             nearby_dead_npcs: vec![],
+            nearby_items: vec![],
             updated_game_time: 14.0,
             updated_wall_ms: 0,
         };
@@ -14122,6 +15128,636 @@ mod tests {
                 .output();
         }
     }
+
+    #[tokio::test]
+    async fn m54_3_approach_object_ack_gate_then_pickup_item_e2e() {
+        let runtime = build_runtime();
+        runtime
+            .process_game_event(GameEvent::SessionLoad {
+                commit_id: "root".into(),
+                save_name: "m54_3_test".into(),
+                player_name: Some("James".into()),
+            })
+            .await
+            .unwrap();
+
+        let mut cmd_rx = runtime.subscribe_outbound_commands();
+        runtime.connected_clients.fetch_add(1, Ordering::SeqCst);
+
+        // 1. Happy path: ApproachObject -> wait CommandAck -> PickupItem -> CommandAck
+        let plan = domain::parse_action_graph_plan(
+            "0x00013BA1",
+            &serde_json::json!({
+                "goal": "Walk to dropped Iron Dagger and pick it up",
+                "steps": [
+                    {
+                        "id": "walk_obj",
+                        "kind": "approach_object",
+                        "item_ref_id": "0xFF001234",
+                        "item_name": "Iron Dagger",
+                        "pace": "walk"
+                    },
+                    {
+                        "id": "grab_obj",
+                        "kind": "pickup_item",
+                        "item_ref_id": "0xFF001234",
+                        "item_name": "Iron Dagger"
+                    }
+                ]
+            }),
+            0,
+        )
+        .unwrap();
+
+        let rt_clone = runtime.clone();
+        let exec_task = tokio::spawn(async move {
+            rt_clone.execute_action_pipeline(plan, "whiterun").await
+        });
+
+        let approach_req_id = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Ok(env) = cmd_rx.recv().await
+                    && let GameCommand::ApproachObject {
+                        request_id,
+                        item_ref_id,
+                        pace,
+                        ..
+                    } = env.body
+                {
+                    assert_eq!(item_ref_id, "0xFF001234");
+                    assert_eq!(pace, "walk");
+                    return request_id;
+                }
+            }
+        })
+        .await
+        .expect("ApproachObject command must be dispatched first");
+
+        // Strictly zero premature PickupItem while NPC is still walking!
+        let premature = tokio::time::timeout(std::time::Duration::from_millis(150), cmd_rx.recv()).await;
+        assert!(
+            premature.is_err(),
+            "PickupItem must NOT be dispatched before ApproachObject CommandAck arrives!"
+        );
+
+        // Simulate SKSE arrival CommandAck
+        runtime
+            .process_game_event(GameEvent::CommandAck {
+                request_id: approach_req_id,
+                command: "approach_object".into(),
+                success: true,
+                detail: "Gerda reached Iron Dagger".into(),
+                data: serde_json::json!({ "distance_m": 1.1 }),
+            })
+            .await
+            .unwrap();
+
+        // PickupItem must arrive immediately after arrival
+        let pickup_req_id = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Ok(env) = cmd_rx.recv().await
+                    && let GameCommand::PickupItem {
+                        request_id,
+                        item_ref_id,
+                        item_name,
+                        ..
+                    } = env.body
+                {
+                    assert_eq!(item_ref_id, "0xFF001234");
+                    assert_eq!(item_name, "Iron Dagger");
+                    return request_id;
+                }
+            }
+        })
+        .await
+        .expect("PickupItem must be dispatched immediately after ApproachObject CommandAck");
+
+        runtime
+            .process_game_event(GameEvent::CommandAck {
+                request_id: pickup_req_id,
+                command: "pickup_item".into(),
+                success: true,
+                detail: "Gerda picked up Iron Dagger".into(),
+                data: serde_json::json!({ "distance_m": 1.1 }),
+            })
+            .await
+            .unwrap();
+
+        let rec = exec_task.await.unwrap().unwrap();
+        assert_eq!(rec.status, domain::ActionPlanStatus::Completed);
+        assert_eq!(rec.executed_nodes.len(), 2);
+        assert!(rec.executed_nodes[0].ok);
+        assert!(rec.executed_nodes[1].ok);
+
+        // 2. Telekinetic rejection path: PickupItem returns ok=false ("too_far") -> routes to on_fail
+        let plan_too_far = domain::parse_action_graph_plan(
+            "0x00013BA1",
+            &serde_json::json!({
+                "goal": "Try telekinetic pickup",
+                "steps": [
+                    {
+                        "id": "grab_far",
+                        "kind": "pickup_item",
+                        "item_ref_id": "0xFF009999",
+                        "item_name": "Far Sword",
+                        "on_fail": "fallback_wait"
+                    },
+                    {
+                        "id": "fallback_wait",
+                        "kind": "wait_seconds",
+                        "seconds": 1
+                    }
+                ]
+            }),
+            0,
+        )
+        .unwrap();
+        let rt_far = runtime.clone();
+        let far_task = tokio::spawn(async move {
+            rt_far.execute_action_pipeline(plan_too_far, "whiterun").await
+        });
+        let far_req_id = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Ok(env) = cmd_rx.recv().await
+                    && let GameCommand::PickupItem { request_id, .. } = env.body
+                {
+                    return request_id;
+                }
+            }
+        })
+        .await
+        .expect("PickupItem dispatched");
+        runtime
+            .process_game_event(GameEvent::CommandAck {
+                request_id: far_req_id,
+                command: "pickup_item".into(),
+                success: false,
+                detail: "too_far".into(),
+                data: serde_json::json!({ "distance_m": 8.4 }),
+            })
+            .await
+            .unwrap();
+        let rec_far = far_task.await.unwrap().unwrap();
+        assert_eq!(rec_far.status, domain::ActionPlanStatus::Completed);
+        assert_eq!(rec_far.executed_nodes.len(), 2);
+        assert!(!rec_far.executed_nodes[0].ok);
+        assert_eq!(rec_far.executed_nodes[1].node_id, "fallback_wait");
+    }
+
+    #[tokio::test]
+    async fn m54_4_npc_authored_quests_role_and_trust_gating_e2e() {
+        let runtime = build_runtime();
+        let head = runtime.ensure_head(10.0).await.unwrap();
+
+        // Seed Jarl Balgruuf (RulerOrCommander, trust 5.0 initially) & Adrianne (MerchantOrArtisan, trust 5.0)
+        let jarl = domain::NpcProfile {
+            id: "0x0001A677".into(),
+            name: "Jarl Balgruuf".into(),
+            race: "Nord".into(),
+            gender: "Male".into(),
+            current_location: "whiterun".into(),
+            factions: vec!["whiterun_court".into()],
+            traits: vec!["jarl".into(), "ruler".into()],
+            base_lore: "Jarl of Whiterun.".into(),
+            player_relationship: 5.0,
+            capabilities: vec![],
+            voice_profile: None,
+            backstory: String::new(),
+            motivations: vec![],
+            values_and_taboos: vec![],
+            speech_style: String::new(),
+            social_links: vec![],
+            knowledge_boundaries: vec![],
+            quest_archetypes: vec![],
+            is_dead: false,
+            birthsign: None,
+            mood_score: 50,
+        };
+        let smith = domain::NpcProfile {
+            id: "0x0001A67C".into(),
+            name: "Adrianne Avenicci".into(),
+            race: "Imperial".into(),
+            gender: "Female".into(),
+            current_location: "whiterun".into(),
+            factions: vec!["merchants".into()],
+            traits: vec!["blacksmith".into(), "artisan".into()],
+            base_lore: "Master blacksmith of Warmaiden's.".into(),
+            player_relationship: 5.0,
+            capabilities: vec![],
+            voice_profile: None,
+            backstory: String::new(),
+            motivations: vec![],
+            values_and_taboos: vec![],
+            speech_style: String::new(),
+            social_links: vec![],
+            knowledge_boundaries: vec![],
+            quest_archetypes: vec![],
+            is_dead: false,
+            birthsign: None,
+            mood_score: 50,
+        };
+        let c1 = runtime
+            .kg
+            .append_commit(
+                &head,
+                10.0,
+                "seed jarl & smith".into(),
+                None,
+                vec![
+                    domain::GraphDelta::UpsertNpc(jarl),
+                    domain::GraphDelta::UpsertNpc(smith),
+                ],
+            )
+            .await
+            .unwrap();
+        runtime.kg.checkout(&c1).await.unwrap();
+
+        let mut cmd_rx = runtime.subscribe_outbound_commands();
+
+        // 1. Jarl attempting supply_or_debt_errand -> RoleMismatch
+        let r1 = runtime
+            .handle_offer_dynamic_quest(
+                "0x0001A677",
+                &serde_json::json!({
+                    "template_id": "supply_or_debt_errand",
+                    "title": "Collect Petty Debt",
+                    "objective_summary": "Collect 30 gold from a shopkeeper."
+                }),
+            )
+            .await;
+        assert!(matches!(
+            r1,
+            Err(domain::QuestOfferRejection::RoleMismatch { .. })
+        ));
+
+        // 2. Jarl with trust 5.0 < 20.0 attempting diplomatic_envoy -> TrustTooLow
+        let r2 = runtime
+            .handle_offer_dynamic_quest(
+                "0x0001A677",
+                &serde_json::json!({
+                    "template_id": "diplomatic_envoy",
+                    "title": "Diplomatic Writ to Solitude",
+                    "objective_summary": "Carry my sealed terms to the western court."
+                }),
+            )
+            .await;
+        assert!(matches!(
+            r2,
+            Err(domain::QuestOfferRejection::TrustTooLow { .. })
+        ));
+
+        // 3. Raise Jarl's relationship in KG to 35.0 -> diplomatic_envoy succeeds & pushes BindNativeQuestSlot!
+        let c2 = runtime
+            .kg
+            .append_commit(
+                &c1,
+                10.5,
+                "jarl trusts James".into(),
+                None,
+                vec![domain::GraphDelta::UpdateRelationship(
+                    domain::RelationshipDelta {
+                        npc_id: "0x0001A677".into(),
+                        delta: 30.0,
+                        add_trait: None,
+                        reason: "Proved loyalty to Whiterun".into(),
+                    },
+                )],
+            )
+            .await
+            .unwrap();
+        runtime.kg.checkout(&c2).await.unwrap();
+
+        let r3 = runtime
+            .handle_offer_dynamic_quest(
+                "0x0001A677",
+                &serde_json::json!({
+                    "template_id": "diplomatic_envoy",
+                    "title": "Diplomatic Writ to Solitude",
+                    "objective_summary": "Carry my sealed terms to the western court.",
+                    "reward_gold": 400
+                }),
+            )
+            .await
+            .expect("Jarl with trust 35.0 must materialize diplomatic_envoy");
+        assert_eq!(r3.template_id, "diplomatic_envoy");
+        assert_eq!(r3.reward_gold, 400);
+
+        let mut saw_jarl_native_bind = false;
+        while let Ok(env) = cmd_rx.try_recv() {
+            if let GameCommand::BindNativeQuestSlot { title, .. } = env.body
+                && title == "Diplomatic Writ to Solitude"
+            {
+                saw_jarl_native_bind = true;
+            }
+        }
+        assert!(
+            saw_jarl_native_bind,
+            "Jarl diplomatic_envoy must emit BindNativeQuestSlot"
+        );
+
+        // 4. Blacksmith with trust 5.0 >= 0.0 offering recover_stolen_item -> succeeds & emits BindNativeQuestSlot!
+        let r4 = runtime
+            .handle_offer_dynamic_quest(
+                "0x0001A67C",
+                &serde_json::json!({
+                    "template_id": "recover_stolen_item",
+                    "title": "Recover Stolen Tempered Blade",
+                    "objective_summary": "Bandits stole my finest blade from the rack.",
+                    "target_name": "Tempered Steel Blade",
+                    "reward_gold": 150
+                }),
+            )
+            .await
+            .expect("Blacksmith with trust 5.0 must materialize recover_stolen_item");
+        assert_eq!(r4.template_id, "recover_stolen_item");
+        assert_eq!(r4.spawned_item_name, "Tempered Steel Blade");
+
+        let mut saw_smith_native_bind = false;
+        while let Ok(env) = cmd_rx.try_recv() {
+            if let GameCommand::BindNativeQuestSlot { title, .. } = env.body
+                && title == "Recover Stolen Tempered Blade"
+            {
+                saw_smith_native_bind = true;
+            }
+        }
+        assert!(
+            saw_smith_native_bind,
+            "Blacksmith recover_stolen_item must emit BindNativeQuestSlot"
+        );
+
+        if let Ok(cb_url) = std::env::var("MULTITOOL_CALLBACK_URL")
+            && !cb_url.trim().is_empty()
+        {
+            let payload = serde_json::json!({
+                "uuid": uuid::Uuid::new_v4().to_string(),
+                "type": "notification",
+                "label": "quest:m54_4_npc_authored_quests_verified",
+                "text": "M54-4 verified: Jarl supply_or_debt_errand -> RoleMismatch, Jarl trust 5 -> TrustTooLow, Jarl trust 35 -> diplomatic_envoy + BindNativeQuestSlot, Blacksmith trust 5 -> recover_stolen_item + BindNativeQuestSlot."
+            });
+            let _ = std::process::Command::new("curl")
+                .args([
+                    "-sS",
+                    "-X",
+                    "POST",
+                    "-H",
+                    "Content-Type: application/json",
+                    "-d",
+                    &payload.to_string(),
+                    cb_url.trim(),
+                ])
+                .output();
+        }
+    }
+
+    #[tokio::test]
+    async fn m58_2_seeded_honeypot_rumor_propagation_and_negotiable_antagonist_bite_e2e() {
+        // Capture emitted debug callbacks in sequence (and post to MULTITOOL_CALLBACK_URL when set)
+        let cb_log = Arc::new(Mutex::new(Vec::<String>::new()));
+        struct RecordingCb(Arc<Mutex<Vec<String>>>);
+        #[async_trait::async_trait]
+        impl domain::DebugCallbackPort for RecordingCb {
+            async fn emit(&self, event_name: &str, payload: serde_json::Value) {
+                self.0.lock().unwrap().push(event_name.to_string());
+                if let Ok(cb_url) = std::env::var("MULTITOOL_CALLBACK_URL")
+                    && !cb_url.trim().is_empty()
+                    && matches!(
+                        event_name,
+                        "rumor:seeded"
+                            | "rumor:propagated"
+                            | "rumor:director_bite_triggered"
+                            | "quest:deferred_until_letter_read"
+                    )
+                {
+                    let body = serde_json::json!({
+                        "uuid": uuid::Uuid::new_v4().to_string(),
+                        "type": "notification",
+                        "label": event_name,
+                        "text": payload.to_string(),
+                    });
+                    let _ = std::process::Command::new("curl")
+                        .args([
+                            "-sS",
+                            "-X",
+                            "POST",
+                            "-H",
+                            "Content-Type: application/json",
+                            "-d",
+                            &body.to_string(),
+                            cb_url.trim(),
+                        ])
+                        .output();
+                }
+            }
+        }
+        let rec_cb: Arc<dyn domain::DebugCallbackPort> = Arc::new(RecordingCb(cb_log.clone()));
+        let wp = Arc::new(load_world_pack());
+        let kg = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone())
+                .with_debug_callback(rec_cb.clone()),
+        );
+        let mcp = Arc::new(PortableWorldMcpAdapter::new(wp.supported_tools.clone()));
+        let orchestrator = Arc::new(
+            AgentOrchestrator::new(
+                wp.clone(),
+                kg.clone(),
+                Arc::new(domain::DailyHopPropagator),
+                Arc::new(MockLlmAdapter),
+                Arc::new(ProfileStubTtsAdapter),
+                mcp,
+            )
+            .with_debug_callback(rec_cb.clone()),
+        );
+        let runtime = Arc::new(SidecarRuntime::new(wp, kg, orchestrator, rec_cb));
+        let mut cmd_rx = runtime.subscribe_outbound_commands();
+
+        // Day 0 baseline at t=0.0h
+        let _ = runtime.run_daily_rumor_cron_if_needed(0.0).await.unwrap();
+
+        // 1. Jarl Balgruuf plants the Necromancer Staff honeypot rumor in Whiterun
+        let seeded = runtime
+            .handle_seed_rumor(
+                "0x0001A677",
+                "whiterun",
+                &serde_json::json!({
+                    "topic": "Necromancer Staff in Whiterun",
+                    "summary": "A rogue in Whiterun stumbled onto an ancient Necromancer Staff and is quietly seeking a buyer.",
+                    "rumor_kind": "bait",
+                    "target_archetype": "necromancer",
+                    "rendezvous_location": "riverwood"
+                }),
+            )
+            .await
+            .expect("handle_seed_rumor must succeed");
+        assert!(seeded.is_bait);
+        assert_eq!(seeded.origin_location, "whiterun");
+        assert_eq!(seeded.target_archetype.as_deref(), Some("necromancer"));
+
+        // INV-1 check: distant Riverwood NPC (Alvor / 0x00013482) does NOT know yet at t=0
+        let alvor_before = runtime
+            .kg
+            .query_for_npc(&seeded.commit_id, &"0x00013482".to_string(), 0.0)
+            .await
+            .unwrap();
+        assert!(
+            !alvor_before.nodes.iter().any(|n| n.id == seeded.rumor_id),
+            "INV-1 violation: distant Riverwood NPC must NOT know seeded rumor before road propagation"
+        );
+
+        // 2. Day 1 (t=24.0h): 1 hop out of Whiterun -> propagates
+        let _ = runtime.run_daily_rumor_cron_if_needed(24.0).await.unwrap();
+
+        // 3. Day 2 (t=48.0h): 2 hops across Skyrim -> triggers negotiable antagonist bite!
+        let _ = runtime.run_daily_rumor_cron_if_needed(48.0).await.unwrap();
+
+        // Verify planned callback sequence: rumor:seeded -> rumor:propagated -> rumor:director_bite_triggered -> quest:deferred_until_letter_read
+        let events = cb_log.lock().unwrap().clone();
+        let idx_seeded = events
+            .iter()
+            .position(|e| e == "rumor:seeded")
+            .expect("rumor:seeded must fire");
+        let idx_prop = events
+            .iter()
+            .position(|e| e == "rumor:propagated")
+            .expect("rumor:propagated must fire");
+        let idx_bite = events
+            .iter()
+            .position(|e| e == "rumor:director_bite_triggered")
+            .expect("rumor:director_bite_triggered must fire");
+        let idx_deferred = events
+            .iter()
+            .position(|e| e == "quest:deferred_until_letter_read")
+            .expect("quest:deferred_until_letter_read must fire");
+        assert!(
+            idx_seeded < idx_prop && idx_prop < idx_bite && idx_bite < idx_deferred,
+            "Expected strict callback order seeded < propagated < director_bite < deferred_quest, got: {:?}",
+            events
+        );
+
+        // Verify WICourier trap letter was pushed AND ZERO premature BindNativeQuestSlot before BookOpened (M38-3!)
+        let mut courier_quest_id: Option<String> = None;
+        let mut courier_title: Option<String> = None;
+        let mut saw_premature_bind = false;
+        while let Ok(env) = cmd_rx.try_recv() {
+            match env.body {
+                GameCommand::SpawnCourierNote {
+                    quest_id,
+                    title,
+                    body,
+                    ..
+                } => {
+                    assert!(
+                        body.contains("Necromancer Staff") || title.contains("Necromancer Staff"),
+                        "Courier letter must reference the seeded bait topic"
+                    );
+                    courier_quest_id = Some(quest_id);
+                    courier_title = Some(title);
+                }
+                GameCommand::BindNativeQuestSlot { .. } => {
+                    saw_premature_bind = true;
+                }
+                _ => {}
+            }
+        }
+        let courier_quest_id = courier_quest_id.expect("WICourier trap letter must be dispatched");
+        let courier_title = courier_title.expect("WICourier title must be present");
+        assert!(
+            !saw_premature_bind,
+            "M38-3 violation: BindNativeQuestSlot must NEVER fire before BookOpened!"
+        );
+
+        // Verify non-hostile negotiable necromancer is queued in PendingScenarioQueue["riverwood"] (#1017)
+        let queued = runtime.pending_scenarios.drain_for_location("riverwood");
+        assert_eq!(
+            queued.len(),
+            1,
+            "Expected 1 queued antagonist spawn at riverwood"
+        );
+        match &queued[0].directive {
+            consequence_engine::GameDirective::SpawnActors {
+                archetype_id,
+                hostile_to_player,
+                custom_name,
+                ..
+            } => {
+                assert_eq!(archetype_id, "necromancer");
+                assert!(
+                    !*hostile_to_player,
+                    "M58 refinement (#1017): lured antagonist must spawn NON-HOSTILE for live negotiation/double-cross"
+                );
+                assert!(custom_name.is_some());
+            }
+            other => panic!("Expected SpawnActors directive, got {:?}", other),
+        }
+
+        // Verify living antagonist NPC profile is registered in KG with spread_word capability (#1017)
+        let head_now = runtime.ensure_head(48.0).await.unwrap();
+        let full_now = runtime.kg.query_full(&head_now).await.unwrap();
+        let rumor_node = full_now
+            .nodes
+            .iter()
+            .find(|n| n.id == seeded.rumor_id)
+            .expect("Seeded rumor node must exist");
+        let antagonist_id = rumor_node
+            .metadata
+            .get("antagonist_npc_id")
+            .and_then(|v| v.as_str())
+            .expect("antagonist_npc_id must be recorded on rumor node");
+        let antagonist_npc = runtime
+            .kg
+            .get_npc(&head_now, &antagonist_id.to_string())
+            .await
+            .unwrap()
+            .expect("Living antagonist NPC profile must be registered in KG");
+        assert!(
+            antagonist_npc
+                .capabilities
+                .contains(&domain::TOOL_SPREAD_WORD.to_string()),
+            "Lured antagonist must have spread_word capability for counter-rumors on double-cross"
+        );
+
+        // Verify idempotency: re-evaluating bites fires ZERO duplicate bites
+        let second_pass = runtime
+            .evaluate_seeded_rumor_bites(&head_now, 72.0)
+            .await
+            .unwrap();
+        assert!(
+            second_pass.is_empty(),
+            "evaluate_seeded_rumor_bites must be strictly idempotent"
+        );
+
+        // Verify BookOpened on the courier letter now binds the native quest slot (M38-3)
+        let book_cmds = runtime
+            .process_game_event(GameEvent::BookOpened {
+                form_id: "0x000AA001".into(),
+                title: courier_title,
+                is_custom_courier_note: true,
+                game_time_hours: 49.0,
+            })
+            .await
+            .unwrap();
+        let mut saw_bound_on_read = book_cmds.iter().any(|cmd| {
+            matches!(
+                cmd,
+                GameCommand::BindNativeQuestSlot { quest_id, title, .. }
+                if quest_id == &courier_quest_id || title.contains("Necromancer Staff")
+            )
+        });
+        while let Ok(env) = cmd_rx.try_recv() {
+            if let GameCommand::BindNativeQuestSlot {
+                quest_id, title, ..
+            } = env.body
+                && (quest_id == courier_quest_id || title.contains("Necromancer Staff"))
+            {
+                saw_bound_on_read = true;
+            }
+        }
+        assert!(
+            saw_bound_on_read,
+            "Reading the WICourier trap letter (BookOpened) must bind the deferred native quest slot!"
+        );
+    }
 }
 
 /// Normalizes a courier letter title by stripping chronological part suffixes
@@ -14147,4 +15783,61 @@ fn normalize_courier_arc_title(raw: &str) -> (String, String) {
     }
     let key = s.to_lowercase();
     (s, key)
+}
+
+/// Localizes `world-sim` HUD headlines into natural Russian when `SKYRIM_AI_LANGUAGE=ru`
+/// so zero English template phrases leak into the Skyrim HUD (`journal#978`).
+fn localize_world_sim_hud_ru(out: &world_sim::WorldSimOutput, loc: &str) -> String {
+    let a = out.primary_npc_name.as_deref().unwrap_or("местный житель");
+    let b = out.secondary_npc_name.as_deref().unwrap_or("местный житель");
+    match out.event.event_kind.as_str() {
+        "npc_quarrel" => format!("{a} и {b} крупно поссорились ({loc})"),
+        "npc_alliance" => format!("{a} и {b} заключили союз ({loc})"),
+        "robbery" => format!("{a} стал жертвой ограбления ({loc}); {b} видел беглеца"),
+        "treasury_heist" => format!("Воры обчистили сундук {a} ({loc})"),
+        "mysterious_murder" => format!("Слух об убийстве ({loc}): {a} подозревает {b}"),
+        "dark_resurrection" => format!("{a} сообщает о тёмном ритуале воскрешения близ {loc}"),
+        "forbidden_necromancy" => format!("{a} пойман за изучением запретной некромантии ({loc})"),
+        "arcane_breakthrough" => format!("{a} освоил редкое заклинание ({loc})"),
+        "legendary_forging" => format!("{a} выковал легендарный клинок ({loc})"),
+        "alchemy_mastery" => format!("{a} сварил редкий эликсир ({loc})"),
+        "local_uprising" => format!("В {loc} вспыхнули волнения!"),
+        "tavern_brawl" => format!("{a} и {b} устроили драку в таверне ({loc})"),
+        "honor_duel" => format!("{a} вызвал {b} на поединок чести ({loc})"),
+        "dragon_sighting" => format!("Над {loc} заметили дракона!"),
+        "caravan_ambush" => format!("Бандиты напали на караван близ {loc} ({a} спасся)"),
+        "midnight_pact" => format!("{a} и {b} заключили тайный сговор ночью ({loc})"),
+        "lost_livestock" => format!("У {a} пропал скот у окраин {loc}"),
+        "harvest_surplus" => format!("Богатый урожай принёс достаток в {loc}"),
+        "khajiit_caravan_arrival" => format!("Караван каджитов разбил лагерь у стен {loc}"),
+        "civil_war_skirmish" => format!("Стычка Гражданской войны вспыхнула близ {loc}"),
+        "guild_wage_dispute" => format!("Спор о плате и пошлинах всколыхнул {loc}"),
+        "dwemer_tremor" => format!("{a} сообщил о подземных толчках двемерских руин близ {loc}"),
+        "night_beast_sighting" => format!("{a} предупреждает о ночных зверях близ {loc}"),
+        "settlement_unrest" => format!("В {loc} растёт недовольство: {a} и {b} требуют усилить стражу"),
+        "timber_tariff_dispute" => format!("Спор о пошлинах на лес задержал обозы в {loc}"),
+        "ore_vein_strike" => format!("Найдена богатая жила руды близ {loc}"),
+        "waking_nightmares" => format!("Жителей {loc} мучают ночные кошмары"),
+        _ => {
+            // Fallback for any dynamic/procedural event_kind: localize common English verbs cleanly
+            let s = &out.hud_summary;
+            if s.contains("Timber tariff") {
+                format!("Спор о пошлинах на лес задержал обозы ({loc})")
+            } else if s.contains("Rich ore vein") {
+                format!("Найдена богатая жила руды ({loc})")
+            } else if s.contains("Waking nightmares") {
+                format!("Жителей мучают ночные кошмары ({loc})")
+            } else if s.contains("Rowdy tavern brawl") {
+                format!("В таверне вспыхнула шумная драка ({loc})")
+            } else if s.contains("Khajiit caravan") {
+                format!("Караван каджитов торгует у стен ({loc})")
+            } else if s.contains("Bandits ambushed") {
+                format!("Бандиты напали на караван близ {loc}")
+            } else if s.contains("dragon was sighted") {
+                format!("Над {loc} заметили дракона!")
+            } else {
+                format!("Событие в {loc}: {a}")
+            }
+        }
+    }
 }

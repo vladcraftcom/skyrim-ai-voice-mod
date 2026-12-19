@@ -76,16 +76,158 @@ impl Default for PromptTemplateEngine {
     }
 }
 
+/// Strips internal disambiguation hex suffixes (e.g. `"Whiterun Guard #707B"` -> `"Whiterun Guard"`,
+/// `"Солдат #E1"` -> `"Солдат"`) and `(0x...)` FormID tags so NPCs never read debug IDs aloud.
+pub fn spoken_npc_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    // Strip trailing ` #HEX` (2..=8 hex digits)
+    let without_hash = if let Some(idx) = trimmed.rfind('#') {
+        let after = &trimmed[idx + 1..];
+        let hex_only = !after.is_empty()
+            && after.len() <= 8
+            && after.chars().all(|c| c.is_ascii_hexdigit());
+        if hex_only {
+            trimmed[..idx].trim_end_matches(|c: char| c.is_whitespace() || c == '-' || c == '—')
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    // Strip trailing `(0x...)` if present
+    let without_paren = if let Some(idx) = without_hash.rfind("(0x") {
+        if without_hash.ends_with(')') {
+            without_hash[..idx].trim_end()
+        } else {
+            without_hash
+        }
+    } else {
+        without_hash
+    };
+    without_paren.trim().to_string()
+}
+
+/// Strips accidental markdown stage directions (`*sighs*`, `*хмурится*`) AND leaked internal
+/// hex disambiguation identifiers (`#E1`, `#707B`, `0x0003707B`) from spoken NPC dialogue
+/// before TTS/display (journal#928, M54-1, live playtest fix).
+pub fn strip_stage_directions(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '*' {
+            // Look ahead for a matching closing '*' on the same line (bounded to avoid eating whole paragraphs on a stray '*').
+            let mut j = i + 1;
+            let mut found = None;
+            while j < chars.len() && j - i <= 120 {
+                if chars[j] == '\n' {
+                    break;
+                }
+                if chars[j] == '*' && j > i + 1 {
+                    found = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = found {
+                i = end + 1;
+                // Avoid double spaces when a stage direction was between two words.
+                if !out.ends_with(' ') && i < chars.len() && chars[i] != ' ' {
+                    out.push(' ');
+                }
+                continue;
+            }
+        }
+        // Strip leaked hex disambiguation tags like `#E1`, `#707B`, `#00F7`, `#FF001234`
+        if chars[i] == '#' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_ascii_hexdigit() && (j - i) <= 9 {
+                j += 1;
+            }
+            let hex_len = j - (i + 1);
+            let boundary_ok = j >= chars.len() || !chars[j].is_alphanumeric();
+            if (2..=8).contains(&hex_len) && boundary_ok {
+                i = j;
+                continue;
+            }
+        }
+        // Strip leaked `0x...` FormID tokens (e.g. `0x0003707B`)
+        if chars[i] == '0' && i + 2 < chars.len() && (chars[i + 1] == 'x' || chars[i + 1] == 'X') {
+            let mut j = i + 2;
+            while j < chars.len() && chars[j].is_ascii_hexdigit() && (j - (i + 2)) <= 10 {
+                j += 1;
+            }
+            let hex_len = j - (i + 2);
+            let boundary_ok = j >= chars.len() || !chars[j].is_alphanumeric();
+            if (4..=8).contains(&hex_len) && boundary_ok {
+                i = j;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    // Collapse redundant horizontal spaces while preserving single spaces.
+    let mut cleaned = String::with_capacity(out.len());
+    let mut prev_space = false;
+    for ch in out.trim().chars() {
+        if ch == ' ' || ch == '\t' {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else {
+            if matches!(ch, ',' | '.' | '!' | '?' | ';' | ':') && cleaned.ends_with(' ') {
+                cleaned.pop();
+            }
+            cleaned.push(ch);
+            prev_space = false;
+        }
+    }
+    let mut result = cleaned.trim().to_string();
+    // Strip theatrical script speaker prefixes that LLMs sometimes mimic in banter,
+    // e.g. `Ярл Балгруф: "Что тут происходит?"` or `Солдат: "Эй..."` -> raw spoken text.
+    if let Some(colon_idx) = result.find(':') {
+        let prefix = result[..colon_idx].trim();
+        let after = result[colon_idx + 1..].trim();
+        let looks_like_speaker = !prefix.is_empty()
+            && prefix.chars().count() <= 40
+            && !prefix.contains('.')
+            && !prefix.contains('!')
+            && !prefix.contains('?')
+            && !prefix.contains(',')
+            && !after.is_empty()
+            && (after.starts_with('"')
+                || after.starts_with('«')
+                || after.starts_with('\'')
+                || prefix.split_whitespace().count() <= 4);
+        if looks_like_speaker {
+            result = after.to_string();
+        }
+    }
+    // Strip wrapping quotation marks if the entire line was quoted.
+    if (result.starts_with('"') && result.ends_with('"') && result.len() >= 2)
+        || (result.starts_with('«') && result.ends_with('»') && result.chars().count() >= 2)
+    {
+        let mut chs = result.chars();
+        chs.next();
+        chs.next_back();
+        result = chs.as_str().trim().to_string();
+    }
+    result
+}
+
 /// Canonical anti-fourth-wall, anti-AI-slop, and natural-epistemic-reaction rules
-/// shared across all dialogue lanes (M50-2, journal#884, journal#885, journal#887, journal#890).
+/// shared across all dialogue lanes (M50-2, journal#884, journal#885, journal#887, journal#890, journal#938).
 pub const ANTI_FOURTH_WALL_AND_NATURAL_SPEECH_DIRECTIVE: &str = "\
 IMMERSION & HUMAN SPEECH RULES (STRICT):
-1. ZERO FOURTH-WALL / ZERO TOOL NARRATION: NEVER speak aloud about tool calls, function names, relationship score changes ('ухудшить отношения', 'увеличить недоверие', 'понизить репутацию', 'adjust_relationship'), memory writes, knowledge-graph checks, or game mechanics. Execute tools silently; spoken words must be 100% raw in-world speech.
+1. ZERO FOURTH-WALL / ZERO TOOL NARRATION: NEVER speak aloud about tool calls, function names, relationship score changes ('ухудшить отношения', 'увеличить недоверие', 'понизить репутацию', 'adjust_relationship'), memory writes, knowledge-graph checks, or game mechanics. Execute tools silently; spoken words must be 100% raw in-world speech. NEVER output markdown stage directions like *sighs* or *хмурится*.
 2. ZERO AI-SLOP PATTERNS: Never sound like a polite chatbot, therapist, HR clerk, or tour guide.
    - Do NOT end every reply with a mandatory follow-up question ('Считаешь, это разумно?', 'Что думаешь?', 'Что ты намерен предпринять дальше?'). Statements, scoffs, warnings, and reactions stand naturally on their own.
    - Ban corporate/therapist filler ('давай разберёмся по порядку', 'удостовериться в достоверности', 'как ты собираешься исправить своё отношение?', 'это тяжёлый вопрос', 'могу я чем-то помочь?').
    - Keep replies punchy, grounded, and human (1-3 spoken sentences unless truly telling a tale).
-3. NATURAL REACTION TO PLAYER NEWS: Your epistemic boundary only stops you from magically knowing unseen distant events on your own. When the player directly tells you surprising or personal news (e.g., 'the Jarl fired you'), NEVER robotically parrot 'это слухи, проверяй информацию' in a loop — react like a real person (shock, anger, worry, dry skepticism, or deciding to go check with the person involved).";
+3. NATURAL REACTION TO SURPRISING NEWS: Your epistemic boundary only stops you from magically knowing unseen distant events on your own. When {{protagonist_name}} directly tells you surprising or personal news (e.g., 'the Jarl fired you'), NEVER robotically parrot 'это слухи, проверяй информацию' in a loop — react like a real person (shock, anger, worry, dry skepticism, or deciding to go check with the person involved).
+4. ZERO META-UNIVERSE / ZERO 'PLAYER' WORD: This world is 100% real to you. NEVER call {{protagonist_name}} 'player', 'игрок', 'NPC', or refer to any game or metaverse — neither when speaking to them nor when talking about them to other characters. Always refer to them as {{protagonist_name}} or a natural in-world noun (traveler/stranger/путник/незнакомец).";
 
 /// Standard default Global template blocks matching our existing lore + strict ACL system prompt.
 pub fn default_global_blocks() -> Vec<PromptTemplateBlock> {
@@ -104,7 +246,7 @@ pub fn default_global_blocks() -> Vec<PromptTemplateBlock> {
             scope: PromptOverrideScope::Global,
             enabled: true,
             priority: 20,
-            template: "Relationship with player: {{relationship}}/100".into(),
+            template: "Relationship with {{protagonist_name}}: {{relationship}}/100".into(),
         },
         PromptTemplateBlock {
             id: "global_lore".into(),
@@ -136,7 +278,7 @@ pub fn default_global_blocks() -> Vec<PromptTemplateBlock> {
             scope: PromptOverrideScope::Global,
             enabled: true,
             priority: 50,
-            template: "Your known recent events & news (EPISTEMIC BOUNDARY — never claim you already witnessed distant-city events or secret crimes missing from this list; items marked [FACT] you witnessed directly, items marked [RUMOR] are hearsay. IMPORTANT: this boundary only prevents mind-reading unseen world news — when the player directly tells you new or shocking personal claims, react naturally like a human with emotion, skepticism, or curiosity instead of robotically dismissing them as 'unverified rumors'):\n{{known_facts}}".into(),
+            template: "Your known recent events & news (EPISTEMIC BOUNDARY — never claim you already witnessed distant-city events or secret crimes missing from this list; items marked [FACT] you witnessed directly, items marked [RUMOR] are hearsay. IMPORTANT: this boundary only prevents mind-reading unseen world news — when {{protagonist_name}} directly tells you new or shocking personal claims, react naturally like a human with emotion, skepticism, or curiosity instead of robotically dismissing them as 'unverified rumors'):\n{{known_facts}}".into(),
         },
         PromptTemplateBlock {
             id: "global_live_perception".into(),
@@ -194,6 +336,27 @@ impl PromptTemplateEngine {
         scene: &SceneContext,
         system_directives: &str,
         live_perception_summary: Option<&str>,
+    ) -> RenderedPrompt {
+        self.compose_with_protagonist(
+            npc,
+            knowledge,
+            scene,
+            system_directives,
+            live_perception_summary,
+            None,
+        )
+    }
+
+    /// Composes a `RenderedPrompt` using the protagonist's real in-world character name
+    /// (`protagonist_name`, falling back to `"this traveler"` — NEVER `"player"` or `"игрок"`).
+    pub fn compose_with_protagonist(
+        &self,
+        npc: &NpcProfile,
+        knowledge: &SubgraphView,
+        scene: &SceneContext,
+        system_directives: &str,
+        live_perception_summary: Option<&str>,
+        protagonist_name: Option<&str>,
     ) -> RenderedPrompt {
         let all = self.blocks.read().unwrap().clone();
 
@@ -320,7 +483,7 @@ impl PromptTemplateEngine {
         };
 
         let vars: [(&str, String); 13] = [
-            ("{{name}}", npc.name.clone()),
+            ("{{name}}", spoken_npc_name(&npc.name)),
             ("{{race}}", npc.race.clone()),
             ("{{gender}}", npc.gender.clone()),
             ("{{location}}", scene.location_id.clone()),
@@ -348,14 +511,22 @@ impl PromptTemplateEngine {
             text = text.replace("{{worldview}}", &worldview_text);
             text = text.replace("{{worldview_line}}", &worldview_line);
             text = text.replace("{{persona_block}}", &persona_block);
+            let quest_block =
+                crate::npc_quests::format_npc_quest_prompt_block(npc, npc.player_relationship);
             text = text.replace(
                 "{{immersion_rules}}",
                 &format!(
-                    "{}\n\n{}",
+                    "{}\n\n{}\n\n{}",
                     ANTI_FOURTH_WALL_AND_NATURAL_SPEECH_DIRECTIVE,
-                    crate::behavior_protocols::BEHAVIORAL_PIPELINE_PROTOCOL_DIRECTIVE
+                    crate::behavior_protocols::BEHAVIORAL_PIPELINE_PROTOCOL_DIRECTIVE,
+                    quest_block
                 ),
             );
+            let protagonist_display = protagonist_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("this traveler");
+            text = text.replace("{{protagonist_name}}", protagonist_display);
             let trimmed = text.trim().to_string();
             if !trimmed.is_empty() {
                 rendered_blocks.push(RenderedBlock {
@@ -763,5 +934,109 @@ mod tests {
         assert!(!rendered.full_text.contains("78%"), "raw mood percentage must NOT appear");
         assert!(rendered.full_text.contains("- [FACT] [event] A Lovely Letter"));
         assert!(rendered.full_text.contains("- [RUMOR] [event] Whiterun Jailbreak"));
+    }
+
+    #[test]
+    fn m54_1_zero_player_word_protagonist_name_and_stage_direction_stripper() {
+        let engine = PromptTemplateEngine::default();
+        let npc = NpcProfile {
+            id: "0x000C247E".into(),
+            name: "Gerda".into(),
+            race: "Nord".into(),
+            gender: "Female".into(),
+            current_location: "whiterun".into(),
+            factions: vec![],
+            traits: vec!["hardworking".into()],
+            base_lore: "Housekeeper in Dragonsreach.".into(),
+            player_relationship: 12.0,
+            capabilities: vec![],
+            voice_profile: None,
+            backstory: String::new(),
+            motivations: vec![],
+            values_and_taboos: vec![],
+            speech_style: "Direct and weary.".into(),
+            social_links: vec![],
+            knowledge_boundaries: vec![],
+            quest_archetypes: vec![],
+            is_dead: false,
+            birthsign: None,
+            mood_score: 50,
+        };
+        let knowledge = SubgraphView {
+            commit_id: "c1".into(),
+            viewed_as_npc: Some(npc.id.clone()),
+            npc_profile: Some(npc.clone()),
+            nodes: vec![],
+            edges: vec![],
+            grants: vec![],
+            reputation: None,
+        };
+        let scene = SceneContext {
+            location_id: "whiterun".into(),
+            weather: None,
+            game_time_hours: 10.0,
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec![],
+            nearby_items: vec![],
+        };
+
+        let rendered = engine.compose_with_protagonist(
+            &npc,
+            &knowledge,
+            &scene,
+            "Stay in character.",
+            None,
+            Some("James"),
+        );
+        assert!(
+            rendered.full_text.contains("Relationship with James: 12.0/100"),
+            "rendered prompt must use protagonist name 'James'"
+        );
+        assert!(
+            !rendered.full_text.contains("Relationship with player"),
+            "rendered prompt must NOT leak 'Relationship with player'"
+        );
+        assert!(
+            !rendered.full_text.contains("when the player"),
+            "rendered prompt must NOT leak 'when the player'"
+        );
+        assert!(
+            !rendered.full_text.contains("{{protagonist_name}}"),
+            "all {{protagonist_name}} placeholders must be resolved"
+        );
+
+        // Fallback when protagonist_name is None must still avoid 'player'
+        let fallback = engine.compose(&npc, &knowledge, &scene, "Stay in character.", None);
+        assert!(fallback.full_text.contains("Relationship with this traveler:"));
+
+        // Stage-direction stripper (journal#928, M54-1)
+        assert_eq!(
+            strip_stage_directions("*sighs heavily* Вот тебе и новости, *хмурится* Джеймс!"),
+            "Вот тебе и новости, Джеймс!"
+        );
+        assert_eq!(
+            strip_stage_directions("Никаких ремарок здесь нет."),
+            "Никаких ремарок здесь нет."
+        );
+        assert_eq!(
+            strip_stage_directions("*walks away* *shakes head* Хватит врать."),
+            "Хватит врать."
+        );
+        assert_eq!(spoken_npc_name("Whiterun Guard #707B"), "Whiterun Guard");
+        assert_eq!(spoken_npc_name("Солдат #E1"), "Солдат");
+        assert_eq!(spoken_npc_name("Jarl Balgruuf the Greater"), "Jarl Balgruuf the Greater");
+        assert_eq!(
+            strip_stage_directions("Эй, Солдат #E1, проверь ворота 0x0003707B!"),
+            "Эй, Солдат, проверь ворота!"
+        );
+        assert_eq!(
+            strip_stage_directions("Солдат #0E1D: \"Эй, я не собираюсь создавать проблемы.\""),
+            "Эй, я не собираюсь создавать проблемы."
+        );
+        assert_eq!(
+            strip_stage_directions("Ярл Балгруф: «Что здесь происходит?»"),
+            "Что здесь происходит?"
+        );
     }
 }

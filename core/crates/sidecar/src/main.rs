@@ -10,9 +10,9 @@ use adapter_transport_ws::{
     HarnessLlmBridge, LlmEndpointInfo, SidecarRuntime,
 };
 use adapter_tts::{
-    AndroidTtsBridge, CompositeTtsAdapter, DEFAULT_RVC_SERVER_URL, DEFAULT_XTTS_SERVER_URL,
-    LightweightCpuVoiceTtsAdapter, RvcModelManifest, RvcStreamingVoiceConverter,
-    VoiceReferenceManifest, XttsLocalCloneTtsAdapter,
+    AndroidTtsBridge, CompositeTtsAdapter, DEFAULT_OMNIVOICE_SERVER_URL, DEFAULT_RVC_SERVER_URL,
+    DEFAULT_XTTS_SERVER_URL, LightweightCpuVoiceTtsAdapter, OmniVoiceTtsAdapter, RvcModelManifest,
+    RvcStreamingVoiceConverter, VoiceReferenceManifest, XttsLocalCloneTtsAdapter,
 };
 use domain::{
     AgentOrchestrator, AuditingKgWrapper, AuditingLlmWrapper, DailyHopPropagator,
@@ -239,6 +239,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .to_ascii_lowercase();
     let tts_out_dir = std::env::temp_dir().join("skyrim_ai_tts");
     let tts_adapter: Arc<dyn domain::TTSPort> = match tts_engine.as_str() {
+        "local_omnivoice" | "omnivoice" => {
+            let omni_url = std::env::var("OMNIVOICE_URL")
+                .or_else(|_| std::env::var("OMNIVOICE_SERVER_URL"))
+                .unwrap_or_else(|_| DEFAULT_OMNIVOICE_SERVER_URL.to_string());
+            let fallback = Arc::new(
+                LightweightCpuVoiceTtsAdapter::new(tts_out_dir.clone())
+                    .with_debug_callback(debug_cb.clone()),
+            );
+            tracing::info!(
+                omnivoice_url = %omni_url,
+                "Using OmniVoiceTtsAdapter (k2-fsa/OmniVoice local zero-shot cloning with CPU fallback)"
+            );
+            Arc::new(
+                OmniVoiceTtsAdapter::new(omni_url, tts_out_dir)
+                    .with_fallback(fallback)
+                    .with_debug_callback(debug_cb.clone()),
+            )
+        }
         "local_xtts_cuda" => {
             let xtts_url = std::env::var("XTTS_SERVER_URL")
                 .unwrap_or_else(|_| DEFAULT_XTTS_SERVER_URL.to_string());

@@ -1349,7 +1349,8 @@ mod tests {
         let rendered = engine.compose(&npc, &knowledge, &scene, "Stay in character.", None);
         assert!(rendered.full_text.contains("ZERO FOURTH-WALL"));
         assert!(rendered.full_text.contains("ZERO AI-SLOP"));
-        assert!(rendered.full_text.contains("NATURAL REACTION TO PLAYER NEWS"));
+        assert!(rendered.full_text.contains("NATURAL REACTION TO SURPRISING NEWS"));
+        assert!(rendered.full_text.contains("ZERO META-UNIVERSE"));
         assert!(rendered.full_text.contains("EPISTEMIC BOUNDARY"));
 
         // Verify both Realtime adapters inject immersion rules even on fallback (no rendered_system_prompt)
@@ -1377,7 +1378,7 @@ mod tests {
             assert!(instr.contains("ZERO FOURTH-WALL"), "{label} missing anti-fourth-wall rule");
             assert!(instr.contains("ZERO AI-SLOP"), "{label} missing anti-ai-slop rule");
             assert!(
-                instr.contains("NATURAL REACTION TO PLAYER NEWS"),
+                instr.contains("NATURAL REACTION TO SURPRISING NEWS"),
                 "{label} missing natural epistemic reaction rule"
             );
         }

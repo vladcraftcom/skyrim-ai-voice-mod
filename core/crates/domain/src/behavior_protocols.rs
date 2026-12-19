@@ -24,6 +24,11 @@ pub const TOOL_EXECUTE_ACTION_PIPELINE: &str = "execute_action_pipeline";
 /// their distances, and basic status so an agent can plan interactions accurately.
 pub const TOOL_SCAN_NEARBY_ACTORS: &str = "scan_nearby_actors";
 
+/// Universal game-agnostic unary query tool returning loose ground/surface items
+/// within immediate perception range (`ref_id`, `name`, `item_kind`, `distance_meters`)
+/// so an agent can inspect IDs first and then compose `approach_object -> pickup_item` (M54-2).
+pub const TOOL_SCAN_NEARBY_ITEMS: &str = "scan_nearby_items";
+
 /// Backward-compatible macro MCP tool for approaching another NPC to verify a claim
 /// (compiles directly into a 3-node `ActionGraphPlan`).
 pub const TOOL_VERIFY_CLAIM_WITH_NPC: &str = "verify_claim_with_npc";
@@ -39,6 +44,8 @@ BEHAVIORAL ACTION PIPELINES (OPTIONAL WORLD-INTERACTION PRIMITIVE):
   * Delegating a task to a subordinate or peer (`call_actor_over` -> `talk_to_npc`).
   * Retreating from danger or fetching help (`flee_from` -> `approach_actor` guard/ally -> `report_to_authority`).
   * Warning an ally or passing urgent news to another nearby person (`approach_actor` -> `talk_to_npc`).
+  * Picking up a dropped or loose object nearby: first call `scan_nearby_items` to get its exact `ref_id`, then compose `approach_object` -> `pickup_item` (optionally followed by `confront_player` to thank or comment).
+  * Idle NPC-to-NPC small-talk & ambient communication (`approach_actor` -> `talk_to_npc`): even when no fresh local crisis has arrived, living townsfolk and guards may naturally strike up a short grounded conversation about weather, rising prices/taxes, their daily shift or boredom, or broader world history and politics.
 - Optional movement `pace` on locomotion steps: `walk` for calm errands, `run` for urgent personal news (e.g. a family emergency or dismissal), `sprint` for immediate danger/attacks.
 - If you trigger a pipeline, say 1 brief natural in-character sentence and NEVER narrate tool names, steps, or mechanics aloud.";
 
@@ -100,6 +107,8 @@ pub fn execute_action_pipeline_tool_definition() -> ToolDefinition {
                                 "type": "string",
                                 "enum": [
                                     "approach_actor",
+                                    "approach_object",
+                                    "pickup_item",
                                     "call_actor_over",
                                     "talk_to_npc",
                                     "confront_player",
@@ -111,6 +120,8 @@ pub fn execute_action_pipeline_tool_definition() -> ToolDefinition {
                                 ]
                             },
                             "target": { "type": "string" },
+                            "item_ref_id": { "type": "string", "description": "Exact ref_id from scan_nearby_items for approach_object / pickup_item." },
+                            "item_name": { "type": "string", "description": "Human-readable item name for approach_object / pickup_item." },
                             "pace": {
                                 "type": "string",
                                 "enum": ["walk", "run", "sprint"],
@@ -153,6 +164,25 @@ pub fn scan_nearby_actors_tool_definition() -> ToolDefinition {
                 "radius_meters": {
                     "type": "number",
                     "description": "Optional search radius in meters (default 25)."
+                }
+            },
+            "required": []
+        }),
+    }
+}
+
+/// Returns the universal game-agnostic unary query `ToolDefinition` for `scan_nearby_items`.
+pub fn scan_nearby_items_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: TOOL_SCAN_NEARBY_ITEMS.into(),
+        description: "Inspect loose physical items lying on the ground or nearby surfaces (ref_id, name, item_kind, distance_meters) before composing an approach_object -> pickup_item pipeline.".into(),
+        kind: ToolKind::Query,
+        parameters_schema: json!({
+            "type": "object",
+            "properties": {
+                "radius_meters": {
+                    "type": "number",
+                    "description": "Optional search radius in meters (default 10)."
                 }
             },
             "required": []

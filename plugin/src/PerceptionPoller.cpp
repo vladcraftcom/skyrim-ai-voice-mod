@@ -200,7 +200,7 @@ void PerceptionPoller::PollOnMainThread() {
     for (auto& handle : processLists->highActorHandles) {
         auto actorPtr = handle.get();
         auto* actor = actorPtr.get();
-        if (!actor || actor == player) {
+        if (!actor || actor == player || actor->IsDisabled() || actor->IsDeleted() || !actor->Get3D()) {
             continue;
         }
         if (isInterior && actor->GetParentCell() != playerCell) {
@@ -234,6 +234,61 @@ void PerceptionPoller::PollOnMainThread() {
     });
     if (living.size() > kMaxLivingNpcs) {
         living.resize(kMaxLivingNpcs);
+    }
+
+    // M54-3 (journal#934, #946): Scan loose pickupable ground references once per tick (within 15m of player)
+    // so each living NPC receives up to 12 closest loose items within 10m of that NPC.
+    struct GroundItemCandidate {
+        std::string refId;
+        std::string name;
+        std::string kind;
+        RE::NiPoint3 pos;
+    };
+    std::vector<GroundItemCandidate> groundItems;
+    if (auto* tes = RE::TES::GetSingleton()) {
+        constexpr float kItemScanRadiusUnits = 15.0f * WitnessResolver::kUnitsPerMeter;
+        tes->ForEachReferenceInRange(player, kItemScanRadiusUnits, [&](RE::TESObjectREFR* ref) {
+            if (!ref || ref->IsDisabled() || ref->IsDeleted()) {
+                return RE::BSContainer::ForEachResult::kContinue;
+            }
+            if (isInterior && ref->GetParentCell() != playerCell) {
+                return RE::BSContainer::ForEachResult::kContinue;
+            }
+            auto* base = ref->GetBaseObject();
+            if (!base) {
+                return RE::BSContainer::ForEachResult::kContinue;
+            }
+            const char* kindStr = nullptr;
+            switch (base->GetFormType()) {
+                case RE::FormType::Weapon: kindStr = "weapon"; break;
+                case RE::FormType::Armor: kindStr = "armor"; break;
+                case RE::FormType::Misc: kindStr = "misc"; break;
+                case RE::FormType::AlchemyItem: kindStr = "potion"; break;
+                case RE::FormType::Book: kindStr = "book"; break;
+                case RE::FormType::KeyMaster: kindStr = "key"; break;
+                case RE::FormType::Ingredient: kindStr = "ingredient"; break;
+                case RE::FormType::Ammo: kindStr = "ammo"; break;
+                case RE::FormType::SoulGem: kindStr = "soulgem"; break;
+                default: break;
+            }
+            if (!kindStr) {
+                return RE::BSContainer::ForEachResult::kContinue;
+            }
+            const char* itemNameRaw = ref->GetName();
+            if (!itemNameRaw || itemNameRaw[0] == '\0') {
+                return RE::BSContainer::ForEachResult::kContinue;
+            }
+            groundItems.push_back({
+                WitnessResolver::FormatFormId(ref->GetFormID()),
+                std::string(itemNameRaw),
+                std::string(kindStr),
+                ref->GetPosition()
+            });
+            if (groundItems.size() >= 48) {
+                return RE::BSContainer::ForEachResult::kStop;
+            }
+            return RE::BSContainer::ForEachResult::kContinue;
+        });
     }
 
     std::ostringstream sig;
@@ -283,13 +338,35 @@ void PerceptionPoller::PollOnMainThread() {
             }
         }
 
+        // Collect closest loose ground items within 10m of this NPC (max 12)
+        struct NpcNearbyItem {
+            const GroundItemCandidate* item;
+            float distMeters;
+        };
+        std::vector<NpcNearbyItem> npcNearbyItems;
+        if (!groundItems.empty()) {
+            const auto npcPos = npc->GetPosition();
+            for (const auto& gi : groundItems) {
+                const float dM = npcPos.GetDistance(gi.pos) / WitnessResolver::kUnitsPerMeter;
+                if (dM <= 10.0f) {
+                    npcNearbyItems.push_back({ &gi, dM });
+                }
+            }
+            std::sort(npcNearbyItems.begin(), npcNearbyItems.end(),
+                [](const NpcNearbyItem& a, const NpcNearbyItem& b) { return a.distMeters < b.distMeters; });
+            if (npcNearbyItems.size() > 12) {
+                npcNearbyItems.resize(12);
+            }
+        }
+
         sig << npcId << ":"
             << (canSeePlayer ? 1 : 0)
             << (canHearPlayer ? 1 : 0)
             << (detectionLevel > 0 ? 1 : 0)
             << (npcInCombat ? 1 : 0)
             << (npcWeaponDrawn ? 1 : 0)
-            << ":" << visibleCorpseIds.size() << ";";
+            << ":" << visibleCorpseIds.size()
+            << ":" << npcNearbyItems.size() << ";";
 
         if (!firstObs) arr << ",";
         firstObs = false;
@@ -371,6 +448,15 @@ void PerceptionPoller::PollOnMainThread() {
         for (size_t i = 0; i < visibleCorpseIds.size(); ++i) {
             if (i > 0) arr << ",";
             arr << "\"" << EscapeJsonStr(visibleCorpseIds[i]) << "\"";
+        }
+        arr << "],\"nearby_items\":[";
+        for (size_t i = 0; i < npcNearbyItems.size(); ++i) {
+            if (i > 0) arr << ",";
+            const auto& ni = npcNearbyItems[i];
+            arr << "{\"ref_id\":\"" << EscapeJsonStr(ni.item->refId)
+                << "\",\"name\":\"" << EscapeJsonStr(ni.item->name)
+                << "\",\"item_kind\":\"" << EscapeJsonStr(ni.item->kind)
+                << "\",\"distance_meters\":" << ni.distMeters << "}";
         }
         arr << "],\"updated_game_time\":" << std::setprecision(2) << gameHours << ",\"updated_wall_ms\":0}";
         arr << std::setprecision(1);

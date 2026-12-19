@@ -34,8 +34,10 @@ impl XttsLocalCloneTtsAdapter {
         manifest: VoiceReferenceManifest,
         output_dir: PathBuf,
     ) -> Self {
+        // No synthesis timeout (user request): wait patiently for queued GPU synthesis
+        // while keeping a short connect_timeout so offline server fails fast.
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(45))
+            .connect_timeout(Duration::from_secs(5))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {

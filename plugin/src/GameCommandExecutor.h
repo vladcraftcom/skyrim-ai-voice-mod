@@ -47,6 +47,8 @@ private:
     void ExecuteMoveNpcToPlayer(const std::string& json);
     void ExecuteApproachActor(const std::string& json);
     void ExecuteFleeFromActor(const std::string& json);
+    void ExecuteApproachObject(const std::string& json);
+    void ExecutePickupItem(const std::string& json);
     void ExecuteSetGodMode(const std::string& json);
     void ExecuteSetPlayerState(const std::string& json);
     void ExecuteSimulateAttackNpc(const std::string& json);

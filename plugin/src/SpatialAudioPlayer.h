@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 /// 3D spatialized WAV playback engine for Skyrim SE using Windows XAudio2 + X3DAudio (M28-3 / journal#567).
@@ -35,7 +36,15 @@ public:
     /// strictly serialized 1-voice-at-a-time FIFO queue (M35-1 / journal#648).
     /// `priority = true` (1-on-1 player dialogue) drops stale queued ambient chatter so player
     /// dialogue plays immediately next without overlapping voices.
-    bool PlayWavForActor(RE::FormID actorFormId, const std::string& wavPath, bool spatial3d = true, bool priority = false, const std::string& subtitleText = {});
+    bool PlayWavForActor(RE::FormID actorFormId, const std::string& wavPath, bool spatial3d = true, bool priority = false, const std::string& subtitleText = {}, RE::FormID listenerFormId = 0);
+
+    /// Returns true if `actorFormId` is currently speaking or listening in an active voice playback.
+    bool IsActorSpeaking(RE::FormID actorFormId) const;
+
+    /// Marks an actor as actively walking to an ActionGraph goal (`req_ag_app_*`) so
+    /// speaking stance refresh never cancels `PathToReference` with `StopMoving` / `kMovementBlocked`.
+    void SetActorWalkingToGoal(RE::FormID actorFormId, bool walking);
+    bool IsActorWalkingToGoal(RE::FormID actorFormId) const;
 
     /// M39-3 (journal#723, #726): Live chunked 24kHz 16-bit mono PCM 3D spatial streaming API.
     /// Starts an XAudio2 streaming voice immediately (preempting stale ambient when `priority=true`).
@@ -57,6 +66,7 @@ private:
 
     struct PlaybackRequest {
         RE::FormID actorFormId = 0;
+        RE::FormID listenerFormId = 0;
         std::string wavPath;
         std::string subtitleText;
         bool spatial3d = true;
@@ -87,5 +97,9 @@ private:
     std::deque<PlaybackRequest> pendingQueue_;
     std::deque<std::shared_ptr<PendingStream>> pendingStreams_;
     std::atomic<bool> running_{false};
+    std::atomic<RE::FormID> activeSpeakerFormId_{0};
+    std::atomic<RE::FormID> activeListenerFormId_{0};
+    mutable std::mutex walkMutex_;
+    std::unordered_set<RE::FormID> activeWalkActors_;
     std::thread workerThread_;
 };

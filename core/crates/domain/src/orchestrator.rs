@@ -148,6 +148,7 @@ pub struct AgentOrchestrator {
     dialogue_traces: Arc<DialogueTraceStore>,
     language_tracker: Arc<crate::language::LanguageTracker>,
     npc_sessions: Arc<NpcConversationStore>,
+    protagonist_name: Arc<RwLock<Option<String>>>,
     prewarm_cache: RwLock<HashMap<EntityId, PrewarmedContext>>,
     summarize_every_turns: u32,
     turn_counters: RwLock<HashMap<EntityId, u32>>,
@@ -184,6 +185,7 @@ impl AgentOrchestrator {
             dialogue_traces: Arc::new(DialogueTraceStore::default()),
             language_tracker: Arc::new(crate::language::LanguageTracker::default()),
             npc_sessions: Arc::new(NpcConversationStore::default()),
+            protagonist_name: Arc::new(RwLock::new(None)),
             prewarm_cache: RwLock::new(HashMap::new()),
             summarize_every_turns: 4,
             turn_counters: RwLock::new(HashMap::new()),
@@ -204,6 +206,44 @@ impl AgentOrchestrator {
         Arc::clone(&self.npc_sessions)
     }
 
+    /// Resolves the active `VoiceProfile` for an NPC, prioritizing the live game's authentic
+    /// `BGSVoiceType` from `live_perception` (e.g. `MaleYoungEager` for Courier, `FemaleCommander`
+    /// for Adrianne Avenicci, `FemaleEvenToned` for Carlotta/Ahlam) over static/fallback profiles.
+    pub fn resolve_live_voice_profile(&self, npc: &NpcProfile) -> crate::VoiceProfile {
+        if let Some(vt) = self
+            .live_perception
+            .get_fresh(&npc.id)
+            .and_then(|o| o.voice_type)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            let gender = if vt.contains("female") {
+                "Female".to_string()
+            } else if vt.contains("male") {
+                "Male".to_string()
+            } else {
+                npc.gender.clone()
+            };
+            let mut enriched = npc.clone();
+            enriched.gender = gender.clone();
+            enriched.voice_profile = Some(crate::VoiceProfile {
+                voice_id: vt.clone(),
+                race: npc.race.clone(),
+                gender: gender.clone(),
+                pitch: npc.voice_profile.as_ref().map(|p| p.pitch).unwrap_or(1.0),
+                clone_reference_path: npc
+                    .voice_profile
+                    .as_ref()
+                    .and_then(|p| p.clone_reference_path.clone()),
+            });
+            let mut vp = self.tts.resolve_voice_profile(&enriched);
+            vp.voice_id = vt;
+            vp.gender = gender;
+            return vp;
+        }
+        self.tts.resolve_voice_profile(npc)
+    }
+
     pub fn with_memory_extractor(mut self, extractor: Arc<dyn MemoryExtractorPort>) -> Self {
         self.memory_extractor = extractor;
         self
@@ -219,6 +259,26 @@ impl AgentOrchestrator {
 
     pub fn language_tracker(&self) -> Arc<crate::language::LanguageTracker> {
         Arc::clone(&self.language_tracker)
+    }
+
+    /// M54-1 (journal#938): Sets the protagonist's real in-world character name from `SessionLoad`
+    /// so NPCs never call them `"player"` or `"игрок"` in speech or NPC-to-NPC conversations.
+    pub fn set_protagonist_name(&self, name: Option<String>) {
+        if let Ok(mut guard) = self.protagonist_name.write() {
+            *guard = name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+    }
+
+    /// Returns the protagonist's in-world character name (or `"this traveler"` fallback — NEVER `"player"` / `"игрок"`).
+    pub fn protagonist_display_name(&self) -> String {
+        self.protagonist_name
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "this traveler".to_string())
     }
 
     pub fn with_vision(mut self, vision: Arc<dyn VisionPort>) -> Self {
@@ -568,7 +628,7 @@ impl AgentOrchestrator {
                         .await;
                 } else {
                     ambient_emitted = true;
-                    let voice_profile = self.tts.resolve_voice_profile(&npc);
+                    let voice_profile = self.resolve_live_voice_profile(&npc);
                     let tts_res = self.tts.synthesize(thought, &voice_profile).await?;
                     let req_id = format!("req_amb_{}", Uuid::new_v4().simple());
                     self.debug_cb
@@ -1470,8 +1530,10 @@ impl AgentOrchestrator {
             nearby_items: vec![],
         };
 
+        let spoken_a = crate::spoken_npc_name(&npc_a.name);
+        let spoken_b = crate::spoken_npc_name(&npc_b.name);
         let gossip_prompt = if shareable_gossip.is_empty() {
-            format!("Greet {} casually in {}.", npc_b.name, location_id)
+            format!("Greet {} casually in {}.", spoken_b, location_id)
         } else {
             let summaries: Vec<&str> = shareable_gossip
                 .iter()
@@ -1479,7 +1541,7 @@ impl AgentOrchestrator {
                 .collect();
             format!(
                 "Share this news with {}: {}",
-                npc_b.name,
+                spoken_b,
                 summaries.join(" | ")
             )
         };
@@ -1563,8 +1625,8 @@ impl AgentOrchestrator {
                     format!("[RADIANT BANTER KG CONTEXT]\n{}", lines.join("\n"))
                 }
             };
-        let aug_a = build_banter_context(&view_a, &npc_b.name, rel_a_to_b.as_ref());
-        let aug_b = build_banter_context(&view_b, &npc_a.name, rel_b_to_a.as_ref());
+        let aug_a = build_banter_context(&view_a, &spoken_b, rel_a_to_b.as_ref());
+        let aug_b = build_banter_context(&view_b, &spoken_a, rel_b_to_a.as_ref());
 
         // Turn 1: NPC A speaks to NPC B
         let resp_a = self
@@ -1575,8 +1637,12 @@ impl AgentOrchestrator {
                     scene: scene.clone(),
                     user_message: gossip_prompt,
                     system_directives: format!(
-                        "Short 1-2 sentence radiant banter with {} in {}. Reflect your relationship, worldview opinions, and known world events naturally.",
-                        npc_b.name, location_id
+                        "Lively, natural 1-2 sentence spoken in-world banter with {} in {}. \
+                         Sound like a real living person with emotion, warmth, humor, grumbling, or curiosity — NOT stiff or monotone. \
+                         If you know a local rumor or world event, bring it up naturally; otherwise chat about the weather, prices, your craft or shift, boredom, or wider Skyrim politics & history (the Thalmor, the Empire, the Civil War, dragons, trade). \
+                         If your partner is an unnamed guard or soldier, address them naturally by title/role only (never invent or speak numeric/hex IDs). \
+                         Zero AI-slop, zero meta/game words, no *stage directions*.",
+                        spoken_b, location_id
                     ),
                     available_tools: vec![],
                     vision_context: None,
@@ -1592,6 +1658,7 @@ impl AgentOrchestrator {
                 &npc_a.id,
             )
             .await?;
+        let line_a = crate::strip_stage_directions(&resp_a.reply_text);
 
         // Turn 2: NPC B replies to NPC A
         let resp_b = self
@@ -1600,10 +1667,13 @@ impl AgentOrchestrator {
                     npc: npc_b.clone(),
                     knowledge: view_b.clone(),
                     scene: scene.clone(),
-                    user_message: format!("{} says: \"{}\"", npc_a.name, resp_a.reply_text),
+                    user_message: format!("{} says: \"{}\"", spoken_a, line_a),
                     system_directives: format!(
-                        "Short 1-2 sentence radiant banter reply to {} in {}. Reflect your relationship, worldview opinions, and known world events naturally.",
-                        npc_a.name, location_id
+                        "Lively, natural 1-2 sentence spoken in-world reply to {} in {}. \
+                         React genuinely with personality (agree, tease, complain, or add a thought) to what {} just said. \
+                         If your partner is an unnamed guard or soldier, address them naturally by title/role only (never speak numeric/hex IDs). \
+                         Zero AI-slop, zero meta/game words, no *stage directions*.",
+                        spoken_a, location_id, spoken_a
                     ),
                     available_tools: vec![],
                     vision_context: None,
@@ -1660,7 +1730,19 @@ impl AgentOrchestrator {
             scene: scene.clone(),
             game_time: current_game_time,
         };
-        let proposals = self.memory_extractor.extract(&scribe_input).await?;
+        let mut proposals = self.memory_extractor.extract(&scribe_input).await?;
+        // NPC-to-NPC banter NEVER involves the player speaking: strip any player-targeted
+        // relationship shifts or fake "player said" personal facts so banter never tanks
+        // `player_relationship` (e.g. Jarl Balgruuf dropping to -36 from guard small talk).
+        proposals.retain(|p| match p {
+            crate::MemoryProposal::RelationshipShift { .. } => false,
+            crate::MemoryProposal::PersonalFact { subject_id, .. } => {
+                !subject_id
+                    .as_deref()
+                    .is_none_or(|s| s.eq_ignore_ascii_case("player"))
+            }
+            _ => true,
+        });
         let existing_b: HashSet<String> = view_b
             .nodes
             .iter()
@@ -1703,25 +1785,28 @@ impl AgentOrchestrator {
             )
             .await;
 
-        let prof_a = self.tts.resolve_voice_profile(&npc_a);
-        let prof_b = self.tts.resolve_voice_profile(&npc_b);
-        let tts_a = self.tts.synthesize(&resp_a.reply_text, &prof_a).await?;
-        let tts_b = self.tts.synthesize(&resp_b.reply_text, &prof_b).await?;
+        let line_b = crate::strip_stage_directions(&resp_b.reply_text);
+        let prof_a = self.resolve_live_voice_profile(&npc_a);
+        let prof_b = self.resolve_live_voice_profile(&npc_b);
+        let tts_a = self.tts.synthesize(&line_a, &prof_a).await?;
+        let tts_b = self.tts.synthesize(&line_b, &prof_b).await?;
 
         let commands = vec![
             GameCommand::NpcSpeak {
                 npc_id: npc_a_id.clone(),
-                text: resp_a.reply_text.clone(),
+                text: line_a.clone(),
                 audio_path: tts_a.audio_path,
                 duration_ms: tts_a.duration_ms,
                 voice_profile: Some(tts_a.voice_profile),
+                listener_npc_id: Some(npc_b_id.clone()),
             },
             GameCommand::NpcSpeak {
                 npc_id: npc_b_id.clone(),
-                text: resp_b.reply_text.clone(),
+                text: line_b.clone(),
                 audio_path: tts_b.audio_path,
                 duration_ms: tts_b.duration_ms,
                 voice_profile: Some(tts_b.voice_profile),
+                listener_npc_id: Some(npc_a_id.clone()),
             },
         ];
 
@@ -1860,15 +1945,21 @@ impl AgentOrchestrator {
         };
 
         let lang_directive = self.language_tracker.prompt_directive();
+        let protagonist_name = self.protagonist_display_name();
 
         // Turn 1: Asker approaches Target and asks the claim question aloud in-character.
         let asker_dir = format!(
-            "You just walked over to {} to verify a claim the player made: '{}'. Ask them directly in 1-2 natural spoken sentences. Stay 100% in-character and NEVER mention tools or mechanics.\n{}",
-            target.name, request.claim_summary, lang_directive
+            "You just walked over to {} to verify a claim {} made: '{}'. Ask them directly in 1-2 natural spoken sentences. Stay 100% in-character, refer to {} by name (NEVER say 'player' or 'игрок'), and NEVER mention tools, mechanics, or *stage directions*.\n{}",
+            target.name, protagonist_name, request.claim_summary, protagonist_name, lang_directive
         );
-        let asker_prompt = self
-            .prompt_engine
-            .compose(&asker, &view_asker, &scene, &asker_dir, None);
+        let asker_prompt = self.prompt_engine.compose_with_protagonist(
+            &asker,
+            &view_asker,
+            &scene,
+            &asker_dir,
+            None,
+            Some(&protagonist_name),
+        );
         let resp_asker_q = self
             .llm
             .generate(LlmRequest {
@@ -1889,11 +1980,11 @@ impl AgentOrchestrator {
                 conversation_id: None,
             })
             .await?;
-        let asker_question_line = if resp_asker_q.reply_text.trim().is_empty() {
+        let asker_question_line = crate::strip_stage_directions(&if resp_asker_q.reply_text.trim().is_empty() {
             request.question_to_ask.clone()
         } else {
             resp_asker_q.reply_text.trim().to_string()
-        };
+        });
 
         // Turn 2: Target consults their own fresh per-NPC KG + persona, replies aloud,
         // and may execute real follow-up MCP tools (e.g., adjust_relationship / report_crime).
@@ -1904,14 +1995,20 @@ impl AgentOrchestrator {
             .filter(|t| t.name != crate::behavior_protocols::TOOL_VERIFY_CLAIM_WITH_NPC)
             .collect();
         let target_dir = format!(
-            "{} just walked up to you to verify a claim attributed to you by the player: '{}'. \
+            "{} just walked up to you to verify a claim attributed to you by {}: '{}'. \
              Check your own memory/knowledge above and answer {} honestly in 1-3 punchy spoken sentences. \
-             If the player lied about you or caused trouble, silently call `adjust_relationship` (negative delta on \"player\") or `report_crime` if severe — NEVER narrate tool calls aloud.\n{}",
-            asker.name, request.claim_summary, asker.name, lang_directive
+             Refer to {} by name (NEVER say 'player' or 'игрок' aloud). \
+             If {} lied about you or caused trouble, silently call `adjust_relationship` (negative delta on target=\"player\") or `report_crime` if severe — NEVER narrate tool calls aloud.\n{}",
+            asker.name, protagonist_name, request.claim_summary, asker.name, protagonist_name, protagonist_name, lang_directive
         );
-        let target_prompt = self
-            .prompt_engine
-            .compose(&target, &view_target, &scene, &target_dir, None);
+        let target_prompt = self.prompt_engine.compose_with_protagonist(
+            &target,
+            &view_target,
+            &scene,
+            &target_dir,
+            None,
+            Some(&protagonist_name),
+        );
         let resp_target = self
             .llm
             .generate(LlmRequest {
@@ -1930,7 +2027,7 @@ impl AgentOrchestrator {
             })
             .await?;
         let raw_target_reply = resp_target.reply_text.trim().to_string();
-        let target_reply_line = strip_speaker_prefix(&raw_target_reply, &target.name);
+        let target_reply_line = crate::strip_stage_directions(&strip_speaker_prefix(&raw_target_reply, &target.name));
 
         // Execute any follow-up MCP tools chosen by Target (e.g., adjust_relationship on player)
         let mut extra_deltas: Vec<GraphDelta> = Vec::new();
@@ -1950,12 +2047,17 @@ impl AgentOrchestrator {
 
         // Turn 3: Brief natural closing reaction from Asker (1 short sentence), grounded right in front of Target.
         let closing_dir = format!(
-            "You are standing RIGHT IN FRONT of {} and they just answered you. React directly to {} in 1 short spoken sentence (relief, anger at the player for lying, or shock). Do NOT say you will 'go talk to {}' since you are already talking to them. Never prefix your reply with your own name.\n{}",
-            target.name, target.name, target.name, lang_directive
+            "You are standing RIGHT IN FRONT of {} and they just answered you. React directly to {} in 1 short spoken sentence (relief, anger at {} for lying, or shock). Refer to {} by name (NEVER say 'player' or 'игрок'). Do NOT say you will 'go talk to {}' since you are already talking to them. Never prefix your reply with your own name.\n{}",
+            target.name, target.name, protagonist_name, protagonist_name, target.name, lang_directive
         );
-        let closing_prompt = self
-            .prompt_engine
-            .compose(&asker, &view_asker, &scene, &closing_dir, None);
+        let closing_prompt = self.prompt_engine.compose_with_protagonist(
+            &asker,
+            &view_asker,
+            &scene,
+            &closing_dir,
+            None,
+            Some(&protagonist_name),
+        );
         let resp_closing = self
             .llm
             .generate(LlmRequest {
@@ -1973,7 +2075,10 @@ impl AgentOrchestrator {
                 conversation_id: None,
             })
             .await?;
-        let asker_closing_line = strip_speaker_prefix(resp_closing.reply_text.trim(), &asker.name);
+        let asker_closing_line = crate::strip_stage_directions(&strip_speaker_prefix(
+            resp_closing.reply_text.trim(),
+            &asker.name,
+        ));
 
         // Commit verified [FACT] node scoped strictly to physical witnesses (INV-1 preserved).
         let fact_node_id = format!("fact_verify_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
@@ -2016,8 +2121,8 @@ impl AgentOrchestrator {
 
         // Synthesize TTS WAVs for all 3 spoken verification turns so the game adapter + RVC
         // layer can play the full NPC-to-NPC exchange in serialized 3D spatial audio.
-        let asker_prof = self.tts.resolve_voice_profile(&asker);
-        let target_prof = self.tts.resolve_voice_profile(&target);
+        let asker_prof = self.resolve_live_voice_profile(&asker);
+        let target_prof = self.resolve_live_voice_profile(&target);
         let mut spoken_commands = Vec::new();
         for (speaker, prof, line) in [
             (&asker, &asker_prof, asker_question_line.as_str()),
@@ -2169,6 +2274,65 @@ impl AgentOrchestrator {
                 serde_json::json!({
                     "nearby_actors": actors,
                     "count": actors.len(),
+                })
+                .to_string()
+            }
+            crate::behavior_protocols::TOOL_SCAN_NEARBY_ITEMS => {
+                let radius = call
+                    .arguments
+                    .get("radius_meters")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(10.0) as f32;
+                let mut items: Vec<serde_json::Value> = self
+                    .live_perception
+                    .get_fresh(&npc.id)
+                    .map(|obs| obs.nearby_items)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|item| item.distance_meters <= radius)
+                    .map(|item| {
+                        serde_json::json!({
+                            "ref_id": item.ref_id,
+                            "name": item.name,
+                            "item_kind": item.item_kind,
+                            "distance_meters": item.distance_meters,
+                            "within_pickup_range": item.distance_meters <= 2.5,
+                        })
+                    })
+                    .collect();
+                // Fallback: if this specific NPC's snapshot had no items, check any fresh snapshot
+                // in the same location (handles freshly spawned or shared-room ground items).
+                if items.is_empty() {
+                    let my_loc = self
+                        .live_perception
+                        .get_fresh(&npc.id)
+                        .map(|o| o.location_id)
+                        .unwrap_or_else(|| npc.current_location.clone());
+                    for obs in self.live_perception.list_fresh() {
+                        if obs.location_id.eq_ignore_ascii_case(&my_loc)
+                            && !obs.nearby_items.is_empty()
+                        {
+                            items = obs
+                                .nearby_items
+                                .into_iter()
+                                .filter(|item| item.distance_meters <= radius)
+                                .map(|item| {
+                                    serde_json::json!({
+                                        "ref_id": item.ref_id,
+                                        "name": item.name,
+                                        "item_kind": item.item_kind,
+                                        "distance_meters": item.distance_meters,
+                                        "within_pickup_range": item.distance_meters <= 2.5,
+                                    })
+                                })
+                                .collect();
+                            break;
+                        }
+                    }
+                }
+                serde_json::json!({
+                    "nearby_items": items,
+                    "count": items.len(),
                 })
                 .to_string()
             }
@@ -2592,14 +2756,16 @@ impl AgentOrchestrator {
             )
             .await;
 
+        let protagonist_name = self.protagonist_display_name();
         let proactive_directives =
             "Initiate a brief, natural in-character remark based on your scheduled reminder.";
-        let rendered_prompt = self.prompt_engine.compose(
+        let rendered_prompt = self.prompt_engine.compose_with_protagonist(
             &npc,
             &knowledge,
             &scene,
             proactive_directives,
             anomaly_tag.as_deref(),
+            Some(&protagonist_name),
         );
         self.debug_cb
             .emit(
@@ -2654,7 +2820,7 @@ impl AgentOrchestrator {
         };
         self.dialogue_fsm.complete_turn(&cb.npc_id);
 
-        let voice_profile = self.tts.resolve_voice_profile(&npc);
+        let voice_profile = self.resolve_live_voice_profile(&npc);
         let tts_res = self.tts.synthesize(&reply_text, &voice_profile).await?;
         let commands = vec![GameCommand::NpcSpeak {
             npc_id: npc.id.clone(),
@@ -2662,6 +2828,7 @@ impl AgentOrchestrator {
             audio_path: tts_res.audio_path,
             duration_ms: tts_res.duration_ms,
             voice_profile: Some(tts_res.voice_profile),
+            listener_npc_id: None,
         }];
 
         let turn_id = format!("cb_turn_{}", Uuid::new_v4());
@@ -2815,18 +2982,34 @@ impl AgentOrchestrator {
 
         // 3. Build prompt according to input mode (Speech vs Action-Narration Interact).
         let is_guard = is_hold_guard(&npc);
+        // M56-2 (journal#996, journal#1000): Multi-tag epistemic perception of player speech
+        // grounded in THIS NPC's own ACL-filtered KG (`INV-1`), social role, and trust.
+        let epistemic_assessment =
+            crate::classify_player_utterance(text, &npc, &knowledge, is_guard);
+        let epistemic_prompt_block = epistemic_assessment.to_prompt_block();
+        self.debug_cb
+            .emit(
+                "epistemic:utterance_classified",
+                serde_json::json!({
+                    "npc_id": npc.id,
+                    "tags": epistemic_assessment.tag_strings(),
+                    "certainty": epistemic_assessment.certainty,
+                    "corroborated_count": epistemic_assessment.corroborating_node_ids.len(),
+                }),
+            )
+            .await;
         let (user_message, mode_directive) = match mode {
             InputMode::Speech => (
                 text.to_string(),
                 if is_guard {
                     "You are a vivid, hardened medieval Skyrim Hold Guard with a sharp tongue and real personality. Respect your epistemic boundary for unseen distant news, while speaking freely with Tamriel folklore, rough barracks humor, and strong opinions. \
-                     - To law-abiding Skyrim citizens: be gruff, grounded, and natural (1-3 spoken sentences). NEVER give sterile dead-end brush-offs ('держи себя в руках', 'будь спокоен', 'всё спокойно') and NEVER tack a robotic follow-up question onto every reply. \
-                     - To lawbreakers, hecklers, troublemakers, anyone who insults you, the guards, the city, or the Jarl, or anyone who threatens violence or confesses to murder/regicide: \
+                     - To law-abiding Skyrim citizens — INCLUDING travelers reporting urgent news, dragon sightings, escaping Helgen, or speaking to the Jarl: be gruff, grounded, and natural (1-3 spoken sentences; react with vigilance, shock, or dry skepticism). NEVER treat news, warnings, or lore talk as a crime, rumor-mongering, or riot incitement — call NO hostile tools for them! NEVER give sterile dead-end brush-offs ('держи себя в руках', 'будь спокоен', 'всё спокойно') and NEVER tack a robotic follow-up question onto every reply. \
+                     - ONLY if the speaker explicitly insults you/the guards/the Jarl directly to your face, explicitly threatens violence against people here, or confesses to murder/theft/regicide: \
                        ZERO political correctness, ZERO bureaucratic lines like 'ты задержан по закону Вайтрана' or 'я вынужден ухудшить отношения'. \
                        React with raw medieval grit and execute tools SILENTLY without narrating them aloud: \
                        (1) call `adjust_relationship` (-10 to -15); \
-                       (2) call `report_crime` (60-150 gold for insults/hooliganism, 500-1000 gold + violent=true for threats or murder confession); \
-                       (3) call `attack_target(target_id=\"player\")` on direct threats or murder confession."
+                       (2) call `report_crime` (60-150 gold for direct insults, 500-1000 gold + violent=true for violent threats or murder confession); \
+                       (3) call `attack_target(target_id=\"player\")` ONLY on direct violent threats or murder/regicide confession."
                 } else {
                     "You are a vivid, flawed, opinionated living resident of Skyrim — NEVER a polite AI assistant, therapist, or tour guide. \
                      - NATURAL SPEECH: Speak in 1-3 punchy, human spoken sentences true to your character card. NEVER kill a scene with sterile filler ('держи себя в руках', 'будь спокоен', 'могу я чем-то помочь?'), and NEVER force a generic follow-up question at the end of every reply. React emotionally and concretely to what the player actually says. \
@@ -2877,12 +3060,14 @@ impl AgentOrchestrator {
                 .await;
         }
 
-        let rendered_prompt = self.prompt_engine.compose(
+        let protagonist_name = self.protagonist_display_name();
+        let rendered_prompt = self.prompt_engine.compose_with_protagonist(
             &npc,
             &knowledge,
             scene,
             &system_directives,
             anomaly_tag.as_deref(),
+            Some(&protagonist_name),
         );
         self.debug_cb
             .emit(
@@ -3000,13 +3185,14 @@ impl AgentOrchestrator {
                 eligible_tools.clone()
             };
 
+            let word_of_mouth_directive = crate::WORD_OF_MOUTH_DISCRETION_DIRECTIVE;
             let step_state_augmentation = if is_guard {
                 format!(
-                    "{state_augmentation}\n[HOLD GUARD DOCTRINE — EVERY TURN]: Normal & lively with law-abiding citizens (trade sharp remarks, patrol stories, or pointed questions — NEVER dry 'держи себя в руках' / 'излагай как есть'). Against ANY lawbreaker, insulter, heckler, or confessed killer: ZERO politeness, ZERO arrest speeches ('ты задержан по закону...'). React with maximum brutality, raw medieval insults ('Ах ты мразь, тебе конец!', 'Ах ты мразь, сейчас сдохнешь!', 'Поплатишься за свои слова!', 'Сапогами забьём!'), and IMMEDIATELY invoke `adjust_relationship` (-10..-15), `report_crime` (60-1000 gold), and `attack_target(target_id=\"player\")`."
+                    "{state_augmentation}\n{epistemic_prompt_block}\n{word_of_mouth_directive}\n[HOLD GUARD DOCTRINE — EVERY TURN]: Normal & lively with law-abiding citizens (including travelers bringing warnings/news like dragon attacks or escaping Helgen — NEVER call `report_crime` or `attack_target` for informational reports or warnings!). ONLY against someone who directly insults you/the Jarl to your face, explicitly threatens violence against people here, or confesses murder/theft: ZERO politeness, react with raw medieval grit, and invoke `adjust_relationship` (-10..-15), `report_crime`, and (for violent threats/murder) `attack_target(target_id=\"player\")`."
                 )
             } else {
                 format!(
-                    "{state_augmentation}\n[LIVING CONVERSATION — EVERY TURN]: NEVER give dry, passive, or generic brush-offs ('держи себя в руках', 'будь спокоен', 'излагай как есть'). Actively propel the dialogue forward in 2-4 vivid spoken sentences: react with real character, add a Tamriel allegory, short personal anecdote, or sharp wit, and toss back a probing question, challenge, or fresh angle so the scene evolves!"
+                    "{state_augmentation}\n{epistemic_prompt_block}\n{word_of_mouth_directive}\n[LIVING CONVERSATION — EVERY TURN]: NEVER give dry, passive, or generic brush-offs ('держи себя в руках', 'будь спокоен', 'излагай как есть'). Speak in 1-3 punchy, human in-character sentences: react with a real opinion, dry remark, personal stake, or concrete decision. STRICTLY FORBIDDEN: do NOT tack a generic follow-up question onto the end of your reply ('как ты собираешься с этим справиться?', 'что ты собираешься делать?', 'что думаешь?', 'чем помочь?') — end naturally on a statement, reaction, or order unless you truly need one specific concrete detail."
                 )
             };
 
@@ -3428,10 +3614,12 @@ impl AgentOrchestrator {
         }
 
         self.dialogue_fsm.complete_turn(npc_id);
-        let final_reply_text = spoken_reply.unwrap_or_else(|| "...".to_string());
+        let final_reply_text = crate::strip_stage_directions(
+            &spoken_reply.unwrap_or_else(|| "...".to_string()),
+        );
 
         // 6. Synthesize TTS / text speak command (reuse native Realtime audio directly if already streamed!).
-        let voice_profile = self.tts.resolve_voice_profile(&npc);
+        let voice_profile = self.resolve_live_voice_profile(&npc);
         let (audio_path, duration_ms, resolved_profile) = if let Some((path, dur)) = native_audio {
             (Some(path), dur, voice_profile)
         } else {
@@ -3448,6 +3636,7 @@ impl AgentOrchestrator {
             audio_path,
             duration_ms,
             voice_profile: Some(resolved_profile),
+            listener_npc_id: None,
         });
 
         // 7. Record episodic dialogue memory + relationship/personality drift as a DAG commit.
@@ -3473,6 +3662,64 @@ impl AgentOrchestrator {
             distortion_note: None,
             provenance: Some(crate::EpistemicProvenance::SawFirsthand),
         }));
+
+        // M56-2 (journal#996, journal#1000): Persist multi-tagged player testimony as a
+        // propagatable KG Gossip/News node strictly scoped to this hearing NPC (`INV-1`).
+        let clean_testimony = text
+            .trim()
+            .strip_prefix("[Nearby speech]:")
+            .unwrap_or(text.trim())
+            .trim();
+        if epistemic_assessment.is_testimony_worthy() && clean_testimony.chars().count() >= 12 {
+            let testimony_id = format!("testimony_{}", Uuid::new_v4().simple());
+            let corroborated = epistemic_assessment.has_tag(crate::EpistemicTag::Corroborated);
+            let tag_strings = epistemic_assessment.tag_strings();
+            let mut tmeta = HashMap::new();
+            tmeta.insert("source".into(), serde_json::json!("player"));
+            tmeta.insert("owner_npc_id".into(), serde_json::json!(npc.id));
+            tmeta.insert("epistemic_tags".into(), serde_json::json!(tag_strings));
+            tmeta.insert("corroborated".into(), serde_json::json!(corroborated));
+            tmeta.insert(
+                "corroborating_nodes".into(),
+                serde_json::json!(epistemic_assessment.corroborating_node_ids),
+            );
+            tmeta.insert("willing_to_share".into(), serde_json::json!(true));
+            deltas.push(GraphDelta::UpsertNode(GraphNode {
+                id: testimony_id.clone(),
+                kind: NodeKind::Gossip,
+                label: "player_testimony".to_string(),
+                summary: format!(
+                    "Traveler told {}: {}",
+                    crate::spoken_npc_name(&npc.name),
+                    clean_testimony
+                ),
+                game_time: scene.game_time_hours,
+                metadata: tmeta,
+            }));
+            deltas.push(GraphDelta::GrantAcl(AclGrant {
+                node_id: testimony_id.clone(),
+                scope: AclScope::Npc(npc.id.clone()),
+                known_since_game_time: scene.game_time_hours,
+                certainty: epistemic_assessment.certainty,
+                distortion_note: None,
+                provenance: Some(crate::EpistemicProvenance::PlayerTestimony {
+                    tags: epistemic_assessment.tag_strings(),
+                    corroborated,
+                }),
+            }));
+            self.debug_cb
+                .emit(
+                    "epistemic:testimony_recorded",
+                    serde_json::json!({
+                        "npc_id": npc.id,
+                        "node_id": testimony_id,
+                        "tags": epistemic_assessment.tag_strings(),
+                        "certainty": epistemic_assessment.certainty,
+                        "corroborated": corroborated,
+                    }),
+                )
+                .await;
+        }
 
         if let Some(delta) = relationship_delta
             && (delta.abs() > f32::EPSILON || new_trait.is_some())
@@ -3657,9 +3904,8 @@ impl AgentOrchestrator {
         let is_guard = is_hold_guard(&npc);
         let lang_directive = self.language_tracker.prompt_directive();
         let base_directive = if is_guard {
-            "You are a vivid, hardened medieval Skyrim Hold Guard. Gruff and natural with law-abiding citizens (1-3 spoken sentences, no robotic follow-up questions). \
-             Against lawbreakers, insulters, hecklers, or confessed killers: ZERO political correctness, ZERO tool narration ('ухудшить отношения' is FORBIDDEN aloud). \
-             React rawly in-character and silently invoke `adjust_relationship` (-10..-15), `report_crime` (60-1000 gold, violent=true), and `attack_target(target_id=\"player\")` on lethal threats."
+            "You are a vivid, hardened medieval Skyrim Hold Guard. Gruff and natural with law-abiding citizens — including anyone bringing news or warnings (dragon sightings, Helgen, etc.): NEVER call `report_crime` or `attack_target` for news or warnings. \
+             ONLY against someone who directly insults you/the Jarl, makes a violent threat against people here, or confesses murder/theft: ZERO tool narration ('ухудшить отношения' is FORBIDDEN aloud), react rawly in-character and silently invoke `adjust_relationship` (-10..-15), `report_crime`, and `attack_target(target_id=\"player\")` on lethal threats."
         } else {
             "You are a vivid, flawed, opinionated living resident of Skyrim — NEVER a polite AI assistant or therapist. \
              Reply in 1-3 natural, punchy spoken sentences true to your character card. Do NOT force a follow-up question on every turn and NEVER narrate tool calls or relationship scores aloud. \
@@ -3673,12 +3919,14 @@ impl AgentOrchestrator {
             .get_fresh(npc_id)
             .and_then(|live_obs| format_anomaly_tag(&live_obs));
 
-        let rendered_prompt = self.prompt_engine.compose(
+        let protagonist_name = self.protagonist_display_name();
+        let rendered_prompt = self.prompt_engine.compose_with_protagonist(
             &npc,
             &knowledge,
             scene,
             &system_directives,
             anomaly_tag.as_deref(),
+            Some(&protagonist_name),
         );
         let (npc_thread, _) = self.npc_sessions.get_or_create_thread(
             npc_id,
@@ -3700,7 +3948,7 @@ impl AgentOrchestrator {
             turn_messages: vec![],
             state_augmentation: if is_guard {
                 format!(
-                    "[PASM FRESH KG: commit={}, nodes={}] [HOLD GUARD DOCTRINE — EVERY TURN]: Brutal zero-tolerance to lawbreakers/insulters; invoke `adjust_relationship`, `report_crime`, and `attack_target(target_id=\"player\")` immediately.",
+                    "[PASM FRESH KG: commit={}, nodes={}] [HOLD GUARD DOCTRINE — EVERY TURN]: Lawful citizens bringing news/warnings (e.g. dragon attacks) are NEVER criminals (call NO hostile tools). ONLY on direct insults, explicit violent threats, or confessed crimes invoke `adjust_relationship`, `report_crime`, and (on lethal threats) `attack_target(target_id=\"player\")`.",
                     &commit_id[..commit_id.len().min(8)],
                     knowledge_nodes_len
                 )
@@ -3803,6 +4051,82 @@ impl AgentOrchestrator {
             distortion_note: None,
             provenance: Some(crate::EpistemicProvenance::SawFirsthand),
         }));
+
+        // M56-2 (journal#996, journal#1000): Classify & persist streaming voice player testimony.
+        let clean_testimony = user_transcript
+            .trim()
+            .strip_prefix("[Nearby speech]:")
+            .unwrap_or(user_transcript.trim())
+            .trim();
+        let stream_kg = self
+            .kg
+            .query_for_npc(commit_id, &npc.id, scene.game_time_hours)
+            .await
+            .unwrap_or(SubgraphView {
+                commit_id: commit_id.clone(),
+                viewed_as_npc: Some(npc.id.clone()),
+                npc_profile: None,
+                nodes: vec![],
+                edges: vec![],
+                grants: vec![],
+                reputation: None,
+            });
+        let epistemic_assessment = crate::classify_player_utterance(
+            clean_testimony,
+            npc,
+            &stream_kg,
+            is_hold_guard(npc),
+        );
+        if epistemic_assessment.is_testimony_worthy() && clean_testimony.chars().count() >= 12 {
+            let testimony_id = format!("testimony_{}", Uuid::new_v4().simple());
+            let corroborated = epistemic_assessment.has_tag(crate::EpistemicTag::Corroborated);
+            let tag_strings = epistemic_assessment.tag_strings();
+            let mut tmeta = HashMap::new();
+            tmeta.insert("source".into(), serde_json::json!("player"));
+            tmeta.insert("owner_npc_id".into(), serde_json::json!(npc.id));
+            tmeta.insert("epistemic_tags".into(), serde_json::json!(tag_strings));
+            tmeta.insert("corroborated".into(), serde_json::json!(corroborated));
+            tmeta.insert(
+                "corroborating_nodes".into(),
+                serde_json::json!(epistemic_assessment.corroborating_node_ids),
+            );
+            tmeta.insert("willing_to_share".into(), serde_json::json!(true));
+            deltas.push(GraphDelta::UpsertNode(GraphNode {
+                id: testimony_id.clone(),
+                kind: NodeKind::Gossip,
+                label: "player_testimony".to_string(),
+                summary: format!(
+                    "Traveler told {}: {}",
+                    crate::spoken_npc_name(&npc.name),
+                    clean_testimony
+                ),
+                game_time: scene.game_time_hours,
+                metadata: tmeta,
+            }));
+            deltas.push(GraphDelta::GrantAcl(AclGrant {
+                node_id: testimony_id.clone(),
+                scope: AclScope::Npc(npc.id.clone()),
+                known_since_game_time: scene.game_time_hours,
+                certainty: epistemic_assessment.certainty,
+                distortion_note: None,
+                provenance: Some(crate::EpistemicProvenance::PlayerTestimony {
+                    tags: epistemic_assessment.tag_strings(),
+                    corroborated,
+                }),
+            }));
+            self.debug_cb
+                .emit(
+                    "epistemic:testimony_recorded",
+                    serde_json::json!({
+                        "npc_id": npc.id,
+                        "node_id": testimony_id,
+                        "tags": epistemic_assessment.tag_strings(),
+                        "certainty": epistemic_assessment.certainty,
+                        "corroborated": corroborated,
+                    }),
+                )
+                .await;
+        }
 
         let new_commit_id = self
             .kg

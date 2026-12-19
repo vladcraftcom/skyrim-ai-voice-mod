@@ -7,6 +7,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Default TTL (60 seconds) before an unrefreshed live perception snapshot expires.
 pub const DEFAULT_PERCEPTION_TTL_MS: u64 = 60_000;
 
+/// A loose physical item lying on the ground/surface within an NPC's immediate perception
+/// radius (M54-2, journal#934). Game-agnostic: carries runtime reference ID, display name,
+/// item kind, and distance in meters so an agent can inspect items first (`scan_nearby_items`)
+/// and then compose `approach_object -> pickup_item`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NearbyGroundItem {
+    pub ref_id: EntityId,
+    pub name: String,
+    #[serde(default = "default_item_kind")]
+    pub item_kind: String,
+    pub distance_meters: f32,
+}
+
+fn default_item_kind() -> String {
+    "misc".to_string()
+}
+
 /// Something an NPC currently sees in its physical line of sight (P-5, journal#98).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SeenEntity {
@@ -81,6 +98,9 @@ pub struct NpcLiveAwareness {
     pub nearby_living_npcs: Vec<EntityId>,
     #[serde(default)]
     pub nearby_dead_npcs: Vec<EntityId>,
+    /// Loose ground/surface items currently within ~10m of this NPC (M54-2, journal#934).
+    #[serde(default)]
+    pub nearby_items: Vec<NearbyGroundItem>,
     #[serde(default)]
     pub updated_game_time: f64,
     #[serde(default)]
@@ -109,6 +129,7 @@ impl NpcLiveAwareness {
             || self.nearby_dead_npcs != prev.nearby_dead_npcs
             || self.seen_entities.len() != prev.seen_entities.len()
             || self.heard_signals.len() != prev.heard_signals.len()
+            || self.nearby_items.len() != prev.nearby_items.len()
             || (self.distance_to_player_meters - prev.distance_to_player_meters).abs() >= 5.0
     }
 }

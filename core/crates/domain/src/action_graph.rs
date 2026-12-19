@@ -130,6 +130,23 @@ pub enum ActionKind {
     AttackTarget { target: String },
     /// Speak a short ambient line aloud in 3D space.
     SpeakAmbient { line: String },
+    /// Physically walk or run along navmesh to a loose ground/surface object (`item_ref_id`).
+    ApproachObject {
+        item_ref_id: String,
+        #[serde(default)]
+        item_name: String,
+        #[serde(default = "default_stop_distance")]
+        stop_distance_m: f32,
+        #[serde(default)]
+        pace: MovementPace,
+    },
+    /// Physically pick up a loose ground/surface object (`item_ref_id`) into the actor's inventory.
+    /// Must only succeed when the actor is physically within reach (`<= 2.5m`).
+    PickupItem {
+        item_ref_id: String,
+        #[serde(default)]
+        item_name: String,
+    },
     /// Pause execution briefly (or defer if waiting for another event).
     WaitSeconds {
         #[serde(default = "default_wait_seconds")]
@@ -540,7 +557,7 @@ pub struct ActionPlanExecutionRecord {
     pub finished_at_ms: Option<u64>,
 }
 
-/// Game-agnostic port bridging `ActionGraphRunner` to any game runtime (Skyrim SKSE,
+/// Game-agnostic port bridging `ActionGraphRunner` to any game runtime (RPG, immersive sim,
 /// future S.T.A.L.K.E.R. bridge, headless sim, or unit-test mock).
 #[async_trait]
 pub trait ActionExecutionPort: Send + Sync {
@@ -634,6 +651,24 @@ impl ActionGraphRunner {
                 target: subst(target),
             },
             ActionKind::SpeakAmbient { line } => ActionKind::SpeakAmbient { line: subst(line) },
+            ActionKind::ApproachObject {
+                item_ref_id,
+                item_name,
+                stop_distance_m,
+                pace,
+            } => ActionKind::ApproachObject {
+                item_ref_id: subst(item_ref_id),
+                item_name: subst(item_name),
+                stop_distance_m: *stop_distance_m,
+                pace: *pace,
+            },
+            ActionKind::PickupItem {
+                item_ref_id,
+                item_name,
+            } => ActionKind::PickupItem {
+                item_ref_id: subst(item_ref_id),
+                item_name: subst(item_name),
+            },
             ActionKind::WaitSeconds { seconds } => ActionKind::WaitSeconds { seconds: *seconds },
         }
     }
@@ -760,6 +795,8 @@ fn action_kind_label(action: &ActionKind) -> &'static str {
         ActionKind::FleeFrom { .. } => "flee_from",
         ActionKind::AttackTarget { .. } => "attack_target",
         ActionKind::SpeakAmbient { .. } => "speak_ambient",
+        ActionKind::ApproachObject { .. } => "approach_object",
+        ActionKind::PickupItem { .. } => "pickup_item",
         ActionKind::WaitSeconds { .. } => "wait_seconds",
     }
 }
@@ -970,6 +1007,8 @@ mod tests {
                 ActionKind::ReportToAuthority { authority, .. } => authority.clone(),
                 ActionKind::FleeFrom { threat, .. } => threat.clone(),
                 ActionKind::SpeakAmbient { line } => line.clone(),
+                ActionKind::ApproachObject { item_ref_id, .. } => format!("obj:{item_ref_id}"),
+                ActionKind::PickupItem { item_ref_id, .. } => format!("pickup:{item_ref_id}"),
                 ActionKind::WaitSeconds { seconds } => format!("wait:{seconds}s"),
             };
             self.executed_targets.lock().unwrap().push(target_label);

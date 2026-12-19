@@ -535,7 +535,9 @@ bool AudioDeviceManager::PostPttWavToSidecar(const std::vector<uint8_t>& wavByte
     if (wavBytes.size() <= 44) return false;
     HINTERNET hSession = WinHttpOpen(L"SkyrimAIVoiceMod-PTT/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
     if (!hSession) return false;
-    WinHttpSetTimeouts(hSession, 3000, 3000, 15000, 25000);
+    // 90s receive timeout: PTT upload waits for STT + LLM + GPU OmniVoice synthesis even during
+    // long utterances or concurrent banter synthesis (fixes WinHTTP err=12002 false-timeout HUD error).
+    WinHttpSetTimeouts(hSession, 3000, 5000, 30000, 90000);
 
     HINTERNET hConnect = WinHttpConnect(hSession, L"127.0.0.1", 17421, 0);
     if (!hConnect) {

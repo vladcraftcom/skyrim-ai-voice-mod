@@ -5,13 +5,15 @@ mod process_manager;
 
 use adapter_transport_ws::EnvHttpDebugCallback;
 use config::{
-    detect_ollama_binary, detect_project_root, is_local_host, world_language_label, AdapterChoice,
-    LIVE_FAST_MODELS, LauncherConfig, OPENAI_MODELS, RECOMMENDED_OLLAMA_MODELS, VoiceEngineChoice,
-    WORLD_LANGUAGES,
+    detect_ollama_binary, detect_project_root, detect_skse_loader, is_local_host,
+    world_language_label, AdapterChoice, AdapterInstallStatus, LIVE_FAST_MODELS, LauncherConfig,
+    OPENAI_MODELS, RECOMMENDED_OLLAMA_MODELS, VoiceEngineChoice, WORLD_LANGUAGES,
 };
 use domain::DebugCallbackPort;
 use eframe::egui;
-use process_manager::{ConnectionTestResult, LauncherController, StackStatus};
+use process_manager::{
+    run_installer_script, ConnectionTestResult, LauncherController, StackStatus,
+};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Command;
@@ -23,11 +25,16 @@ enum AsyncEvent {
     StopFinished,
     PullFinished(Result<String, String>),
     VoiceNodesChecked(String),
+    InstallFinished {
+        adapter: String,
+        result: Result<(), String>,
+    },
 }
 
 struct SkyrimAiLauncherApp {
     project_root: PathBuf,
     cfg: LauncherConfig,
+    install_status: AdapterInstallStatus,
     controller: Arc<tokio::sync::Mutex<LauncherController>>,
     logs: Arc<Mutex<VecDeque<String>>>,
     runtime: Arc<tokio::runtime::Runtime>,
@@ -47,6 +54,7 @@ impl SkyrimAiLauncherApp {
     fn new() -> Self {
         let project_root = detect_project_root();
         let cfg = LauncherConfig::load_or_default(&project_root);
+        let install_status = AdapterInstallStatus::detect(&project_root, &cfg);
         let debug_cb: Arc<dyn DebugCallbackPort> = Arc::new(EnvHttpDebugCallback::from_env());
         let controller = LauncherController::new(debug_cb.clone());
         let logs = controller.logs_handle();
@@ -61,6 +69,7 @@ impl SkyrimAiLauncherApp {
         let mut app = Self {
             project_root,
             cfg,
+            install_status,
             controller: Arc::new(tokio::sync::Mutex::new(controller)),
             logs,
             runtime,
@@ -80,12 +89,71 @@ impl SkyrimAiLauncherApp {
         app
     }
 
+    fn selected_stack_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if self.cfg.adapter == AdapterChoice::Ollama {
+            parts.push("Ollama");
+        }
+        if self.cfg.voice_engine == VoiceEngineChoice::LocalOmniVoice {
+            parts.push("OmniVoice CUDA");
+        }
+        if self.cfg.voice_engine == VoiceEngineChoice::LocalXttsCuda {
+            parts.push("XTTS-v2 CUDA");
+        }
+        if self.cfg.rvc_enabled {
+            parts.push("RVC v2");
+        }
+        parts.push("Sidecar");
+        parts.join(" + ")
+    }
+
+    fn trigger_install_adapter(&mut self, adapter: &'static str, script_rel_path: &'static str) {
+        self.show_logs = true;
+        self.busy_action = Some(format!("Installing {adapter} (see Logs)..."));
+        let root = self.project_root.clone();
+        let logs = self.logs.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = run_installer_script(adapter, script_rel_path, &root, logs);
+            let _ = tx.send(AsyncEvent::InstallFinished {
+                adapter: adapter.to_string(),
+                result,
+            });
+        });
+    }
+
+    fn trigger_launch_skyrim(&mut self) {
+        let Some(skse) = detect_skse_loader() else {
+            if let Ok(mut g) = self.logs.lock() {
+                g.push_back("[launcher] skse64_loader.exe not found in standard Steam library paths.".to_string());
+            }
+            return;
+        };
+        let mut cmd = Command::new(&skse);
+        if let Some(dir) = skse.parent() {
+            cmd.current_dir(dir);
+        }
+        match cmd.spawn() {
+            Ok(_) => {
+                if let Ok(mut g) = self.logs.lock() {
+                    g.push_back(format!("[launcher] Launched Skyrim SE via {}", skse.display()));
+                }
+            }
+            Err(e) => {
+                if let Ok(mut g) = self.logs.lock() {
+                    g.push_back(format!("[launcher] Failed to launch SKSE: {e}"));
+                }
+            }
+        }
+    }
+
     fn emit_ports_configured(&self) {
         let cb = self.debug_cb.clone();
         let payload = serde_json::json!({
             "sidecar_addr": self.cfg.sidecar_addr,
             "dashboard_addr": self.cfg.dashboard_addr,
             "xtts_server_url": self.cfg.xtts_server_url,
+            "omnivoice_server_url": self.cfg.omnivoice_server_url,
             "rvc_server_url": self.cfg.rvc_server_url,
         });
         self.runtime.spawn(async move {
@@ -94,7 +162,8 @@ impl SkyrimAiLauncherApp {
     }
 
     fn trigger_check_voice_nodes(&mut self) {
-        self.voice_nodes_status = Some("Checking XTTS & RVC...".to_string());
+        self.voice_nodes_status = Some("Checking OmniVoice, XTTS & RVC...".to_string());
+        let omni_url = self.cfg.omnivoice_server_url.trim_end_matches('/').to_string();
         let xtts_url = self.cfg.xtts_server_url.trim_end_matches('/').to_string();
         let rvc_url = self.cfg.rvc_server_url.trim_end_matches('/').to_string();
         let tx = self.tx.clone();
@@ -124,9 +193,9 @@ impl SkyrimAiLauncherApp {
                     }
                 }
             };
-            let (xtts_st, rvc_st) = tokio::join!(probe(xtts_url), probe(rvc_url));
+            let (omni_st, xtts_st, rvc_st) = tokio::join!(probe(omni_url), probe(xtts_url), probe(rvc_url));
             let _ = tx.send(AsyncEvent::VoiceNodesChecked(format!(
-                "XTTS: {xtts_st}  |  RVC: {rvc_st}"
+                "OmniVoice: {omni_st}  |  XTTS: {xtts_st}  |  RVC: {rvc_st}"
             )));
         });
     }
@@ -147,7 +216,8 @@ impl SkyrimAiLauncherApp {
     fn trigger_start(&mut self) {
         let _ = self.cfg.save(&self.project_root);
         self.emit_ports_configured();
-        self.busy_action = Some("Starting AI stack...".to_string());
+        let stack_label = self.selected_stack_summary();
+        self.busy_action = Some(format!("Starting {stack_label}..."));
         let cfg = self.cfg.clone();
         let root = self.project_root.clone();
         let controller = self.controller.clone();
@@ -256,6 +326,15 @@ impl SkyrimAiLauncherApp {
                 }
                 AsyncEvent::VoiceNodesChecked(status) => {
                     self.voice_nodes_status = Some(status);
+                }
+                AsyncEvent::InstallFinished { adapter, result } => {
+                    self.busy_action = None;
+                    self.install_status = AdapterInstallStatus::detect(&self.project_root, &self.cfg);
+                    if let Err(err) = result {
+                        if let Ok(mut g) = self.logs.lock() {
+                            g.push_back(format!("[installer:{adapter}] FAILED: {err}"));
+                        }
+                    }
                 }
             }
         }
@@ -422,26 +501,55 @@ impl eframe::App for SkyrimAiLauncherApp {
                     // Row 4b: Voice Engine Dropdown (Cloud OpenAI / Local XTTS-v2 CUDA / Local Lightweight CPU)
                     ui.label("Voice Engine:");
                     ui.add_enabled_ui(inputs_enabled, |ui| {
-                        let prev_ve = self.cfg.voice_engine;
-                        egui::ComboBox::from_id_salt("voice_engine_combo")
-                            .selected_text(self.cfg.voice_engine.label())
-                            .width(260.0)
-                            .show_ui(ui, |ui| {
-                                for choice in [
-                                    VoiceEngineChoice::CloudOpenAi,
-                                    VoiceEngineChoice::LocalXttsCuda,
-                                    VoiceEngineChoice::LocalLightweightCpu,
-                                ] {
-                                    ui.selectable_value(
-                                        &mut self.cfg.voice_engine,
-                                        choice,
-                                        choice.label(),
+                        ui.horizontal(|ui| {
+                            let prev_ve = self.cfg.voice_engine;
+                            egui::ComboBox::from_id_salt("voice_engine_combo")
+                                .selected_text(self.cfg.voice_engine.label())
+                                .width(235.0)
+                                .show_ui(ui, |ui| {
+                                    for choice in [
+                                        VoiceEngineChoice::CloudOpenAi,
+                                        VoiceEngineChoice::LocalOmniVoice,
+                                        VoiceEngineChoice::LocalXttsCuda,
+                                        VoiceEngineChoice::LocalLightweightCpu,
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut self.cfg.voice_engine,
+                                            choice,
+                                            choice.label(),
+                                        );
+                                    }
+                                });
+                            if self.cfg.voice_engine != prev_ve {
+                                let _ = self.cfg.save(&self.project_root);
+                            }
+                            if self.cfg.voice_engine == VoiceEngineChoice::LocalOmniVoice {
+                                let (badge, color, btn_lbl) =
+                                    if self.install_status.omnivoice_installed {
+                                        ("Installed", egui::Color32::from_rgb(76, 195, 118), "Reinstall")
+                                    } else {
+                                        ("Missing", egui::Color32::from_rgb(235, 185, 75), "Install OmniVoice")
+                                    };
+                                ui.colored_label(color, badge);
+                                if ui.small_button(btn_lbl).clicked() {
+                                    self.trigger_install_adapter(
+                                        "OmniVoice",
+                                        "scripts/setup-omnivoice-cuda.ps1",
                                     );
                                 }
-                            });
-                        if self.cfg.voice_engine != prev_ve {
-                            let _ = self.cfg.save(&self.project_root);
-                        }
+                            }
+                            if self.cfg.voice_engine == VoiceEngineChoice::LocalXttsCuda {
+                                let (badge, color, btn_lbl) = if self.install_status.xtts_installed {
+                                    ("Installed", egui::Color32::from_rgb(76, 195, 118), "Reinstall")
+                                } else {
+                                    ("Missing", egui::Color32::from_rgb(235, 185, 75), "Install XTTS")
+                                };
+                                ui.colored_label(color, badge);
+                                if ui.small_button(btn_lbl).clicked() {
+                                    self.trigger_install_adapter("XTTS", "scripts/setup-xtts-cuda.ps1");
+                                }
+                            }
+                        });
                     });
                     ui.end_row();
 
@@ -451,20 +559,19 @@ impl eframe::App for SkyrimAiLauncherApp {
                         ui.horizontal(|ui| {
                             if ui
                                 .checkbox(&mut self.cfg.rvc_enabled, "Enable RVC (.pth)")
-                                .on_hover_text("Pipes OpenAI Realtime 24kHz PCM chunks through local/Docker RVC v2 Skyrim voice models (127.0.0.1:17426 or remote LAN Linux IP).")
+                                .on_hover_text("Pipes NPC voice through local/Docker RVC v2 Skyrim voice models. Pressing Start automatically launches local rvc_server when enabled!")
                                 .changed()
                             {
                                 let _ = self.cfg.save(&self.project_root);
                             }
-                            if self.cfg.rvc_enabled {
-                                let resp = ui.add(
-                                    egui::TextEdit::singleline(&mut self.cfg.rvc_server_url)
-                                        .desired_width(175.0)
-                                        .hint_text("http://127.0.0.1:17426"),
-                                );
-                                if resp.changed() {
-                                    let _ = self.cfg.save(&self.project_root);
-                                }
+                            let (badge, color, btn_lbl) = if self.install_status.rvc_installed {
+                                ("Installed", egui::Color32::from_rgb(76, 195, 118), "Reinstall")
+                            } else {
+                                ("Missing", egui::Color32::from_rgb(235, 185, 75), "Install RVC")
+                            };
+                            ui.colored_label(color, badge);
+                            if ui.small_button(btn_lbl).clicked() {
+                                self.trigger_install_adapter("RVC", "scripts/setup-rvc-cuda.ps1");
                             }
                         });
                     });
@@ -521,6 +628,16 @@ impl eframe::App for SkyrimAiLauncherApp {
                                                 egui::TextEdit::singleline(&mut self.cfg.dashboard_addr)
                                                     .desired_width(190.0)
                                                     .hint_text("0.0.0.0:17421"),
+                                            )
+                                            .changed();
+                                        ui.end_row();
+
+                                        ui.label("OmniVoice URL:");
+                                        changed |= ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut self.cfg.omnivoice_server_url)
+                                                    .desired_width(190.0)
+                                                    .hint_text("http://127.0.0.1:8789"),
                                             )
                                             .changed();
                                         ui.end_row();
@@ -669,29 +786,50 @@ impl eframe::App for SkyrimAiLauncherApp {
 
             ui.add_space(12.0);
 
-            // Primary Start / Stop buttons
+            // Primary Start / Stop / Launch Skyrim buttons
+            let stack_summary = self.selected_stack_summary();
             ui.horizontal(|ui| {
                 let start_btn = egui::Button::new(
-                    egui::RichText::new("  Start  ").size(16.0).strong(),
+                    egui::RichText::new("  Start Stack  ").size(15.0).strong(),
                 )
                 .fill(egui::Color32::from_rgb(42, 138, 82))
                 .min_size(egui::vec2(140.0, 36.0));
-                if ui.add_enabled(inputs_enabled, start_btn).clicked() {
+                if ui
+                    .add_enabled(inputs_enabled, start_btn)
+                    .on_hover_text(format!("Starts all selected adapters: {stack_summary}"))
+                    .clicked()
+                {
                     self.trigger_start();
                 }
 
-                ui.add_space(10.0);
+                ui.add_space(8.0);
 
                 let stop_btn = egui::Button::new(
-                    egui::RichText::new("  Stop  ").size(16.0).strong(),
+                    egui::RichText::new("  Stop All  ").size(15.0).strong(),
                 )
                 .fill(egui::Color32::from_rgb(175, 52, 52))
-                .min_size(egui::vec2(140.0, 36.0));
+                .min_size(egui::vec2(120.0, 36.0));
                 if ui
-                    .add_enabled(status.running && self.busy_action.is_none(), stop_btn)
+                    .add_enabled(self.busy_action.is_none(), stop_btn)
+                    .on_hover_text("Stops Sidecar, OmniVoice, RVC, XTTS, and Ollama cleanly (zero orphans)")
                     .clicked()
                 {
                     self.trigger_stop();
+                }
+
+                ui.add_space(8.0);
+
+                let game_btn = egui::Button::new(
+                    egui::RichText::new(" Launch Skyrim (SKSE) ").size(14.0).strong(),
+                )
+                .fill(egui::Color32::from_rgb(56, 102, 168))
+                .min_size(egui::vec2(165.0, 36.0));
+                if ui
+                    .add_enabled(self.install_status.skse_found, game_btn)
+                    .on_hover_text("Launches Skyrim Special Edition via skse64_loader.exe")
+                    .clicked()
+                {
+                    self.trigger_launch_skyrim();
                 }
             });
 
@@ -700,7 +838,43 @@ impl eframe::App for SkyrimAiLauncherApp {
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 if let Some(pid) = status.sidecar_pid {
-                    ui.label(format!("Sidecar PID: {pid}"));
+                    ui.colored_label(
+                        egui::Color32::from_rgb(76, 195, 118),
+                        format!("Sidecar PID: {pid}"),
+                    );
+                    ui.label("|");
+                }
+                if let Some(pid) = status.rvc_pid {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(76, 195, 118),
+                        format!("RVC PID: {pid}"),
+                    );
+                    ui.label("|");
+                } else if status.running && status.rvc_external {
+                    ui.colored_label(egui::Color32::from_rgb(76, 195, 118), "RVC: external");
+                    ui.label("|");
+                }
+                if let Some(pid) = status.omnivoice_pid {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(76, 195, 118),
+                        format!("OmniVoice PID: {pid}"),
+                    );
+                    ui.label("|");
+                } else if status.running && status.omnivoice_external {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(76, 195, 118),
+                        "OmniVoice: external",
+                    );
+                    ui.label("|");
+                }
+                if let Some(pid) = status.xtts_pid {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(76, 195, 118),
+                        format!("XTTS PID: {pid}"),
+                    );
+                    ui.label("|");
+                } else if status.running && status.xtts_external {
+                    ui.colored_label(egui::Color32::from_rgb(76, 195, 118), "XTTS: external");
                     ui.label("|");
                 }
                 if let Some(pid) = status.ollama_pid {
@@ -750,8 +924,8 @@ impl eframe::App for SkyrimAiLauncherApp {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([490.0, 460.0])
-            .with_min_inner_size([450.0, 380.0])
+            .with_inner_size([560.0, 640.0])
+            .with_min_inner_size([520.0, 500.0])
             .with_title("Skyrim AI Control Center"),
         ..Default::default()
     };

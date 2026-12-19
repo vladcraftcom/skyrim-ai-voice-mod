@@ -251,7 +251,8 @@ impl DialogueStateMachine {
             "[PASM PHASE: ACTION_DECISION | turn={turn_count} | eligible_tools={tool_list}] \
 You just spoke that reply aloud to the player. Now decide purely on side-effecting in-game or harness actions: \
 if your reply promised, agreed to, or requires one or more actions right now (for example giving gold with `give_currency`, requesting gold/items with `request_currency`/`request_item`, turning with `look_at`, adjusting your relationship rating with `adjust_relationship`, scheduling/cancelling a timer with `schedule_callback`/`cancel_callback`, sending a courier with `send_async_message`, or starting a quest with `start_template_quest`), invoke the native tool call(s) now (you may invoke multiple in parallel or chain them). \
-If NO action is needed, call NO tools and reply with exactly `NONE`. Never describe actions in text."
+If NO action is needed, call NO tools and reply with exactly `NONE`. Never describe actions in text. \
+STRICT GUARDRAIL: NEVER call `report_crime` or `attack_target` for news, warnings (like dragon sightings in Helgen), rumors, haggling, or mild rudeness — ONLY for explicit violent threats against people here or confessed real crimes."
         );
 
         (DialoguePhase::ActionDecision, augmentation)

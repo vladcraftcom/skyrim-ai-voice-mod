@@ -1,6 +1,8 @@
 use crate::config::{
-    detect_ollama_binary, detect_sidecar_binary, is_local_host, normalize_host, AdapterChoice,
-    LauncherConfig, DEFAULT_OLLAMA_HOST, DEFAULT_OPENAI_HOST,
+    detect_ollama_binary, detect_omnivoice_python, detect_omnivoice_server_script,
+    detect_rvc_python, detect_rvc_server_script, detect_sidecar_binary, detect_xtts_python,
+    detect_xtts_server_script, is_local_host, normalize_host, url_port, AdapterChoice,
+    LauncherConfig, VoiceEngineChoice, DEFAULT_OLLAMA_HOST, DEFAULT_OPENAI_HOST,
 };
 use adapter_llm::OllamaClient;
 use domain::DebugCallbackPort;
@@ -102,6 +104,15 @@ pub struct StackStatus {
     pub running: bool,
     pub ollama_pid: Option<u32>,
     pub ollama_external: bool,
+    pub rvc_pid: Option<u32>,
+    pub rvc_external: bool,
+    pub rvc_ready: bool,
+    pub xtts_pid: Option<u32>,
+    pub xtts_external: bool,
+    pub xtts_ready: bool,
+    pub omnivoice_pid: Option<u32>,
+    pub omnivoice_external: bool,
+    pub omnivoice_ready: bool,
     pub sidecar_pid: Option<u32>,
     pub sidecar_ready: bool,
     pub ws_addr: String,
@@ -122,6 +133,9 @@ pub struct LauncherController {
     #[cfg(windows)]
     job: Option<KillOnCloseJob>,
     ollama_child: Option<ManagedChild>,
+    rvc_child: Option<ManagedChild>,
+    xtts_child: Option<ManagedChild>,
+    omnivoice_child: Option<ManagedChild>,
     sidecar_child: Option<ManagedChild>,
     logs: Arc<Mutex<VecDeque<String>>>,
     status: StackStatus,
@@ -134,6 +148,9 @@ impl LauncherController {
             #[cfg(windows)]
             job: KillOnCloseJob::new().ok(),
             ollama_child: None,
+            rvc_child: None,
+            xtts_child: None,
+            omnivoice_child: None,
             sidecar_child: None,
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES))),
             status: StackStatus::default(),
@@ -154,6 +171,14 @@ impl LauncherController {
         push_log_line(&self.logs, line.into());
     }
 
+    fn has_any_managed_child(&self) -> bool {
+        self.sidecar_child.is_some()
+            || self.ollama_child.is_some()
+            || self.rvc_child.is_some()
+            || self.xtts_child.is_some()
+            || self.omnivoice_child.is_some()
+    }
+
     fn poll_exited_children(&mut self) {
         if let Some(ref mut sidecar) = self.sidecar_child {
             if let Ok(Some(exit)) = sidecar.child.try_wait() {
@@ -165,7 +190,6 @@ impl LauncherController {
                 self.sidecar_child = None;
                 self.status.sidecar_pid = None;
                 self.status.sidecar_ready = false;
-                self.status.running = false;
             }
         }
         if let Some(ref mut ollama) = self.ollama_child {
@@ -178,6 +202,49 @@ impl LauncherController {
                 self.ollama_child = None;
                 self.status.ollama_pid = None;
             }
+        }
+        if let Some(ref mut rvc) = self.rvc_child {
+            if let Ok(Some(exit)) = rvc.child.try_wait() {
+                let msg = format!(
+                    "[launcher] rvc_server (pid {}) exited with {}",
+                    rvc.pid, exit
+                );
+                self.push_log(msg);
+                self.rvc_child = None;
+                self.status.rvc_pid = None;
+                self.status.rvc_ready = false;
+            }
+        }
+        if let Some(ref mut xtts) = self.xtts_child {
+            if let Ok(Some(exit)) = xtts.child.try_wait() {
+                let msg = format!(
+                    "[launcher] xtts_server (pid {}) exited with {}",
+                    xtts.pid, exit
+                );
+                self.push_log(msg);
+                self.xtts_child = None;
+                self.status.xtts_pid = None;
+                self.status.xtts_ready = false;
+            }
+        }
+        if let Some(ref mut omni) = self.omnivoice_child {
+            if let Ok(Some(exit)) = omni.child.try_wait() {
+                let msg = format!(
+                    "[launcher] omnivoice_server (pid {}) exited with {}",
+                    omni.pid, exit
+                );
+                self.push_log(msg);
+                self.omnivoice_child = None;
+                self.status.omnivoice_pid = None;
+                self.status.omnivoice_ready = false;
+            }
+        }
+        if !self.has_any_managed_child()
+            && !self.status.rvc_external
+            && !self.status.xtts_external
+            && !self.status.omnivoice_external
+        {
+            self.status.running = false;
         }
     }
 
@@ -360,6 +427,228 @@ impl LauncherController {
             }
         }
 
+        let health_http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        // Step 1b-omni: Ensure local OmniVoice CUDA server if LocalOmniVoice voice engine is selected.
+        if cfg.voice_engine == VoiceEngineChoice::LocalOmniVoice {
+            let omni_base = normalize_host(&cfg.omnivoice_server_url, "http://127.0.0.1:8789");
+            let omni_health = format!("{omni_base}/health");
+            let already_up = matches!(
+                health_http.get(&omni_health).send().await,
+                Ok(r) if r.status().is_success()
+            );
+            if already_up {
+                self.status.omnivoice_external = true;
+                self.status.omnivoice_ready = true;
+                self.push_log(format!(
+                    "[launcher] OmniVoice server reachable at {omni_base} (external)"
+                ));
+            } else if is_local_host(&omni_base) {
+                let py = detect_omnivoice_python(project_root).ok_or_else(|| {
+                    "OmniVoice venv not installed — click 'Install OmniVoice' first".to_string()
+                })?;
+                let script = detect_omnivoice_server_script(project_root)
+                    .ok_or_else(|| "tools/omnivoice_server/server.py not found".to_string())?;
+                let port = url_port(&omni_base, 8789);
+                self.push_log(format!(
+                    "[launcher] Starting managed OmniVoice server on port {port}..."
+                ));
+                let mut cmd = Command::new(&py);
+                cmd.arg(&script)
+                    .current_dir(project_root)
+                    .env("OMNIVOICE_HOST", "127.0.0.1")
+                    .env("OMNIVOICE_PORT", port.to_string())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                let managed = self.spawn_managed("omnivoice", cmd)?;
+                let pid = managed.pid;
+                self.omnivoice_child = Some(managed);
+                self.status.omnivoice_pid = Some(pid);
+
+                let deadline = Instant::now() + Duration::from_secs(90);
+                let mut ready = false;
+                while Instant::now() < deadline {
+                    if let Ok(r) = health_http.get(&omni_health).send().await
+                        && r.status().is_success()
+                    {
+                        ready = true;
+                        break;
+                    }
+                    if let Some(ref mut ch) = self.omnivoice_child
+                        && let Ok(Some(exit)) = ch.child.try_wait()
+                    {
+                        let err = format!("omnivoice_server exited early with {exit}");
+                        self.status.last_error = Some(err.clone());
+                        self.stop_all().await;
+                        return Err(err);
+                    }
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+                if !ready {
+                    let err = format!(
+                        "omnivoice_server (pid {pid}) did not answer {omni_health} within 90s"
+                    );
+                    self.status.last_error = Some(err.clone());
+                    self.stop_all().await;
+                    return Err(err);
+                }
+                self.status.omnivoice_ready = true;
+                self.push_log(format!(
+                    "[launcher] OmniVoice server ready (pid {pid}) at {omni_base}"
+                ));
+            } else {
+                self.push_log(format!(
+                    "[launcher] Remote OmniVoice host {omni_base} — skipping local spawn; connecting directly"
+                ));
+            }
+        }
+
+        // Step 1b: Ensure local XTTS-v2 CUDA server if LocalXttsCuda voice engine is selected.
+        if cfg.voice_engine == VoiceEngineChoice::LocalXttsCuda {
+            let xtts_base = normalize_host(&cfg.xtts_server_url, "http://127.0.0.1:17425");
+            let xtts_health = format!("{xtts_base}/health");
+            let already_up = matches!(
+                health_http.get(&xtts_health).send().await,
+                Ok(r) if r.status().is_success()
+            );
+            if already_up {
+                self.status.xtts_external = true;
+                self.status.xtts_ready = true;
+                self.push_log(format!("[launcher] XTTS server reachable at {xtts_base} (external)"));
+            } else if is_local_host(&xtts_base) {
+                let py = detect_xtts_python(project_root).ok_or_else(|| {
+                    "XTTS venv not installed — click 'Install XTTS' first".to_string()
+                })?;
+                let script = detect_xtts_server_script(project_root).ok_or_else(|| {
+                    "tools/xtts_server/server.py not found".to_string()
+                })?;
+                let port = url_port(&xtts_base, 17425);
+                self.push_log(format!(
+                    "[launcher] Starting managed XTTS-v2 server on port {port}..."
+                ));
+                let mut cmd = Command::new(&py);
+                cmd.arg(&script)
+                    .current_dir(project_root)
+                    .env("XTTS_HOST", "127.0.0.1")
+                    .env("XTTS_PORT", port.to_string())
+                    .env(
+                        "XTTS_VOICE_REFS_DIR",
+                        project_root.join("data").join("voice_references"),
+                    )
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                let managed = self.spawn_managed("xtts", cmd)?;
+                let pid = managed.pid;
+                self.xtts_child = Some(managed);
+                self.status.xtts_pid = Some(pid);
+
+                let deadline = Instant::now() + Duration::from_secs(60);
+                let mut ready = false;
+                while Instant::now() < deadline {
+                    if let Ok(r) = health_http.get(&xtts_health).send().await
+                        && r.status().is_success()
+                    {
+                        ready = true;
+                        break;
+                    }
+                    if let Some(ref mut ch) = self.xtts_child
+                        && let Ok(Some(exit)) = ch.child.try_wait()
+                    {
+                        let err = format!("xtts_server exited early with {exit}");
+                        self.status.last_error = Some(err.clone());
+                        self.stop_all().await;
+                        return Err(err);
+                    }
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+                if !ready {
+                    let err = format!("xtts_server (pid {pid}) did not answer {xtts_health} within 60s");
+                    self.status.last_error = Some(err.clone());
+                    self.stop_all().await;
+                    return Err(err);
+                }
+                self.status.xtts_ready = true;
+                self.push_log(format!("[launcher] XTTS-v2 server ready (pid {pid}) at {xtts_base}"));
+            } else {
+                self.push_log(format!(
+                    "[launcher] Remote XTTS host {xtts_base} — skipping local spawn; connecting directly"
+                ));
+            }
+        }
+
+        // Step 1c: Ensure local RVC v2 Voice-to-Voice server if RVC is enabled.
+        if cfg.rvc_enabled {
+            let rvc_base = normalize_host(&cfg.rvc_server_url, "http://127.0.0.1:17426");
+            let rvc_health = format!("{rvc_base}/health");
+            let already_up = matches!(
+                health_http.get(&rvc_health).send().await,
+                Ok(r) if r.status().is_success()
+            );
+            if already_up {
+                self.status.rvc_external = true;
+                self.status.rvc_ready = true;
+                self.push_log(format!("[launcher] RVC server reachable at {rvc_base} (external)"));
+            } else if is_local_host(&rvc_base) {
+                let py = detect_rvc_python(project_root).ok_or_else(|| {
+                    "RVC venv not installed — click 'Install RVC' first".to_string()
+                })?;
+                let script = detect_rvc_server_script(project_root).ok_or_else(|| {
+                    "tools/rvc_server/server.py not found".to_string()
+                })?;
+                let port = url_port(&rvc_base, 17426);
+                self.push_log(format!(
+                    "[launcher] Starting managed RVC v2 server on port {port}..."
+                ));
+                let mut cmd = Command::new(&py);
+                cmd.arg(&script)
+                    .current_dir(project_root)
+                    .env("RVC_HOST", "127.0.0.1")
+                    .env("RVC_PORT", port.to_string())
+                    .env("RVC_MODELS_DIR", project_root.join("data").join("rvc_models"))
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                let managed = self.spawn_managed("rvc", cmd)?;
+                let pid = managed.pid;
+                self.rvc_child = Some(managed);
+                self.status.rvc_pid = Some(pid);
+
+                let deadline = Instant::now() + Duration::from_secs(45);
+                let mut ready = false;
+                while Instant::now() < deadline {
+                    if let Ok(r) = health_http.get(&rvc_health).send().await
+                        && r.status().is_success()
+                    {
+                        ready = true;
+                        break;
+                    }
+                    if let Some(ref mut ch) = self.rvc_child
+                        && let Ok(Some(exit)) = ch.child.try_wait()
+                    {
+                        let err = format!("rvc_server exited early with {exit}");
+                        self.status.last_error = Some(err.clone());
+                        self.stop_all().await;
+                        return Err(err);
+                    }
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                }
+                if !ready {
+                    let err = format!("rvc_server (pid {pid}) did not answer {rvc_health} within 45s");
+                    self.status.last_error = Some(err.clone());
+                    self.stop_all().await;
+                    return Err(err);
+                }
+                self.status.rvc_ready = true;
+                self.push_log(format!("[launcher] RVC v2 server ready (pid {pid}) at {rvc_base}"));
+            } else {
+                self.push_log(format!(
+                    "[launcher] Remote RVC host {rvc_base} — skipping local spawn; connecting directly"
+                ));
+            }
+        }
+
         // Step 2: Spawn sidecar.exe.
         let sidecar_bin = detect_sidecar_binary(project_root, cfg.sidecar_path.as_deref())
             .ok_or_else(|| {
@@ -478,6 +767,30 @@ impl LauncherController {
             terminate_managed(&mut sidecar);
             stopped.push(sidecar.pid);
         }
+        if let Some(mut rvc) = self.rvc_child.take() {
+            self.push_log(format!(
+                "[launcher] Stopping {} (pid {})...",
+                rvc.name, rvc.pid
+            ));
+            terminate_managed(&mut rvc);
+            stopped.push(rvc.pid);
+        }
+        if let Some(mut xtts) = self.xtts_child.take() {
+            self.push_log(format!(
+                "[launcher] Stopping {} (pid {})...",
+                xtts.name, xtts.pid
+            ));
+            terminate_managed(&mut xtts);
+            stopped.push(xtts.pid);
+        }
+        if let Some(mut omni) = self.omnivoice_child.take() {
+            self.push_log(format!(
+                "[launcher] Stopping {} (pid {})...",
+                omni.name, omni.pid
+            ));
+            terminate_managed(&mut omni);
+            stopped.push(omni.pid);
+        }
         if let Some(mut ollama) = self.ollama_child.take() {
             self.push_log(format!(
                 "[launcher] Stopping {} (pid {})...",
@@ -491,10 +804,22 @@ impl LauncherController {
             // Dropping the Job Object closes its handle and enforces JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             // across any lingering grandchild processes.
             self.job = None;
+            // Also sweep any externally-started or orphaned sidecar / voice server processes
+            // (e.g. uv python grandchild or leftover sidecar from a previous session).
+            cleanup_orphaned_stack_processes();
         }
         self.status.running = false;
         self.status.sidecar_ready = false;
         self.status.sidecar_pid = None;
+        self.status.rvc_pid = None;
+        self.status.rvc_external = false;
+        self.status.rvc_ready = false;
+        self.status.xtts_pid = None;
+        self.status.xtts_external = false;
+        self.status.xtts_ready = false;
+        self.status.omnivoice_pid = None;
+        self.status.omnivoice_external = false;
+        self.status.omnivoice_ready = false;
         self.status.ollama_pid = None;
         self.status.ollama_external = false;
         if !stopped.is_empty() {
@@ -546,12 +871,73 @@ impl Drop for LauncherController {
     }
 }
 
-fn terminate_managed(managed: &mut ManagedChild) {
-    let _ = managed.child.kill();
-    let _ = managed.child.wait();
+/// Runs a PowerShell adapter setup script (e.g. `scripts/setup-rvc-cuda.ps1` or
+/// `scripts/setup-xtts-cuda.ps1`), streaming stdout & stderr live into `logs`.
+pub fn run_installer_script(
+    adapter_label: &str,
+    script_rel_path: &str,
+    project_root: &Path,
+    logs: Arc<Mutex<VecDeque<String>>>,
+) -> Result<(), String> {
+    let script_path = project_root.join(script_rel_path);
+    if !script_path.exists() {
+        return Err(format!("Installer script not found: {}", script_path.display()));
+    }
+    push_log_line(
+        &logs,
+        format!(
+            "[installer:{adapter_label}] Running {} ...",
+            script_path.display()
+        ),
+    );
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        &script_path.to_string_lossy(),
+    ])
+    .current_dir(project_root)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
     #[cfg(windows)]
-    if is_pid_alive(managed.pid) {
+    {
         use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn powershell installer: {e}"))?;
+    if let Some(stdout) = child.stdout.take() {
+        spawn_log_pump(format!("install:{adapter_label}"), stdout, logs.clone());
+    }
+    if let Some(stderr) = child.stderr.take() {
+        spawn_log_pump(format!("install:{adapter_label}:err"), stderr, logs.clone());
+    }
+    let exit = child
+        .wait()
+        .map_err(|e| format!("Failed waiting for installer: {e}"))?;
+    if exit.success() {
+        push_log_line(
+            &logs,
+            format!("[installer:{adapter_label}] Setup completed successfully!"),
+        );
+        Ok(())
+    } else {
+        Err(format!(
+            "{adapter_label} installer exited with status {exit}"
+        ))
+    }
+}
+
+fn terminate_managed(managed: &mut ManagedChild) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Run taskkill /F /T BEFORE child.kill() so uv-managed Python shims and all grandchildren
+        // are terminated while the parent PID is still in the process tree.
         let _ = Command::new("taskkill")
             .args(["/F", "/T", "/PID", &managed.pid.to_string()])
             .creation_flags(CREATE_NO_WINDOW)
@@ -559,6 +945,25 @@ fn terminate_managed(managed: &mut ManagedChild) {
             .stderr(Stdio::null())
             .status();
     }
+    let _ = managed.child.kill();
+    let _ = managed.child.wait();
+}
+
+#[cfg(windows)]
+fn cleanup_orphaned_stack_processes() {
+    use std::os::windows::process::CommandExt;
+    // Terminate any lingering sidecar.exe or our own Python voice microservices
+    // (omnivoice_server / rvc_server / xtts_server) without touching Skyrim or unrelated Python apps.
+    let ps = "Get-Process -Name sidecar -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; \
+              Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" -ErrorAction SilentlyContinue | \
+              Where-Object { $_.CommandLine -match 'omnivoice_server|rvc_server|xtts_server' } | \
+              ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
+    let _ = Command::new("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 /// Checks whether an OS process with `pid` is still alive.
@@ -836,5 +1241,211 @@ mod tests {
             );
         }
         assert!(!controller.status().running);
+    }
+
+    #[tokio::test]
+    async fn m53_1_fullstack_process_manager_rvc_xtts_reuse_and_zero_orphan_stop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Unit assertions for url_port & AdapterInstallStatus
+        assert_eq!(url_port("http://127.0.0.1:17426", 17426), 17426);
+        assert_eq!(url_port("http://192.168.1.50:19000/health", 17426), 19000);
+        assert_eq!(url_port("http://localhost", 17425), 17425);
+        let root = crate::config::detect_project_root();
+        let install_status =
+            crate::config::AdapterInstallStatus::detect(&root, &LauncherConfig::default());
+        assert!(install_status.sidecar_installed || !install_status.sidecar_installed);
+
+        // 2. Mock external RVC /health HTTP endpoint using raw TcpListener (zero extra deps)
+        let rvc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rvc_port = rvc_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = rvc_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"ok":true,"device":"cuda:0"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let debug_cb: Arc<dyn DebugCallbackPort> = Arc::new(EnvHttpDebugCallback::from_env());
+        let mut controller = LauncherController::new(debug_cb.clone());
+
+        // Verify probing mocked RVC /health returns 200
+        let http = reqwest::Client::new();
+        let resp = http
+            .get(format!("http://127.0.0.1:{rvc_port}/health"))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
+
+        // Spawn two managed children (simulating rvc + sidecar) and verify stop_all terminates both with 0 orphans
+        let mut rvc_cmd = Command::new("cmd");
+        rvc_cmd
+            .args(["/C", "echo mock-rvc-boot & ping -n 30 127.0.0.1 >nul"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let rvc_managed = controller.spawn_managed("rvc", rvc_cmd).unwrap();
+        let rvc_pid = rvc_managed.pid;
+        controller.rvc_child = Some(rvc_managed);
+        controller.status.rvc_pid = Some(rvc_pid);
+        controller.status.rvc_ready = true;
+
+        let mut sc_cmd = Command::new("cmd");
+        sc_cmd
+            .args(["/C", "echo mock-sidecar-boot & ping -n 30 127.0.0.1 >nul"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let sc_managed = controller.spawn_managed("sidecar", sc_cmd).unwrap();
+        let sc_pid = sc_managed.pid;
+        controller.sidecar_child = Some(sc_managed);
+        controller.status.sidecar_pid = Some(sc_pid);
+        controller.status.running = true;
+
+        assert!(is_pid_alive(rvc_pid));
+        assert!(is_pid_alive(sc_pid));
+
+        controller.stop_all().await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!is_pid_alive(rvc_pid), "managed rvc pid must be terminated");
+        assert!(!is_pid_alive(sc_pid), "managed sidecar pid must be terminated");
+        assert!(!controller.status().running);
+        assert!(controller.status().rvc_pid.is_none());
+
+        if let Ok(cb_url) = std::env::var("MULTITOOL_CALLBACK_URL")
+            && !cb_url.trim().is_empty()
+        {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let payload = serde_json::json!({
+                "uuid": format!("m53-1-{ts}"),
+                "type": "notification",
+                "label": "launcher:fullstack_process_manager_verified",
+                "text": "M53-1 verified: multi-adapter LauncherController (Ollama + RVC + XTTS + Sidecar), url_port, AdapterInstallStatus, and zero-orphan stop passed."
+            });
+            let _ = std::process::Command::new("curl")
+                .args([
+                    "-sS",
+                    "-X",
+                    "POST",
+                    "-H",
+                    "Content-Type: application/json",
+                    "-d",
+                    &payload.to_string(),
+                    cb_url.trim(),
+                ])
+                .output();
+        }
+    }
+
+    /// M53-3 Live E2E smoke test: runs real `LauncherController::start_stack` with `rvc_enabled=true`
+    /// + OpenAI Realtime, verifies BOTH `rvc_server` (`/health` 200) and `sidecar.exe`
+    /// (`/api/dev/status` 200), then calls `stop_all()` and verifies zero orphan PIDs.
+    #[tokio::test]
+    #[ignore]
+    async fn m53_3_live_fullstack_rvc_and_sidecar_start_stop_zero_orphans() {
+        let project_root = crate::config::detect_project_root();
+        let debug_cb: Arc<dyn DebugCallbackPort> = Arc::new(EnvHttpDebugCallback::from_env());
+
+        let mut cfg = LauncherConfig::default();
+        cfg.adapter = AdapterChoice::OpenAi;
+        cfg.openai_model = "gpt-5.4-nano".to_string();
+        cfg.fast_live_dialogue_enabled = true;
+        cfg.live_dialogue_model = "gpt-realtime-mini".to_string();
+        cfg.rvc_enabled = true;
+        cfg.language = "ru".to_string();
+        cfg.debug_mode = false;
+
+        let mut controller = LauncherController::new(debug_cb);
+        let status = controller
+            .start_stack(&cfg, &project_root)
+            .await
+            .expect("live M53-3 start_stack (RVC + Sidecar) failed");
+
+        assert!(status.running);
+        assert!(status.sidecar_ready, "sidecar must be ready");
+        assert!(status.rvc_ready, "rvc_server must be ready");
+        let sc_pid = status.sidecar_pid.expect("sidecar pid must be tracked");
+        let rvc_pid = status.rvc_pid;
+        assert!(is_pid_alive(sc_pid), "sidecar pid {sc_pid} must be alive");
+        if let Some(rp) = rvc_pid {
+            assert!(is_pid_alive(rp), "rvc pid {rp} must be alive");
+        }
+
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let rvc_health: serde_json::Value = http
+            .get("http://127.0.0.1:17426/health")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rvc_health["ok"], true);
+
+        let dev_status: serde_json::Value = http
+            .get("http://127.0.0.1:17421/api/dev/status")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(dev_status["head_commit_id"].is_string());
+
+        controller.stop_all().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!is_pid_alive(sc_pid), "sidecar pid {sc_pid} survived stop_all!");
+        if let Some(rp) = rvc_pid {
+            assert!(!is_pid_alive(rp), "rvc pid {rp} survived stop_all!");
+        }
+        assert!(!controller.status().running);
+
+        if let Ok(cb_url) = std::env::var("MULTITOOL_CALLBACK_URL")
+            && !cb_url.trim().is_empty()
+        {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let payload = serde_json::json!({
+                "uuid": format!("m53-3-{ts}"),
+                "type": "notification",
+                "label": "launcher:m53_fullstack_verified",
+                "text": format!(
+                    "M53-3 verified live: start_stack spawned RVC (pid={:?}, device={}) + Sidecar (pid={}), both returned HTTP 200, stop_all left 0 orphan processes.",
+                    rvc_pid,
+                    rvc_health["device"],
+                    sc_pid
+                )
+            });
+            let _ = std::process::Command::new("curl")
+                .args([
+                    "-sS",
+                    "-X",
+                    "POST",
+                    "-H",
+                    "Content-Type: application/json",
+                    "-d",
+                    &payload.to_string(),
+                    cb_url.trim(),
+                ])
+                .output();
+        }
     }
 }

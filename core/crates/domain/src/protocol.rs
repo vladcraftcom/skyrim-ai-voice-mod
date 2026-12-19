@@ -296,6 +296,8 @@ pub enum GameCommand {
         audio_path: Option<String>,
         duration_ms: u64,
         voice_profile: Option<VoiceProfile>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        listener_npc_id: Option<EntityId>,
     },
     ExecuteWorldAction {
         request_id: String,
@@ -470,6 +472,30 @@ pub enum GameCommand {
         distance_meters: f32,
         #[serde(default = "default_pace_sprint")]
         pace: String,
+    },
+    /// M54-2 (journal#934): Game-agnostic behavioral primitive command asking the game adapter
+    /// to physically walk/run `npc_id` along navmesh toward a loose ground/surface object (`item_ref_id`)
+    /// and emit `CommandAck("approach_object", true, ...)` upon arrival.
+    ApproachObject {
+        request_id: String,
+        npc_id: EntityId,
+        item_ref_id: EntityId,
+        #[serde(default = "default_approach_walk_speed")]
+        walk_speed: f32,
+        #[serde(default = "default_approach_stop_distance")]
+        stop_distance_m: f32,
+        #[serde(default = "default_pace_walk")]
+        pace: String,
+    },
+    /// M54-2 (journal#934): Game-agnostic behavioral primitive command asking the game adapter
+    /// to physically pick up a loose ground/surface object (`item_ref_id`) into `npc_id`'s inventory.
+    /// Must fail with `CommandAck("pickup_item", false, "too_far")` if distance exceeds 2.5m.
+    PickupItem {
+        request_id: String,
+        npc_id: EntityId,
+        item_ref_id: EntityId,
+        #[serde(default)]
+        item_name: String,
     },
     /// Autonomous Dev Router: toggles player God Mode (`tgm`) for safe live E2E combat testing (M14-1, journal#300).
     SetGodMode {

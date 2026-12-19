@@ -57,6 +57,22 @@ pub enum EpistemicProvenance {
         speaker_name: String,
         location_id: String,
     },
+    /// Multi-tagged testimony shared directly by the protagonist (Milestone 56 / journal#996).
+    PlayerTestimony {
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default)]
+        corroborated: bool,
+    },
+    /// Word-of-mouth rumor, local news, or deliberate bait shared via `spread_word` (Milestone 58 / journal#1013, #1018).
+    SeededRumor {
+        #[serde(default)]
+        seeder_name: String,
+        #[serde(default)]
+        rumor_kind: String,
+        #[serde(default)]
+        is_bait: bool,
+    },
     /// Canonical world lore / baseline settlement knowledge.
     CanonicalKnowledge,
 }
@@ -90,6 +106,34 @@ impl EpistemicProvenance {
                 speaker_name,
                 location_id,
             } => format!("overheard from {speaker_name} in {location_id}, {pct}% certainty"),
+            EpistemicProvenance::PlayerTestimony { tags, corroborated } => {
+                let tag_str = if tags.is_empty() {
+                    "news".to_string()
+                } else {
+                    tags.join(", ")
+                };
+                if *corroborated {
+                    format!("player testimony [{tag_str}] (corroborated), {pct}% certainty")
+                } else {
+                    format!("player testimony [{tag_str}], {pct}% certainty")
+                }
+            }
+            EpistemicProvenance::SeededRumor {
+                seeder_name,
+                rumor_kind,
+                is_bait,
+            } => {
+                let kind_lbl = if rumor_kind.trim().is_empty() {
+                    if *is_bait { "bait" } else { "gossip" }
+                } else {
+                    rumor_kind.as_str()
+                };
+                if seeder_name.trim().is_empty() {
+                    format!("word of mouth [{kind_lbl}], {pct}% certainty")
+                } else {
+                    format!("word of mouth from {seeder_name} [{kind_lbl}], {pct}% certainty")
+                }
+            }
             EpistemicProvenance::CanonicalKnowledge => "common knowledge".to_string(),
         }
     }
@@ -104,6 +148,20 @@ impl EpistemicProvenance {
             EpistemicProvenance::RumorViaRoad { .. }
             | EpistemicProvenance::RumorViaFaction { .. }
             | EpistemicProvenance::OverheardBanter { .. } => Some("RUMOR"),
+            EpistemicProvenance::PlayerTestimony { corroborated, .. } => {
+                if *corroborated {
+                    Some("NEWS/CORROBORATED")
+                } else {
+                    Some("NEWS/TESTIMONY")
+                }
+            }
+            EpistemicProvenance::SeededRumor { is_bait, .. } => {
+                if *is_bait {
+                    Some("RUMOR/BAIT")
+                } else {
+                    Some("RUMOR/WORD_OF_MOUTH")
+                }
+            }
             EpistemicProvenance::CanonicalKnowledge => None,
         }
     }

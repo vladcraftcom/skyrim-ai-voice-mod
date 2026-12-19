@@ -87,7 +87,7 @@ impl SkyrimArchetypeRegistry {
             ArchetypeEntry {
                 key: "whiterun_guard".into(),
                 kind: "actor".into(),
-                form_id: "0x00021537".into(), // GuardWhiterunImperial / Guard
+                form_id: "0x0002BF9F".into(), // Concrete clothed Imperial/Hold Guard TESNPC (journal#980)
                 display_name: "Whiterun Guard".into(),
                 faction_hint: Some("whiterun".into()),
             },

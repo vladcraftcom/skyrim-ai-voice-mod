@@ -194,7 +194,7 @@ impl OpenAiCompatibleLlm {
 
         format!(
             "You are {name} ({race} {gender}).\nLocation: {loc}\nTraits: {traits}\nRelationship with player: {rel:.1}/100\nBase Lore: {lore}\n\nYour known world facts (STRICT ACL — do not mention anything outside this list):\n{facts}\n\nDirectives: {dir}",
-            name = req.npc.name,
+            name = domain::spoken_npc_name(&req.npc.name),
             race = req.npc.race,
             gender = req.npc.gender,
             loc = req.scene.location_id,

@@ -21,20 +21,34 @@
 namespace {
     // Skyrim SE world units: ~70 units per meter (Z-up, Y-forward).
     constexpr float kSkyrimUnitsPerMeter = 70.0f;
-    constexpr float kMaxAudibleDistanceMeters = 30.0f;
+    constexpr float kMaxAudibleDistanceMeters = 26.0f;
     constexpr float kPiOver4 = 0.78539816339f;
 
-    // Computes true 3D stereo panning + inverse-distance rolloff + rear-head attenuation
-    // directly in Skyrim's right-handed Z-up coordinate frame (fixes journal#660).
+    float ComputeSnapshotDistanceMeters(const SpatialAudioPlayer::SpatialSnapshot& snap) {
+        if (!snap.hasEmitter) {
+            return 0.0f;
+        }
+        const float dx = (snap.emitterPos.x - snap.listenerPos.x) / kSkyrimUnitsPerMeter;
+        const float dy = (snap.emitterPos.y - snap.listenerPos.y) / kSkyrimUnitsPerMeter;
+        const float dz = (snap.emitterPos.z - snap.listenerPos.z) / kSkyrimUnitsPerMeter;
+        return std::sqrt(dx * dx + dy * dy + dz * dz);
+    }
+
+    // Computes true 3D stereo panning + steep inverse-distance rolloff + rear-head attenuation
+    // + XAudio2 low-pass filter (air absorption & head shadow) directly in Skyrim's Z-up frame.
     void ApplySpatialMix(
         IXAudio2SourceVoice* voice,
         IXAudio2MasteringVoice* mastering,
         uint32_t srcChannels,
         uint32_t dstChannels,
+        uint32_t sampleRate,
         const SpatialAudioPlayer::SpatialSnapshot& snap,
         std::vector<float>& matrixBuf,
         float* outDistMeters = nullptr,
-        float* outPan = nullptr)
+        float* outPan = nullptr,
+        float* outLeftGain = nullptr,
+        float* outRightGain = nullptr,
+        float* outFrontDot = nullptr)
     {
         if (!voice || !mastering || srcChannels == 0 || dstChannels == 0 || !snap.hasEmitter) {
             return;
@@ -72,26 +86,32 @@ namespace {
             frontDot = std::clamp(nx * fx + ny * fy + nz * fz, -1.0f, 1.0f);
         }
         if (outPan) *outPan = pan;
+        if (outFrontDot) *outFrontDot = frontDot;
 
-        // Realistic inverse-distance rolloff: 100% within 1.5m, ~50% at 6m, ~18% at 13m, 0% beyond 30m.
+        // Clear, unmistakable inverse-distance rolloff:
+        // 100% within 1.2m, ~65% at 3m, ~35% at 6m, ~14% at 12m, 0% beyond 26m.
         float atten = 0.0f;
         if (dist < kMaxAudibleDistanceMeters) {
-            const float excess = (std::max)(0.0f, dist - 1.5f);
-            atten = 1.0f / (1.0f + std::pow(excess / 4.5f, 1.6f));
+            const float excess = (std::max)(0.0f, dist - 1.2f);
+            atten = 1.0f / (1.0f + std::pow(excess / 3.4f, 1.55f));
             // Smooth fade-out in the final 4m so voices never hard-clip.
             if (dist > kMaxAudibleDistanceMeters - 4.0f) {
                 atten *= std::clamp((kMaxAudibleDistanceMeters - dist) / 4.0f, 0.0f, 1.0f);
             }
         }
-        // Subtle rear-head muffling when speaking NPC is behind the player.
+        // Noticeable rear-head attenuation when speaking NPC is behind the player.
         if (frontDot < 0.0f) {
-            atten *= (1.0f + frontDot * 0.22f); // 0.78 directly behind
+            atten *= (1.0f + frontDot * 0.38f); // 0.62 directly behind
         }
 
-        // Constant-power stereo panning with strong ear separation (0.14 minimum crossfeed).
-        const float angle = (pan + 1.0f) * kPiOver4; // 0 (full left) .. pi/2 (full right)
-        const float leftGain = (std::max)(0.14f, std::cos(angle)) * atten;
-        const float rightGain = (std::max)(0.14f, std::sin(angle)) * atten;
+        // Strong constant-power stereo panning with minimal crossfeed (0.03 floor)
+        // and slightly accentuated lateral separation so left/right position is unmistakable.
+        const float effectivePan = std::clamp(pan * 1.15f, -1.0f, 1.0f);
+        const float angle = (effectivePan + 1.0f) * kPiOver4; // 0 (full left) .. pi/2 (full right)
+        const float leftGain = (std::max)(0.03f, std::cos(angle)) * atten;
+        const float rightGain = (std::max)(0.03f, std::sin(angle)) * atten;
+        if (outLeftGain) *outLeftGain = leftGain;
+        if (outRightGain) *outRightGain = rightGain;
 
         matrixBuf.assign(dstChannels * srcChannels, 0.0f);
         const float srcNorm = 1.0f / static_cast<float>(srcChannels);
@@ -100,7 +120,7 @@ namespace {
             if (dstChannels >= 2) {
                 if (d == 0) g = leftGain;
                 else if (d == 1) g = rightGain;
-                else if (d == 2) g = (1.0f - std::abs(pan)) * atten * 0.6f; // center
+                else if (d == 2) g = (1.0f - std::abs(effectivePan)) * atten * 0.55f; // center
                 else if (d == 3) g = 0.0f; // LFE
                 else g = ((d % 2 == 0) ? leftGain : rightGain) * 0.5f;
             }
@@ -108,7 +128,33 @@ namespace {
                 matrixBuf[d * srcChannels + s] = g * srcNorm;
             }
         }
-        voice->SetOutputMatrix(mastering, srcChannels, dstChannels, matrixBuf.data());
+        const HRESULT hr = voice->SetOutputMatrix(nullptr, srcChannels, dstChannels, matrixBuf.data());
+        if (FAILED(hr)) {
+            static bool loggedErr = false;
+            if (!loggedErr) {
+                loggedErr = true;
+                SKSE::log::error("SpatialAudioPlayer: SetOutputMatrix failed (hr=0x{:08X}, srcCh={}, dstCh={})",
+                    static_cast<uint32_t>(hr), srcChannels, dstChannels);
+            }
+        }
+
+        // Real-time Low-Pass Filter for distance air-absorption + rear-head occlusion.
+        const float sr = static_cast<float>((std::max<uint32_t>)(8000, sampleRate));
+        const float maxHz = sr * 0.45f; // safe Nyquist margin
+        const float distFactor = std::clamp((dist - 2.0f) / 16.0f, 0.0f, 1.0f);
+        float cutoffHz = maxHz - distFactor * (maxHz - 2400.0f);
+        if (frontDot < 0.0f) {
+            // Head shadow muffles high frequencies when speaker is behind the listener.
+            cutoffHz *= (1.0f + frontDot * 0.52f);
+        }
+        cutoffHz = std::clamp(cutoffHz, 1200.0f, maxHz);
+        XAUDIO2_FILTER_PARAMETERS fp{};
+        fp.Type = LowPassFilter;
+        // Exact XAudio2CutoffFrequencyToRadians formula: 2 * sin(pi * cutoffHz / sampleRate)
+        const float filterRad = 2.0f * std::sin(3.14159265f * cutoffHz / sr);
+        fp.Frequency = std::clamp(filterRad, 0.05f, XAUDIO2_MAX_FILTER_FREQUENCY);
+        fp.OneOverQ = 1.0f;
+        voice->SetFilterParameters(&fp);
     }
 
     struct ParsedWav {
@@ -231,6 +277,7 @@ namespace {
         std::chrono::steady_clock::time_point lastLipSyncTick = std::chrono::steady_clock::now();
         uint32_t srcChannels = 1;
         RE::FormID actorFormId = 0;
+        RE::FormID listenerFormId = 0;
         bool spatial3d = true;
         std::shared_ptr<std::mutex> snapMutex = std::make_shared<std::mutex>();
         std::shared_ptr<SpatialAudioPlayer::SpatialSnapshot> snapshot =
@@ -333,57 +380,77 @@ namespace {
         }
     }
 
-    // M40-1 (journal#720, #741): Stop non-combat NPC movement, turn toward player, and hold gaze
-    // for the full duration of speech; release cleanly on speech finish or combat start.
-    void ApplySpeakingStanceOnMainThread(RE::FormID actorFormId, bool engage, bool isInitialEngage) {
-        auto* actor = ResolveActorOnMainThread(actorFormId);
+    void ApplySingleActorStance(RE::Actor* actor, RE::Actor* faceTarget, bool engage) {
         auto* player = RE::PlayerCharacter::GetSingleton();
-        if (!actor || !player || actor == player || actor->IsDead()) {
+        if (!actor || actor == player || actor->IsDead()) {
             return;
         }
         auto& rt = actor->GetActorRuntimeData();
         if (engage) {
-            if (actor->IsInCombat()) {
+            if (actor->IsInCombat() ||
+                SpatialAudioPlayer::GetSingleton()->IsActorWalkingToGoal(actor->GetFormID())) {
+                rt.boolFlags.reset(RE::Actor::BOOL_FLAGS::kMovementBlocked);
                 rt.boolBits.reset(RE::Actor::BOOL_BITS::kHeadingFixed);
                 rt.boolBits.reset(RE::Actor::BOOL_BITS::kShouldRotateToTrack);
-                if (isInitialEngage) {
-                    SKSE::log::info("SpatialAudioPlayer: speaking stance RELEASED (actor=0x{:08X}, reason=in_combat)", actorFormId);
-                }
                 return;
             }
-            const auto aPos = actor->GetPosition();
-            const auto pPos = player->GetPosition();
-            const float dx = pPos.x - aPos.x;
-            const float dy = pPos.y - aPos.y;
-            if ((dx * dx + dy * dy) > 1.0f) {
-                const float yaw = std::atan2(dx, dy);
-                actor->SetHeading(yaw);
-            }
+            // Cancel current pathing & block AI package walking so the NPC stands still while conversing.
             actor->StopMoving(0.0f);
+            rt.boolFlags.set(RE::Actor::BOOL_FLAGS::kMovementBlocked);
             rt.boolBits.set(RE::Actor::BOOL_BITS::kHeadingFixed);
             rt.boolBits.set(RE::Actor::BOOL_BITS::kShouldRotateToTrack);
-            if (auto* proc = rt.currentProcess) {
-                RE::NiPoint3 headPos{pPos.x, pPos.y, pPos.z + 115.0f};
-                proc->SetHeadtrackTarget(actor, headPos);
-            }
-            if (isInitialEngage) {
-                SKSE::log::info("SpatialAudioPlayer: speaking stance ENGAGED (actor=0x{:08X})", actorFormId);
+            if (faceTarget && !faceTarget->IsDead()) {
+                const auto aPos = actor->GetPosition();
+                const auto tPos = faceTarget->GetPosition();
+                const float dx = tPos.x - aPos.x;
+                const float dy = tPos.y - aPos.y;
+                if ((dx * dx + dy * dy) > 1.0f) {
+                    const float yaw = std::atan2(dx, dy);
+                    actor->SetHeading(yaw);
+                }
+                if (auto* proc = rt.currentProcess) {
+                    RE::NiPoint3 headPos{tPos.x, tPos.y, tPos.z + 115.0f};
+                    proc->SetHeadtrackTarget(actor, headPos);
+                }
             }
         } else {
+            rt.boolFlags.reset(RE::Actor::BOOL_FLAGS::kMovementBlocked);
             rt.boolBits.reset(RE::Actor::BOOL_BITS::kHeadingFixed);
             rt.boolBits.reset(RE::Actor::BOOL_BITS::kShouldRotateToTrack);
             if (!actor->IsInCombat()) {
                 actor->EvaluatePackage(false, false);
             }
-            SKSE::log::info("SpatialAudioPlayer: speaking stance RELEASED (actor=0x{:08X})", actorFormId);
         }
     }
 
-    void ScheduleSpeakingStance(RE::FormID actorFormId, bool engage, bool isInitialEngage) {
+    // M40-1 (journal#720, #741) + Live Playtest Fix: Freeze movement (kMovementBlocked) and face
+    // the conversation partner (listener NPC for banter, or player for direct dialogue) on BOTH
+    // speaker and listener for the full duration of speech; release cleanly on finish or combat.
+    void ApplySpeakingStanceOnMainThread(RE::FormID actorFormId, RE::FormID listenerFormId, bool engage, bool isInitialEngage) {
+        auto* speaker = ResolveActorOnMainThread(actorFormId);
+        auto* player = RE::PlayerCharacter::GetSingleton();
+        auto* listener = (listenerFormId != 0) ? ResolveActorOnMainThread(listenerFormId) : nullptr;
+        RE::Actor* speakerTarget = (listener && !listener->IsDead()) ? listener : player;
+
+        ApplySingleActorStance(speaker, speakerTarget, engage);
+        if (listener && listener != player && listener != speaker) {
+            ApplySingleActorStance(listener, speaker, engage);
+        }
+
+        if (isInitialEngage && engage) {
+            SKSE::log::info("SpatialAudioPlayer: speaking stance ENGAGED (speaker=0x{:08X}, listener=0x{:08X})",
+                actorFormId, listenerFormId);
+        } else if (!engage) {
+            SKSE::log::info("SpatialAudioPlayer: speaking stance RELEASED (speaker=0x{:08X}, listener=0x{:08X})",
+                actorFormId, listenerFormId);
+        }
+    }
+
+    void ScheduleSpeakingStance(RE::FormID actorFormId, RE::FormID listenerFormId, bool engage, bool isInitialEngage) {
         if (actorFormId == 0) return;
         if (auto* taskIfc = SKSE::GetTaskInterface()) {
-            taskIfc->AddTask([actorFormId, engage, isInitialEngage]() {
-                ApplySpeakingStanceOnMainThread(actorFormId, engage, isInitialEngage);
+            taskIfc->AddTask([actorFormId, listenerFormId, engage, isInitialEngage]() {
+                ApplySpeakingStanceOnMainThread(actorFormId, listenerFormId, engage, isInitialEngage);
             });
         }
     }
@@ -432,14 +499,67 @@ void SpatialAudioPlayer::EnsureWorkerStarted() {
     }
 }
 
-bool SpatialAudioPlayer::PlayWavForActor(RE::FormID actorFormId, const std::string& wavPath, bool spatial3d, bool priority, const std::string& subtitleText) {
+bool SpatialAudioPlayer::IsActorSpeaking(RE::FormID actorFormId) const {
+    if (actorFormId == 0) {
+        return false;
+    }
+    return activeSpeakerFormId_.load() == actorFormId
+        || activeListenerFormId_.load() == actorFormId;
+}
+
+void SpatialAudioPlayer::SetActorWalkingToGoal(RE::FormID actorFormId, bool walking) {
+    if (actorFormId == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(walkMutex_);
+    if (walking) {
+        activeWalkActors_.insert(actorFormId);
+    } else {
+        activeWalkActors_.erase(actorFormId);
+    }
+}
+
+bool SpatialAudioPlayer::IsActorWalkingToGoal(RE::FormID actorFormId) const {
+    if (actorFormId == 0) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(walkMutex_);
+    return activeWalkActors_.find(actorFormId) != activeWalkActors_.end();
+}
+
+bool SpatialAudioPlayer::PlayWavForActor(RE::FormID actorFormId, const std::string& wavPath, bool spatial3d, bool priority, const std::string& subtitleText, RE::FormID listenerFormId) {
     if (wavPath.empty()) {
         return false;
+    }
+    // Hard proximity constraint: for NPC-to-NPC banter (`listenerFormId != 0`),
+    // both NPCs must actually be within <= 2.5m of each other before voice playback starts.
+    if (listenerFormId != 0 && actorFormId != 0) {
+        auto* speaker = ResolveActorOnMainThread(actorFormId);
+        auto* listener = ResolveActorOnMainThread(listenerFormId);
+        if (!speaker || !listener || speaker->IsDead() || listener->IsDead() ||
+            speaker->IsDisabled() || listener->IsDisabled() ||
+            !speaker->Get3D() || !listener->Get3D()) {
+            SKSE::log::info("SpatialAudioPlayer: skipped banter (missing/dead/disabled/invisible speaker=0x{:08X} or listener=0x{:08X})",
+                actorFormId, listenerFormId);
+            return false;
+        }
+        const auto sPos = speaker->GetPosition();
+        const auto lPos = listener->GetPosition();
+        const float dx = (sPos.x - lPos.x) / kSkyrimUnitsPerMeter;
+        const float dy = (sPos.y - lPos.y) / kSkyrimUnitsPerMeter;
+        const float dz = (sPos.z - lPos.z) / kSkyrimUnitsPerMeter;
+        const float pairDist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (pairDist > 2.5f) {
+            SKSE::log::info("SpatialAudioPlayer: skipped banter too far apart (speaker=0x{:08X}, listener=0x{:08X}, pair_dist={:.1f}m > 2.5m)",
+                actorFormId, listenerFormId, pairDist);
+            return false;
+        }
     }
     EnsureWorkerStarted();
 
     PlaybackRequest req{};
     req.actorFormId = actorFormId;
+    req.listenerFormId = listenerFormId;
     req.wavPath = wavPath;
     req.subtitleText = subtitleText;
     req.spatial3d = spatial3d;
@@ -595,7 +715,7 @@ void SpatialAudioPlayer::WorkerLoop() {
                     // Preempt any stale ambient/previous voice immediately!
                     for (auto& old : activeVoices) {
                         if (old->stanceEngaged) {
-                            ScheduleSpeakingStance(old->actorFormId, false, false);
+                            ScheduleSpeakingStance(old->actorFormId, old->listenerFormId, false, false);
                             old->stanceEngaged = false;
                         }
                         if (old->subtitleActive) {
@@ -621,7 +741,7 @@ void SpatialAudioPlayer::WorkerLoop() {
                 fmt.cbSize = 0;
 
                 IXAudio2SourceVoice* srcVoice = nullptr;
-                if (SUCCEEDED(xaudio->CreateSourceVoice(&srcVoice, &fmt)) && srcVoice) {
+                if (SUCCEEDED(xaudio->CreateSourceVoice(&srcVoice, &fmt, XAUDIO2_VOICE_USEFILTER)) && srcVoice) {
                     auto av = std::make_unique<ActiveVoice>();
                     av->voice = srcVoice;
                     av->isStream = true;
@@ -635,22 +755,24 @@ void SpatialAudioPlayer::WorkerLoop() {
                     av->lastStreamActivity = std::chrono::steady_clock::now();
                     *av->snapshot = nextStream->initialSnapshot;
 
-                    float initDist = 0.0f, initPan = 0.0f;
+                    float initDist = 0.0f, initPan = 0.0f, initL = 1.0f, initR = 1.0f, initFront = 1.0f;
                     if (av->spatial3d) {
-                        ApplySpatialMix(srcVoice, mastering, 1, dstChannels,
-                            *av->snapshot, matrixBuf, &initDist, &initPan);
+                        ApplySpatialMix(srcVoice, mastering, 1, dstChannels, av->sampleRate,
+                            *av->snapshot, matrixBuf, &initDist, &initPan, &initL, &initR, &initFront);
                     }
                     if (SUCCEEDED(srcVoice->Start(0))) {
                         {
                             std::lock_guard<std::mutex> lock(queueMutex_);
                             nextStream->started = true;
                         }
-                        SKSE::log::info("SpatialAudioPlayer: stream started '{}' (actor=0x{:08X}, rate={}, dist={:.1f}m, pan={:.2f})",
-                            av->streamId, av->actorFormId, nextStream->sampleRate, initDist, initPan);
+                        SKSE::log::info("SpatialAudioPlayer: stream started '{}' (actor=0x{:08X}, rate={}, dist={:.1f}m, pan={:.2f}, L={:.2f}, R={:.2f}, front={:.2f})",
+                            av->streamId, av->actorFormId, nextStream->sampleRate, initDist, initPan, initL, initR, initFront);
                         if (av->actorFormId != 0) {
+                            activeSpeakerFormId_.store(av->actorFormId);
+                            activeListenerFormId_.store(av->listenerFormId);
                             av->stanceEngaged = true;
                             av->lastStanceRefresh = std::chrono::steady_clock::now();
-                            ScheduleSpeakingStance(av->actorFormId, true, true);
+                            ScheduleSpeakingStance(av->actorFormId, av->listenerFormId, true, true);
                             if (!av->subtitleText.empty()) {
                                 av->subtitleActive = true;
                                 ScheduleSubtitle(av->actorFormId, av->subtitleText, true);
@@ -733,12 +855,19 @@ void SpatialAudioPlayer::WorkerLoop() {
                 }
             }
             if (hasNext) {
+                const float preDist = req.spatial3d
+                    ? ComputeSnapshotDistanceMeters(req.initialSnapshot)
+                    : 0.0f;
+                if (req.spatial3d && req.initialSnapshot.hasEmitter && preDist > kMaxAudibleDistanceMeters) {
+                    SKSE::log::info("SpatialAudioPlayer: skipped out-of-range '{}' (actor=0x{:08X}, dist={:.1f}m > {:.1f}m)",
+                        req.wavPath, req.actorFormId, preDist, kMaxAudibleDistanceMeters);
+                } else {
                 ParsedWav wav{};
                 if (!ParsePcmWavFile(req.wavPath, wav)) {
                     SKSE::log::warn("SpatialAudioPlayer: failed to parse WAV '{}'", req.wavPath);
                 } else {
                     IXAudio2SourceVoice* srcVoice = nullptr;
-                    if (FAILED(xaudio->CreateSourceVoice(&srcVoice, &wav.format)) || !srcVoice) {
+                    if (FAILED(xaudio->CreateSourceVoice(&srcVoice, &wav.format, XAUDIO2_VOICE_USEFILTER)) || !srcVoice) {
                         SKSE::log::warn("SpatialAudioPlayer: CreateSourceVoice failed for '{}'", req.wavPath);
                     } else {
                         auto av = std::make_unique<ActiveVoice>();
@@ -749,6 +878,7 @@ void SpatialAudioPlayer::WorkerLoop() {
                         av->bitsPerSample = wav.format.wBitsPerSample;
                         av->srcChannels = wav.format.nChannels;
                         av->actorFormId = req.actorFormId;
+                        av->listenerFormId = req.listenerFormId;
                         av->spatial3d = req.spatial3d;
                         *av->snapshot = req.initialSnapshot;
 
@@ -758,21 +888,23 @@ void SpatialAudioPlayer::WorkerLoop() {
                         buf.Flags = XAUDIO2_END_OF_STREAM;
 
                         // Apply initial 3D spatial mix BEFORE starting playback so the first frame is already spatialized (journal#660).
-                        float initDist = 0.0f, initPan = 0.0f;
+                        float initDist = 0.0f, initPan = 0.0f, initL = 1.0f, initR = 1.0f, initFront = 1.0f;
                         if (av->spatial3d) {
-                            ApplySpatialMix(srcVoice, mastering, av->srcChannels, dstChannels,
-                                *av->snapshot, matrixBuf, &initDist, &initPan);
+                            ApplySpatialMix(srcVoice, mastering, av->srcChannels, dstChannels, av->sampleRate,
+                                *av->snapshot, matrixBuf, &initDist, &initPan, &initL, &initR, &initFront);
                         }
 
                         if (FAILED(srcVoice->SubmitSourceBuffer(&buf)) || FAILED(srcVoice->Start(0))) {
                             srcVoice->DestroyVoice();
                         } else {
-                            SKSE::log::info("SpatialAudioPlayer: playing '{}' (actor=0x{:08X}, priority={}, hasEmitter={}, dist={:.1f}m, pan={:.2f})",
-                                req.wavPath, req.actorFormId, req.priority, av->snapshot->hasEmitter, initDist, initPan);
+                            SKSE::log::info("SpatialAudioPlayer: playing '{}' (actor=0x{:08X}, priority={}, hasEmitter={}, dist={:.1f}m, pan={:.2f}, L={:.2f}, R={:.2f}, front={:.2f})",
+                                req.wavPath, req.actorFormId, req.priority, av->snapshot->hasEmitter, initDist, initPan, initL, initR, initFront);
                             if (av->actorFormId != 0) {
+                                activeSpeakerFormId_.store(av->actorFormId);
+                                activeListenerFormId_.store(av->listenerFormId);
                                 av->stanceEngaged = true;
                                 av->lastStanceRefresh = std::chrono::steady_clock::now();
-                                ScheduleSpeakingStance(av->actorFormId, true, true);
+                                ScheduleSpeakingStance(av->actorFormId, av->listenerFormId, true, true);
                                 if (!av->subtitleText.empty()) {
                                     av->subtitleActive = true;
                                     ScheduleSubtitle(av->actorFormId, av->subtitleText, true);
@@ -781,6 +913,7 @@ void SpatialAudioPlayer::WorkerLoop() {
                             activeVoices.push_back(std::move(av));
                         }
                     }
+                }
                 }
             }
         }
@@ -797,8 +930,12 @@ void SpatialAudioPlayer::WorkerLoop() {
                 : (state.BuffersQueued == 0);
             if (shouldReap) {
                 if (av->stanceEngaged) {
-                    ScheduleSpeakingStance(av->actorFormId, false, false);
+                    ScheduleSpeakingStance(av->actorFormId, av->listenerFormId, false, false);
                     av->stanceEngaged = false;
+                }
+                if (activeSpeakerFormId_.load() == av->actorFormId) {
+                    activeSpeakerFormId_.store(0);
+                    activeListenerFormId_.store(0);
                 }
                 if (av->subtitleActive) {
                     ScheduleSubtitle(av->actorFormId, {}, false);
@@ -867,7 +1004,7 @@ void SpatialAudioPlayer::WorkerLoop() {
                 const auto now = std::chrono::steady_clock::now();
                 if (now - av->lastStanceRefresh >= std::chrono::milliseconds(120)) {
                     av->lastStanceRefresh = now;
-                    ScheduleSpeakingStance(av->actorFormId, true, false);
+                    ScheduleSpeakingStance(av->actorFormId, av->listenerFormId, true, false);
                 }
             }
 
@@ -877,7 +1014,7 @@ void SpatialAudioPlayer::WorkerLoop() {
                     std::lock_guard<std::mutex> lk(*av->snapMutex);
                     snap = *av->snapshot;
                 }
-                ApplySpatialMix(av->voice, mastering, av->srcChannels, dstChannels, snap, matrixBuf);
+                ApplySpatialMix(av->voice, mastering, av->srcChannels, dstChannels, av->sampleRate, snap, matrixBuf);
             }
 
             ++it;
@@ -888,9 +1025,11 @@ void SpatialAudioPlayer::WorkerLoop() {
 
     for (auto& av : activeVoices) {
         if (av->stanceEngaged) {
-            ScheduleSpeakingStance(av->actorFormId, false, false);
+            ScheduleSpeakingStance(av->actorFormId, av->listenerFormId, false, false);
             av->stanceEngaged = false;
         }
+        activeSpeakerFormId_.store(0);
+        activeListenerFormId_.store(0);
         if (av->subtitleActive) {
             ScheduleSubtitle(av->actorFormId, {}, false);
             av->subtitleActive = false;

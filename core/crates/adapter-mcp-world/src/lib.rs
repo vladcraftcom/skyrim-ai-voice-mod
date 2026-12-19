@@ -16,7 +16,7 @@ impl PortableWorldMcpAdapter {
     pub fn new(supported_tools: Vec<String>) -> Self {
         Self {
             supported_tools: supported_tools.into_iter().collect(),
-            max_currency_transfer: 5000,
+            max_currency_transfer: 500,
         }
     }
 
@@ -39,12 +39,12 @@ impl PortableWorldMcpAdapter {
                 serde_json::json!({ "type": "object", "properties": { "item_id": { "type": "string" } }, "required": ["item_id"] }),
             ),
             "give_currency" => (
-                "Give currency (gold/rubles/cash) to the player.",
-                serde_json::json!({ "type": "object", "properties": { "amount": { "type": "integer", "minimum": 1 } }, "required": ["amount"] }),
+                "GIVE / PAY GOLD TO THE PLAYER (NPC -> Player): Hand septims/gold from YOUR pouch TO the traveler (reward, advance payment, charity, loan, 1..=500). Adds gold directly to the player's inventory. ALWAYS use THIS tool whenever YOU are giving or paying gold to the player.",
+                serde_json::json!({ "type": "object", "properties": { "amount": { "type": "integer", "minimum": 1, "maximum": 500 } }, "required": ["amount"] }),
             ),
             "request_currency" => (
-                "Request currency (gold/rubles/cash) from the player.",
-                serde_json::json!({ "type": "object", "properties": { "amount": { "type": "integer", "minimum": 1 } }, "required": ["amount"] }),
+                "ASK THE PLAYER TO PAY YOU (Player -> NPC): Request or demand septims/gold FROM the traveler's pouch into YOUR pocket (bribe, fee, toll, donation, 1..=500). Opens a Yes/No consent dialog asking the player to pay YOU. NEVER call this when YOU are giving gold to the player — use `give_currency` instead!",
+                serde_json::json!({ "type": "object", "properties": { "amount": { "type": "integer", "minimum": 1, "maximum": 500 }, "prompt": { "type": "string", "description": "Optional short in-world consent prompt asking the player to pay YOU" } }, "required": ["amount"] }),
             ),
             "open_trade" => (
                 "Open the barter/trade interface with the player.",
@@ -67,15 +67,15 @@ impl PortableWorldMcpAdapter {
                 serde_json::json!({ "type": "object", "properties": {} }),
             ),
             "attack_target" => (
-                "Become hostile, draw weapon, and attack a target ('player' or actor FormID) when severely provoked, threatened, or hearing a confession of murder/regicide.",
+                "LAST RESORT ONLY: Become hostile, draw weapon, and physically attack a target ('player' or actor FormID) ONLY when the target explicitly threatens to kill/harm you or someone right here, attacks you, or confesses to murder/regicide. NEVER call this for warnings (e.g. dragon sightings), rumors, rudeness, haggling, or disagreements.",
                 serde_json::json!({ "type": "object", "properties": { "target_id": { "type": "string", "description": "'player' or target FormID" } }, "required": ["target_id"] }),
             ),
             "report_crime" => (
-                "Report the player's public disturbance, insults to guards/Jarl, threats, hooliganism, or confessed crimes to the Hold Guard to issue a real Skyrim bounty in gold (e.g. 40-100 for disturbing the peace / insulting guards, 250-1000 for threats or confessing murder/regicide).",
+                "STRICT CRIME ONLY: Report an actual crime to the Hold Guard to issue a real Skyrim bounty ONLY when the player explicitly confesses to a real crime (murder, theft, assault, treason) or makes an explicit violent threat against people in this hold. NEVER call this for warnings, news (such as reporting a dragon attack in Helgen), lore talk, haggling, rudeness, or ordinary conversation.",
                 serde_json::json!({
                     "type": "object",
                     "properties": {
-                        "amount": { "type": "integer", "minimum": 20, "maximum": 1000, "description": "Bounty in septims (40-100 for hooliganism/insults, 250-1000 for threats/murder confession)" },
+                        "amount": { "type": "integer", "minimum": 20, "maximum": 1000, "description": "Bounty in septims (50-100 for explicit violent threat, 250-1000 for confessed murder/treason)" },
                         "reason": { "type": "string", "description": "Short reason for the bounty" },
                         "violent": { "type": "boolean", "description": "True for threats/violence/murder confession, false for non-violent hooliganism/insults" }
                     },
@@ -196,6 +196,15 @@ impl PortableWorldMcpAdapter {
             domain::TOOL_SCAN_NEARBY_ACTORS => {
                 return Some(domain::scan_nearby_actors_tool_definition());
             }
+            domain::TOOL_SCAN_NEARBY_ITEMS => {
+                return Some(domain::scan_nearby_items_tool_definition());
+            }
+            domain::TOOL_OFFER_DYNAMIC_QUEST => {
+                return Some(domain::offer_dynamic_quest_tool_definition());
+            }
+            domain::TOOL_SPREAD_WORD | domain::TOOL_SEED_RUMOR => {
+                return Some(domain::spread_word_tool_definition());
+            }
             _ => return None,
         };
 
@@ -222,16 +231,21 @@ impl WorldActionMCPPort for PortableWorldMcpAdapter {
             .filter(|cap| self.supported_tools.is_empty() || self.supported_tools.contains(cap.as_str()))
             .filter_map(|cap| Self::catalog_definition(cap))
             .collect();
-        // Universal living-world social & consequence tools every living NPC naturally possesses:
-        // opinion formation, reporting public disturbance/bounties, self-defense/hostility, and mood.
+        // Universal living-world social, economic & consequence tools every living NPC naturally possesses:
+        // opinion formation, reporting public disturbance/bounties, self-defense/hostility, gold lending/requesting, and mood.
         for universal in [
             "get_emotional_state",
             "adjust_relationship",
             "report_crime",
             "attack_target",
+            "give_currency",
+            "request_currency",
             domain::TOOL_VERIFY_CLAIM_WITH_NPC,
             domain::TOOL_EXECUTE_ACTION_PIPELINE,
             domain::TOOL_SCAN_NEARBY_ACTORS,
+            domain::TOOL_SCAN_NEARBY_ITEMS,
+            domain::TOOL_OFFER_DYNAMIC_QUEST,
+            domain::TOOL_SPREAD_WORD,
         ] {
             if (self.supported_tools.is_empty() || self.supported_tools.contains(universal)
                 || matches!(
@@ -239,10 +253,15 @@ impl WorldActionMCPPort for PortableWorldMcpAdapter {
                     "adjust_relationship"
                         | "report_crime"
                         | "attack_target"
+                        | "give_currency"
+                        | "request_currency"
                         | "get_emotional_state"
                         | domain::TOOL_VERIFY_CLAIM_WITH_NPC
                         | domain::TOOL_EXECUTE_ACTION_PIPELINE
                         | domain::TOOL_SCAN_NEARBY_ACTORS
+                        | domain::TOOL_SCAN_NEARBY_ITEMS
+                        | domain::TOOL_OFFER_DYNAMIC_QUEST
+                        | domain::TOOL_SPREAD_WORD
                 ))
                 && !tools.iter().any(|t| t.name == universal)
             {
@@ -277,9 +296,15 @@ impl WorldActionMCPPort for PortableWorldMcpAdapter {
             "adjust_relationship"
                 | "report_crime"
                 | "attack_target"
+                | "give_currency"
+                | "request_currency"
                 | domain::TOOL_VERIFY_CLAIM_WITH_NPC
                 | domain::TOOL_EXECUTE_ACTION_PIPELINE
                 | domain::TOOL_SCAN_NEARBY_ACTORS
+                | domain::TOOL_SCAN_NEARBY_ITEMS
+                | domain::TOOL_OFFER_DYNAMIC_QUEST
+                | domain::TOOL_SPREAD_WORD
+                | domain::TOOL_SEED_RUMOR
         );
         if !is_universal_consequence
             && !self.supported_tools.is_empty()
@@ -432,6 +457,19 @@ impl WorldActionMCPPort for PortableWorldMcpAdapter {
                     spatial_3d: true,
                 })
             }
+            domain::TOOL_SPREAD_WORD | domain::TOOL_SEED_RUMOR => {
+                let parsed = domain::parse_seed_rumor_request(&call.arguments).ok_or_else(|| {
+                    DomainError::ActionRejected(
+                        "spread_word requires non-empty 'topic' and 'summary'".into(),
+                    )
+                })?;
+                Ok(GameCommand::ExecuteWorldAction {
+                    request_id: call.id.clone(),
+                    npc_id: npc.id.clone(),
+                    tool_name: domain::TOOL_SPREAD_WORD.to_string(),
+                    args: serde_json::to_value(&parsed).unwrap_or_else(|_| call.arguments.clone()),
+                })
+            }
             _ => Ok(GameCommand::ExecuteWorldAction {
                 request_id: call.id.clone(),
                 npc_id: npc.id.clone(),
@@ -494,8 +532,13 @@ mod tests {
         let npc = test_npc();
         let scene = test_scene();
 
-        // 2 capability tools (give_currency, send_async_message) + 7 universal living-world/behavioral tools
-        assert_eq!(mcp.eligible_tools(&npc, &scene).len(), 9);
+        // 1 non-universal capability (send_async_message) + 12 universal living-world/economic/behavioral/quest/word-of-mouth tools
+        assert_eq!(mcp.eligible_tools(&npc, &scene).len(), 13);
+        assert!(
+            mcp.eligible_tools(&npc, &scene)
+                .iter()
+                .any(|t| t.name == domain::TOOL_SPREAD_WORD)
+        );
         assert!(
             mcp.eligible_tools(&npc, &scene)
                 .iter()
@@ -673,5 +716,157 @@ mod tests {
             cmd_quest,
             GameCommand::ExecuteWorldAction { ref tool_name, .. } if tool_name == "start_template_quest"
         ));
+    }
+
+    #[tokio::test]
+    async fn m54_1_universal_currency_tools_and_bounds() {
+        let mcp = PortableWorldMcpAdapter::new(vec![]);
+        let mut generic_npc = test_npc();
+        generic_npc.capabilities.clear();
+        let scene = test_scene();
+
+        let tools = mcp.eligible_tools(&generic_npc, &scene);
+        assert!(
+            tools.iter().any(|t| t.name == "give_currency"),
+            "give_currency must be universally eligible for NPCs with empty capabilities"
+        );
+        assert!(
+            tools.iter().any(|t| t.name == "request_currency"),
+            "request_currency must be universally eligible for NPCs with empty capabilities"
+        );
+
+        let give_ok = mcp
+            .validate_and_translate(
+                &generic_npc,
+                &scene,
+                &ToolCall {
+                    id: "g1".into(),
+                    name: "give_currency".into(),
+                    arguments: serde_json::json!({ "amount": 50 }),
+                },
+            )
+            .await
+            .expect("give_currency 50 must succeed");
+        assert!(matches!(
+            give_ok,
+            GameCommand::TransferCurrency { amount: 50, ref direction, .. } if direction == "npc_to_player"
+        ));
+
+        let req_ok = mcp
+            .validate_and_translate(
+                &generic_npc,
+                &scene,
+                &ToolCall {
+                    id: "r1".into(),
+                    name: "request_currency".into(),
+                    arguments: serde_json::json!({ "amount": 25 }),
+                },
+            )
+            .await
+            .expect("request_currency 25 must succeed");
+        assert!(matches!(
+            req_ok,
+            GameCommand::RequestPlayerConsent { amount: 25, .. }
+        ));
+
+        assert!(
+            mcp.validate_and_translate(
+                &generic_npc,
+                &scene,
+                &ToolCall {
+                    id: "g0".into(),
+                    name: "give_currency".into(),
+                    arguments: serde_json::json!({ "amount": 0 }),
+                },
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            mcp.validate_and_translate(
+                &generic_npc,
+                &scene,
+                &ToolCall {
+                    id: "g501".into(),
+                    name: "give_currency".into(),
+                    arguments: serde_json::json!({ "amount": 501 }),
+                },
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn m58_1_spread_word_is_universal_and_validates_payload() {
+        let mcp = PortableWorldMcpAdapter::new(vec![]);
+        let mut generic_npc = test_npc();
+        generic_npc.capabilities.clear();
+        let scene = test_scene();
+
+        let tools = mcp.eligible_tools(&generic_npc, &scene);
+        assert!(
+            tools.iter().any(|t| t.name == domain::TOOL_SPREAD_WORD),
+            "spread_word must be universally available to all living NPCs"
+        );
+
+        let ok = mcp
+            .validate_and_translate(
+                &generic_npc,
+                &scene,
+                &ToolCall {
+                    id: "sw1".into(),
+                    name: domain::TOOL_SPREAD_WORD.into(),
+                    arguments: serde_json::json!({
+                        "topic": "Necromancer Staff in Whiterun",
+                        "summary": "Word is a rogue in Whiterun found a powerful Necromancer Staff.",
+                        "rumor_kind": "bait",
+                        "target_archetype": "necromancer",
+                        "rendezvous_location": "riverwood"
+                    }),
+                },
+            )
+            .await
+            .expect("valid spread_word bait must succeed");
+        assert!(matches!(
+            ok,
+            GameCommand::ExecuteWorldAction { ref tool_name, .. } if tool_name == domain::TOOL_SPREAD_WORD
+        ));
+
+        // Alias seed_rumor normalizes to spread_word
+        let alias_ok = mcp
+            .validate_and_translate(
+                &generic_npc,
+                &scene,
+                &ToolCall {
+                    id: "sw2".into(),
+                    name: domain::TOOL_SEED_RUMOR.into(),
+                    arguments: serde_json::json!({
+                        "topic": "Armed stranger",
+                        "summary": "Someone drew a blade in the market."
+                    }),
+                },
+            )
+            .await
+            .expect("seed_rumor alias must normalize to spread_word");
+        assert!(matches!(
+            alias_ok,
+            GameCommand::ExecuteWorldAction { ref tool_name, .. } if tool_name == domain::TOOL_SPREAD_WORD
+        ));
+
+        // Missing summary rejected
+        assert!(
+            mcp.validate_and_translate(
+                &generic_npc,
+                &scene,
+                &ToolCall {
+                    id: "sw_bad".into(),
+                    name: domain::TOOL_SPREAD_WORD.into(),
+                    arguments: serde_json::json!({ "topic": "Only topic" }),
+                },
+            )
+            .await
+            .is_err()
+        );
     }
 }

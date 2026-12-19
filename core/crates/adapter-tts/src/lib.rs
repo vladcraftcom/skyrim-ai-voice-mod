@@ -1,5 +1,6 @@
 pub mod bsa_extractor;
 pub mod lightweight;
+pub mod omnivoice;
 pub mod rvc;
 pub mod xtts;
 pub use bsa_extractor::{
@@ -10,6 +11,7 @@ pub use bsa_extractor::{
 pub use lightweight::{
     CpuVoiceDspProfile, LightweightCpuVoiceTtsAdapter, shape_pcm16_wav_pitch,
 };
+pub use omnivoice::{DEFAULT_OMNIVOICE_SERVER_URL, OmniVoiceTtsAdapter};
 pub use rvc::{
     DEFAULT_RVC_SERVER_URL, RvcModelEntry, RvcModelManifest, RvcStreamingVoiceConverter,
 };

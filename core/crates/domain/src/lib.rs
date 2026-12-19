@@ -4,6 +4,7 @@ pub mod behavior_protocols;
 pub mod consolidation;
 pub mod contract;
 pub mod dialogue_fsm;
+pub mod epistemic;
 pub mod error;
 pub mod escalation;
 pub mod glossary;
@@ -11,6 +12,7 @@ pub mod kg_activity;
 pub mod language;
 pub mod memory;
 pub mod model;
+pub mod npc_quests;
 pub mod npc_session;
 pub mod orchestrator;
 pub mod perception;
@@ -46,9 +48,10 @@ pub use action_graph::{
 pub use behavior_protocols::{
     BEHAVIORAL_PIPELINE_PROTOCOL_DIRECTIVE, COGNITIVE_CLAIM_VERIFICATION_PROTOCOL_DIRECTIVE,
     SocialVerificationOutcome, SocialVerificationRequest, TOOL_EXECUTE_ACTION_PIPELINE,
-    TOOL_SCAN_NEARBY_ACTORS, TOOL_VERIFY_CLAIM_WITH_NPC,
+    TOOL_SCAN_NEARBY_ACTORS, TOOL_SCAN_NEARBY_ITEMS, TOOL_VERIFY_CLAIM_WITH_NPC,
     execute_action_pipeline_tool_definition, parse_social_verification_request,
-    scan_nearby_actors_tool_definition, social_verification_tool_definition,
+    scan_nearby_actors_tool_definition, scan_nearby_items_tool_definition,
+    social_verification_tool_definition,
 };
 pub use consolidation::{
     ConsolidationConfig, ConsolidationPromotion, DEFAULT_CONSOLIDATION_COOLDOWN_HOURS,
@@ -59,6 +62,7 @@ pub use contract::{
     ContractExecutionResult, ContractSpec, execute_with_contract, strip_markdown_json_fences,
 };
 pub use dialogue_fsm::{DialoguePhase, DialogueSessionState, DialogueStateMachine};
+pub use epistemic::{EpistemicAssessment, EpistemicTag, classify_player_utterance};
 pub use error::{DomainError, DomainResult};
 pub use escalation::{ReputationEscalationConfig, ReputationEscalationEngine};
 pub use glossary::{
@@ -76,6 +80,12 @@ pub use memory::{
     MemoryExtractorPort, MemoryGatekeeper, MemoryProposal, RuleBasedMemoryExtractor,
 };
 pub use model::*;
+pub use npc_quests::{
+    InstantiatedNpcQuest, NpcQuestOfferRequest, NpcQuestTemplate, NpcSocialTier,
+    QuestOfferRejection, TOOL_OFFER_DYNAMIC_QUEST, default_npc_quest_templates,
+    format_npc_quest_prompt_block, infer_npc_social_tier, offer_dynamic_quest_tool_definition,
+    parse_npc_quest_offer_request, validate_npc_quest_offer,
+};
 pub use npc_session::{
     NpcConversationStore, NpcConversationThread, NpcConversationTurn, NpcSessionCompactionOutcome,
 };
@@ -84,7 +94,8 @@ pub use orchestrator::{
     WorldviewSynthesisOutcome, parse_interact_narration,
 };
 pub use perception::{
-    DEFAULT_PERCEPTION_TTL_MS, HeardSignal, LivePerceptionStore, NpcLiveAwareness, SeenEntity,
+    DEFAULT_PERCEPTION_TTL_MS, HeardSignal, LivePerceptionStore, NearbyGroundItem,
+    NpcLiveAwareness, SeenEntity,
 };
 pub use personas::{
     FLAGSHIP_SKYRIM_PERSONAS, NpcPersonaCard, ResolvedNpcPersona, resolve_npc_persona,
@@ -93,7 +104,7 @@ pub use ports::*;
 pub use prompt_engine::{
     ANTI_FOURTH_WALL_AND_NATURAL_SPEECH_DIRECTIVE, PromptBlockKind, PromptOverrideScope,
     PromptTemplateBlock, PromptTemplateEngine, RenderedBlock, RenderedPrompt,
-    default_global_blocks,
+    default_global_blocks, spoken_npc_name, strip_stage_directions,
 };
 pub use protocol::{
     BranchingDialogueTree, DialogueBranchChoice, DialogueBranchNode, Envelope, GameCommand,
@@ -112,8 +123,10 @@ pub use quest_templates::{
 };
 pub use rumor::{
     DailyHopPropagator, GAME_HOURS_PER_DAY, GraphDistancePropagator, ReachedSettlement,
-    RumorPropagationMode, RumorWaveSnapshot, compute_rumor_waves, compute_rumor_waves_with_mode,
-    game_day_index,
+    RumorKind, RumorPropagationMode, RumorWaveSnapshot, SeedRumorRequest, TOOL_SEED_RUMOR,
+    TOOL_SPREAD_WORD, WORD_OF_MOUTH_DISCRETION_DIRECTIVE, compute_rumor_waves,
+    compute_rumor_waves_with_mode, game_day_index, parse_seed_rumor_request,
+    spread_word_tool_definition,
 };
 pub use scheduler::{
     CallbackClockMode, CallbackGuards, DEFAULT_MAX_CALLBACKS_PER_NPC, NpcCallbackScheduler,
@@ -1482,6 +1495,7 @@ mod tests {
             }],
             nearby_living_npcs: vec![],
             nearby_dead_npcs: vec!["0xFF000D24".into()],
+            nearby_items: vec![],
             updated_game_time: 11.0,
             updated_wall_ms: 1_000_000,
         };
@@ -1508,6 +1522,7 @@ mod tests {
             heard_signals: vec![],
             nearby_living_npcs: vec![],
             nearby_dead_npcs: vec![],
+            nearby_items: vec![],
             updated_game_time: 11.0,
             updated_wall_ms: 1_000_000,
         };
@@ -1738,6 +1753,7 @@ mod tests {
             heard_signals: vec![],
             nearby_living_npcs: vec![],
             nearby_dead_npcs: vec![],
+            nearby_items: vec![],
             updated_game_time: 10.0,
             updated_wall_ms: LivePerceptionStore::now_wall_ms(),
         });
@@ -2235,6 +2251,7 @@ mod tests {
             heard_signals: vec![],
             nearby_living_npcs: vec![],
             nearby_dead_npcs: vec![],
+            nearby_items: vec![],
             updated_game_time: 10.5,
             updated_wall_ms: future_ms,
         }]);
@@ -2273,6 +2290,7 @@ mod tests {
             heard_signals: vec![],
             nearby_living_npcs: vec![],
             nearby_dead_npcs: vec![],
+            nearby_items: vec![],
             updated_game_time: 10.6,
             updated_wall_ms: fire_ms,
         }]);
@@ -2446,6 +2464,7 @@ mod tests {
             heard_signals: vec![],
             nearby_living_npcs: vec!["0x00013482".into(), "0x0002BFA2".into()],
             nearby_dead_npcs: vec![],
+            nearby_items: vec![],
             updated_game_time: 16.0,
             updated_wall_ms: 0,
         }]);
@@ -2770,6 +2789,7 @@ mod tests {
             heard_signals: vec![],
             nearby_living_npcs: vec![],
             nearby_dead_npcs: vec![],
+            nearby_items: vec![],
             updated_game_time: 11.5,
             updated_wall_ms: 0,
         }]);
@@ -2858,6 +2878,7 @@ mod tests {
             heard_signals: vec![],
             nearby_living_npcs: vec![],
             nearby_dead_npcs: vec![],
+            nearby_items: vec![],
             updated_game_time: 12.1,
             updated_wall_ms: 0,
         }]);
@@ -3528,5 +3549,420 @@ mod tests {
                 ])
                 .output();
         }
+    }
+
+    #[tokio::test]
+    async fn m54_2_scan_items_multi_round_query_then_plan_and_pickup() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TwoRoundItemPickupLlm {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl LLMPort for TwoRoundItemPickupLlm {
+            async fn generate(&self, req: LlmRequest) -> DomainResult<LlmResponse> {
+                let round = self.calls.fetch_add(1, Ordering::SeqCst);
+                if round == 0 {
+                    Ok(LlmResponse {
+                        reply_text: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "q_scan_items_1".into(),
+                            name: TOOL_SCAN_NEARBY_ITEMS.into(),
+                            arguments: serde_json::json!({ "radius_meters": 10.0 }),
+                        }],
+                        relationship_delta: None,
+                        new_trait: None,
+                        usage: None,
+                    })
+                } else {
+                    let obs_blob = format!("{:?}", req.turn_messages);
+                    assert!(
+                        obs_blob.contains("0xFF001234") && obs_blob.contains("Iron Dagger"),
+                        "Round 2 LLM must receive scan_nearby_items observation in turn_messages, got: {obs_blob}"
+                    );
+                    Ok(LlmResponse {
+                        reply_text: "Ой, и правда мой нож! Сейчас подойду и заберу.".into(),
+                        tool_calls: vec![ToolCall {
+                            id: "a_plan_pickup_1".into(),
+                            name: TOOL_EXECUTE_ACTION_PIPELINE.into(),
+                            arguments: serde_json::json!({
+                                "goal": "Walk to dropped Iron Dagger, pick it up, and thank James",
+                                "steps": [
+                                    {
+                                        "id": "walk_to_knife",
+                                        "kind": "approach_object",
+                                        "item_ref_id": "0xFF001234",
+                                        "item_name": "Iron Dagger",
+                                        "pace": "walk"
+                                    },
+                                    {
+                                        "id": "grab_knife",
+                                        "kind": "pickup_item",
+                                        "item_ref_id": "0xFF001234",
+                                        "item_name": "Iron Dagger"
+                                    },
+                                    {
+                                        "id": "thank_james",
+                                        "kind": "confront_player",
+                                        "topic": "Thank James for spotting the dropped Iron Dagger",
+                                        "tone": "warm"
+                                    }
+                                ]
+                            }),
+                        }],
+                        relationship_delta: None,
+                        new_trait: None,
+                        usage: None,
+                    })
+                }
+            }
+        }
+
+        struct PickupTestMcp;
+
+        #[async_trait]
+        impl WorldActionMCPPort for PickupTestMcp {
+            fn eligible_tools(&self, _npc: &NpcProfile, _scene: &SceneContext) -> Vec<ToolDefinition> {
+                vec![
+                    scan_nearby_items_tool_definition(),
+                    execute_action_pipeline_tool_definition(),
+                ]
+            }
+
+            async fn validate_and_translate(
+                &self,
+                npc: &NpcProfile,
+                _scene: &SceneContext,
+                call: &ToolCall,
+            ) -> DomainResult<GameCommand> {
+                Ok(GameCommand::ExecuteWorldAction {
+                    request_id: call.id.clone(),
+                    npc_id: npc.id.clone(),
+                    tool_name: call.name.clone(),
+                    args: call.arguments.clone(),
+                })
+            }
+        }
+
+        let mut world = sample_skyrim_world();
+        world.npcs.push(NpcProfile {
+            id: "gerda".into(),
+            name: "Герда".into(),
+            race: "Nord".into(),
+            gender: "Female".into(),
+            current_location: "whiterun".into(),
+            factions: vec![],
+            traits: vec!["hardworking".into()],
+            base_lore: "Housekeeper in Dragonsreach.".into(),
+            player_relationship: 10.0,
+            capabilities: vec![],
+            voice_profile: None,
+            backstory: String::new(),
+            motivations: vec![],
+            values_and_taboos: vec![],
+            speech_style: "Warm and practical.".into(),
+            social_links: vec![],
+            knowledge_boundaries: vec![],
+            quest_archetypes: vec![],
+            is_dead: false,
+            birthsign: None,
+            mood_score: 50,
+        });
+        let wp = Arc::new(world);
+        let kg = Arc::new(InMemoryKg::new(wp.clone()));
+        let head = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+
+        let llm = Arc::new(TwoRoundItemPickupLlm {
+            calls: AtomicUsize::new(0),
+        });
+        let orchestrator = AgentOrchestrator::new(
+            wp,
+            kg,
+            Arc::new(GraphDistancePropagator),
+            llm.clone(),
+            Arc::new(MockTts),
+            Arc::new(PickupTestMcp),
+        );
+        orchestrator.set_protagonist_name(Some("James".into()));
+        orchestrator.live_perception().upsert_observation(NpcLiveAwareness {
+            npc_id: "gerda".into(),
+            base_form_id: None,
+            voice_type: None,
+            npc_name: "Герда".into(),
+            location_id: "whiterun".into(),
+            is_interior: true,
+            can_see_player: true,
+            can_hear_player: true,
+            detection_level: 100,
+            distance_to_player_meters: 2.0,
+            player_is_sneaking: false,
+            player_weapon_drawn: false,
+            player_in_combat: false,
+            npc_in_combat: false,
+            npc_weapon_drawn: false,
+            npc_health_pct: 1.0,
+            npc_activity: Some("sweeping".into()),
+            seen_entities: vec![],
+            heard_signals: vec![],
+            nearby_living_npcs: vec![],
+            nearby_dead_npcs: vec![],
+            nearby_items: vec![NearbyGroundItem {
+                ref_id: "0xFF001234".into(),
+                name: "Iron Dagger".into(),
+                item_kind: "weapon".into(),
+                distance_meters: 6.4,
+            }],
+            updated_game_time: 10.0,
+            updated_wall_ms: LivePerceptionStore::now_wall_ms(),
+        });
+
+        let scene = SceneContext {
+            location_id: "whiterun".into(),
+            weather: None,
+            game_time_hours: 10.0,
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec![],
+            nearby_items: vec![],
+        };
+        let out = orchestrator
+            .handle_player_input(
+                &head,
+                &"gerda".into(),
+                "Герда, ты обронила свой нож вон там на полу!",
+                InputMode::Speech,
+                &scene,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(llm.calls.load(Ordering::SeqCst), 2, "must execute Round 1 Query + Round 2 Plan");
+        let plan_args = out
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                GameCommand::ExecuteWorldAction { tool_name, args, .. }
+                    if tool_name == TOOL_EXECUTE_ACTION_PIPELINE =>
+                {
+                    Some(args.clone())
+                }
+                _ => None,
+            })
+            .expect("Round 2 must emit execute_action_pipeline command");
+        let plan = parse_action_graph_plan("gerda", &plan_args, 0)
+            .expect("action pipeline with approach_object + pickup_item must parse & validate");
+        assert_eq!(plan.nodes.len(), 3);
+        assert!(matches!(
+            plan.nodes[0].action,
+            ActionKind::ApproachObject { ref item_ref_id, .. } if item_ref_id == "0xFF001234"
+        ));
+        assert!(matches!(
+            plan.nodes[1].action,
+            ActionKind::PickupItem { ref item_ref_id, .. } if item_ref_id == "0xFF001234"
+        ));
+        assert!(matches!(plan.nodes[2].action, ActionKind::ConfrontPlayer { .. }));
+
+        // Verify strict game-agnostic portability (journal#893 / P-1) across production source
+        let ag_prod = include_str!("action_graph.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(
+            !ag_prod.to_ascii_lowercase().contains("skyrim"),
+            "action_graph.rs production code must remain 100% game-agnostic"
+        );
+        let bp_prod = include_str!("behavior_protocols.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(
+            !bp_prod.to_ascii_lowercase().contains("skyrim"),
+            "behavior_protocols.rs production code must remain 100% game-agnostic"
+        );
+
+        if let Ok(cb_url) = std::env::var("MULTITOOL_CALLBACK_URL")
+            && !cb_url.trim().is_empty()
+        {
+            let payload = serde_json::json!({
+                "uuid": uuid::Uuid::new_v4().to_string(),
+                "type": "notification",
+                "label": "behavior:m54_2_ground_items_query_plan_verified",
+                "text": "M54-2 verified: Round 1 scan_nearby_items returned Iron Dagger (0xFF001234, 6.4m) -> Round 2 execute_action_pipeline validated 3-step DAG (approach_object -> pickup_item -> confront_player) with 100% game-agnostic domain."
+            });
+            let _ = std::process::Command::new("curl")
+                .args([
+                    "-sS",
+                    "-X",
+                    "POST",
+                    "-H",
+                    "Content-Type: application/json",
+                    "-d",
+                    &payload.to_string(),
+                    cb_url.trim(),
+                ])
+                .output();
+        }
+    }
+
+    /// M56-2 (journal#1000, implements journal#996): Verifies multi-tag epistemic prompt injection,
+    /// INV-1 scoped `PlayerTestimony` KG persistence, corroboration certainty evolution, and
+    /// ordered `epistemic:utterance_classified` -> `epistemic:testimony_recorded` callbacks.
+    #[tokio::test]
+    async fn m56_2_epistemic_multi_tag_prompt_injection_and_kg_testimony() {
+        let wp = Arc::new(sample_skyrim_world());
+        let kg = Arc::new(InMemoryKg::new(wp.clone()));
+        let c0 = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let cb = Arc::new(EnvDebugCallback::new());
+        let llm = Arc::new(ScriptedMultiStepLlm::new(vec![
+            // Turn 1: Speak + ActionDecision(NONE)
+            LlmResponse {
+                reply_text: "Дракон в Хелгене?! Я доложу Ярлу немедленно.".into(),
+                tool_calls: vec![],
+                relationship_delta: None,
+                new_trait: None,
+                usage: None,
+            },
+            LlmResponse {
+                reply_text: "NONE".into(),
+                tool_calls: vec![],
+                relationship_delta: None,
+                new_trait: None,
+                usage: None,
+            },
+            // Turn 2: Speak + ActionDecision(NONE)
+            LlmResponse {
+                reply_text: "Да, я уже слышал про Хелген и дракона — мы усилили посты.".into(),
+                tool_calls: vec![],
+                relationship_delta: None,
+                new_trait: None,
+                usage: None,
+            },
+            LlmResponse {
+                reply_text: "NONE".into(),
+                tool_calls: vec![],
+                relationship_delta: None,
+                new_trait: None,
+                usage: None,
+            },
+        ]));
+
+        let orch = AgentOrchestrator::new(
+            wp,
+            kg.clone(),
+            Arc::new(GraphDistancePropagator),
+            llm.clone(),
+            Arc::new(MockTts),
+            Arc::new(MockMcp),
+        )
+        .with_debug_callback(cb.clone());
+
+        let scene = SceneContext {
+            location_id: "whiterun".into(),
+            weather: Some("Clear".into()),
+            game_time_hours: 12.0,
+            player_activity: Some("speaking nearby".into()),
+            npc_activity: None,
+            nearby_npcs: vec!["Whiterun Guard".into()],
+            nearby_items: vec![],
+        };
+
+        // Turn 1: Guard has empty KG -> Helgen dragon report tagged [news, eyewitness_report, warning, unverified_claim]
+        let out1 = orch
+            .handle_player_input(
+                &c0,
+                &"whiterun_guard".into(),
+                "[Nearby speech]: Я видел своими глазами, как дракон испепелил Хелген, мы с Ралофом спаслись!",
+                InputMode::Speech,
+                &scene,
+            )
+            .await
+            .unwrap();
+
+        {
+            let reqs = llm.seen_requests.lock().unwrap();
+            let aug1 = &reqs[0].state_augmentation;
+            let tag_line = aug1
+                .lines()
+                .find(|l| l.starts_with("[PLAYER SPEECH EPISTEMIC TAGS:"))
+                .expect("must inject [PLAYER SPEECH EPISTEMIC TAGS:] line");
+            let tag_header = tag_line.split('|').next().unwrap();
+            assert!(tag_header.contains("news"));
+            assert!(tag_header.contains("eyewitness_report"));
+            assert!(tag_header.contains("warning"));
+            assert!(tag_header.contains("unverified_claim"));
+            assert!(!tag_header.contains("threat"));
+        }
+
+        // Verify INV-1: whiterun_guard sees the persisted PlayerTestimony node, distant Gerdur does NOT!
+        let guard_view1 = kg
+            .query_for_npc(&out1.new_commit_id, &"whiterun_guard".into(), 12.1)
+            .await
+            .unwrap();
+        let testimony_node = guard_view1
+            .nodes
+            .iter()
+            .find(|n| n.label == "player_testimony")
+            .expect("hearing NPC must persist multi-tagged PlayerTestimony node");
+        assert_eq!(testimony_node.kind, NodeKind::Gossip);
+        assert_eq!(
+            testimony_node.metadata.get("source").and_then(|v| v.as_str()),
+            Some("player")
+        );
+        let tags_json = testimony_node
+            .metadata
+            .get("epistemic_tags")
+            .and_then(|v| v.as_array())
+            .expect("epistemic_tags array must be stored in metadata");
+        assert!(tags_json.iter().any(|v| v.as_str() == Some("news")));
+        assert!(tags_json.iter().any(|v| v.as_str() == Some("eyewitness_report")));
+
+        let gerdur_view = kg
+            .query_for_npc(&out1.new_commit_id, &"gerdur".into(), 12.1)
+            .await
+            .unwrap();
+        assert!(
+            !gerdur_view.nodes.iter().any(|n| n.label == "player_testimony"),
+            "INV-1 violation: distant NPC Gerdur must NOT see Whiterun Guard's PlayerTestimony!"
+        );
+
+        // Turn 2: Now that guard's KG contains the Helgen dragon testimony, a follow-up report
+        // is classified as `corroborated` with higher certainty!
+        let out2 = orch
+            .handle_player_input(
+                &out1.new_commit_id,
+                &"whiterun_guard".into(),
+                "Да, дракон действительно испепелил Хелген, это чистая правда!",
+                InputMode::Speech,
+                &scene,
+            )
+            .await
+            .unwrap();
+        assert!(!out2.new_commit_id.is_empty());
+
+        {
+            let reqs = llm.seen_requests.lock().unwrap();
+            let aug2 = reqs
+                .iter()
+                .rev()
+                .find(|r| r.state_augmentation.contains("corroborated"))
+                .expect("Turn 2 must inject `corroborated` epistemic tag after KG match");
+            assert!(aug2.state_augmentation.contains("corroborated"));
+        }
+
+        // Verify planned callbacks fired in exact sequence
+        let recorded = cb.recorded.lock().unwrap();
+        let idx_classified = recorded
+            .iter()
+            .position(|label| label == "epistemic:utterance_classified")
+            .expect("epistemic:utterance_classified callback must fire");
+        let idx_recorded = recorded
+            .iter()
+            .position(|label| label == "epistemic:testimony_recorded")
+            .expect("epistemic:testimony_recorded callback must fire");
+        assert!(
+            idx_classified < idx_recorded,
+            "epistemic:utterance_classified must fire BEFORE epistemic:testimony_recorded"
+        );
     }
 }
