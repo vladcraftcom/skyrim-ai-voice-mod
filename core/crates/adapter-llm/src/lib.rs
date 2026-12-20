@@ -422,7 +422,10 @@ impl LLMPort for OpenAiCompatibleLlm {
             || lower_model.starts_with("o1")
             || lower_model.starts_with("o3")
             || lower_model.starts_with("o4"));
-        let reasoning_effort = if lower_model.starts_with("gpt-5") {
+        let reasoning_effort = if lower_model.starts_with("gpt-5.4") && !tools.is_empty() {
+            // OpenAI gpt-5.4-* rejects reasoning_effort != "none" when function tools are passed to /v1/chat/completions.
+            Some("none".to_string())
+        } else if lower_model.starts_with("gpt-5") {
             Some("low".to_string())
         } else {
             None

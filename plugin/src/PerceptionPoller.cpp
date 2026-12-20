@@ -203,6 +203,13 @@ void PerceptionPoller::PollOnMainThread() {
         if (!actor || actor == player || actor->IsDisabled() || actor->IsDeleted() || !actor->Get3D()) {
             continue;
         }
+        // Skip broken/invisible dynamically spawned 0x000173C2 template ghosts
+        if (actor->IsDynamicForm()) {
+            auto* baseNpc = actor->GetActorBase();
+            if (baseNpc && (baseNpc->GetFormID() == 0x000173C2 || !baseNpc->defaultOutfit)) {
+                continue;
+            }
+        }
         if (isInterior && actor->GetParentCell() != playerCell) {
             continue;
         }

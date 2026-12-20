@@ -1988,11 +1988,16 @@ impl AgentOrchestrator {
 
         // Turn 2: Target consults their own fresh per-NPC KG + persona, replies aloud,
         // and may execute real follow-up MCP tools (e.g., adjust_relationship / report_crime).
+        // Exclude read-only Query tools (full KG + relationship is already in prompt) so models
+        // like gpt-5.4-nano never spend Turn 2 on a silent tool_call with empty reply_text!
         let target_tools: Vec<ToolDefinition> = self
             .mcp
             .eligible_tools(&target, &scene)
             .into_iter()
-            .filter(|t| t.name != crate::behavior_protocols::TOOL_VERIFY_CLAIM_WITH_NPC)
+            .filter(|t| {
+                t.kind != crate::ports::ToolKind::Query
+                    && t.name != crate::behavior_protocols::TOOL_VERIFY_CLAIM_WITH_NPC
+            })
             .collect();
         let target_dir = format!(
             "{} just walked up to you to verify a claim attributed to you by {}: '{}'. \
@@ -2009,23 +2014,47 @@ impl AgentOrchestrator {
             None,
             Some(&protagonist_name),
         );
-        let resp_target = self
+        let mut resp_target = self
             .llm
             .generate(LlmRequest {
                 npc: target.clone(),
                 knowledge: view_target.clone(),
                 scene: scene.clone(),
                 user_message: format!("{} asks you: \"{}\"", asker.name, asker_question_line),
-                system_directives: target_dir,
+                system_directives: target_dir.clone(),
                 available_tools: target_tools,
                 vision_context: None,
                 history_messages: vec![],
                 turn_messages: vec![],
                 state_augmentation: String::new(),
-                rendered_system_prompt: Some(target_prompt.full_text),
+                rendered_system_prompt: Some(target_prompt.full_text.clone()),
                 conversation_id: None,
             })
             .await?;
+        if resp_target.reply_text.trim().is_empty() {
+            // Safety net: if the model emitted only tool_calls with empty speech, force a spoken answer.
+            let follow_up = self
+                .llm
+                .generate(LlmRequest {
+                    npc: target.clone(),
+                    knowledge: view_target.clone(),
+                    scene: scene.clone(),
+                    user_message: format!(
+                        "{} is waiting right in front of you for your spoken answer to: \"{}\"",
+                        asker.name, asker_question_line
+                    ),
+                    system_directives: target_dir,
+                    available_tools: vec![],
+                    vision_context: None,
+                    history_messages: vec![],
+                    turn_messages: vec![],
+                    state_augmentation: String::new(),
+                    rendered_system_prompt: Some(target_prompt.full_text),
+                    conversation_id: None,
+                })
+                .await?;
+            resp_target.reply_text = follow_up.reply_text;
+        }
         let raw_target_reply = resp_target.reply_text.trim().to_string();
         let target_reply_line = crate::strip_stage_directions(&strip_speaker_prefix(&raw_target_reply, &target.name));
 

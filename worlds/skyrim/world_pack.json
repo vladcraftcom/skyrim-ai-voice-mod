@@ -27806,9 +27806,10 @@
       "factions": [],
       "traits": [
         "quest_npc",
-        "merchant"
+        "merchant",
+        "court_wizard"
       ],
-      "base_lore": "Farengar Secret-Fire (Merchant) of Whiterun, born under The Warrior. [EDID: FarengarSecretFire]",
+      "base_lore": "Farengar Secret-Fire (Court Wizard of Whiterun, serving Jarl Balgruuf the Greater in Dragonsreach), born under The Warrior. [EDID: FarengarSecretFire]",
       "player_relationship": 0,
       "capabilities": [
         "send_async_message",
@@ -27821,7 +27822,12 @@
       "motivations": [],
       "values_and_taboos": [],
       "speech_style": "",
-      "social_links": [],
+      "social_links": [
+        [
+          "0x0001A677",
+          "serves as Court Wizard to Jarl Balgruuf the Greater"
+        ]
+      ],
       "knowledge_boundaries": [
         "Knows Whiterun and rumors reaching the settlement"
       ],
@@ -28113,9 +28119,9 @@
         "quest_npc",
         "essential",
         "noble",
-        "jarl"
+        "advisor"
       ],
-      "base_lore": "Hrongar (Jarl) of Whiterun, born under The Apprentice. [EDID: Hrongar]",
+      "base_lore": "Hrongar (Jarl Balgruuf's younger brother and advisor) of Whiterun, born under The Apprentice. [EDID: Hrongar]",
       "player_relationship": 0,
       "capabilities": [
         "send_async_message",

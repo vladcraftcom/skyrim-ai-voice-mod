@@ -69,8 +69,102 @@ fn load_dotenv_if_present() {
     }
 }
 
+fn set_env_if_missing(key: &str, val: &str) {
+    if !val.trim().is_empty() && std::env::var_os(key).is_none() {
+        // SAFETY: called once at process startup before spawning worker threads.
+        unsafe {
+            std::env::set_var(key, val.trim());
+        }
+    }
+}
+
+/// Loads `data/launcher_config.json` as fallback defaults for any env var not explicitly
+/// passed by `skyrim-ai-launcher.exe`, so standalone `sidecar.exe` restarts NEVER lose the
+/// user's selected voice engine (OmniVoice), KG DB (`data/skyrim_kg.sqlite`), LLM model,
+/// language, or speech speed.
+fn load_launcher_config_defaults() {
+    let candidates = [
+        PathBuf::from("data/launcher_config.json"),
+        PathBuf::from("../data/launcher_config.json"),
+        PathBuf::from("../../data/launcher_config.json"),
+    ];
+    let Some(raw) = candidates
+        .iter()
+        .find_map(|p| std::fs::read_to_string(p).ok())
+    else {
+        return;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").trim();
+    set_env_if_missing("KG_DB_PATH", s("kg_db_path"));
+    set_env_if_missing("SIDECAR_ADDR", s("sidecar_addr"));
+    set_env_if_missing("DASHBOARD_ADDR", s("dashboard_addr"));
+    if let Some(um) = v.get("universal_mortality").and_then(|x| x.as_bool()) {
+        set_env_if_missing("SKYRIM_AI_UNIVERSAL_MORTALITY", if um { "1" } else { "0" });
+    }
+    let lang = s("language");
+    if !lang.is_empty() && !lang.eq_ignore_ascii_case("auto") {
+        set_env_if_missing("SKYRIM_AI_LANGUAGE", lang);
+    }
+    let tts_engine = match s("voice_engine") {
+        "local_omni_voice" | "local_omnivoice" => "local_omnivoice",
+        "local_xtts_cuda" => "local_xtts_cuda",
+        "local_lightweight_cpu" => "local_lightweight_cpu",
+        "cloud_openai" | "cloud_open_ai" => "cloud_openai",
+        _ => "",
+    };
+    set_env_if_missing("TTS_ENGINE", tts_engine);
+    set_env_if_missing("OMNIVOICE_URL", s("omnivoice_server_url"));
+    set_env_if_missing("XTTS_SERVER_URL", s("xtts_server_url"));
+    if let Some(rvc) = v.get("rvc_enabled").and_then(|x| x.as_bool()) {
+        set_env_if_missing("RVC_ENABLED", if rvc { "1" } else { "0" });
+    }
+    set_env_if_missing("RVC_SERVER_URL", s("rvc_server_url"));
+    if let Some(spd) = v.get("voice_speech_speed").and_then(|x| x.as_f64())
+        && spd.is_finite()
+    {
+        set_env_if_missing("VOICE_SPEECH_SPEED", &format!("{:.2}", spd.clamp(0.25, 1.50)));
+    }
+    match s("adapter") {
+        "ollama" => {
+            set_env_if_missing("LLM_PROVIDER", "ollama");
+            set_env_if_missing("DIRECTOR_LLM_PROVIDER", "ollama");
+            let host = s("ollama_host");
+            if !host.is_empty() {
+                set_env_if_missing("OLLAMA_HOST", host);
+                let v1 = format!("{}/v1", host.trim_end_matches('/'));
+                set_env_if_missing("LLM_BASE_URL", &v1);
+                set_env_if_missing("DIRECTOR_LLM_BASE_URL", &v1);
+            }
+            let model = s("ollama_model");
+            set_env_if_missing("LLM_MODEL", model);
+            set_env_if_missing("DIRECTOR_LLM_MODEL", model);
+            set_env_if_missing("LLM_API_KEY", "ollama");
+            set_env_if_missing("DIRECTOR_LLM_API_KEY", "ollama");
+        }
+        "open_ai" | "openai" => {
+            set_env_if_missing("LLM_PROVIDER", "openai");
+            set_env_if_missing("DIRECTOR_LLM_PROVIDER", "openai");
+            let host = s("openai_host");
+            set_env_if_missing("LLM_BASE_URL", host);
+            set_env_if_missing("DIRECTOR_LLM_BASE_URL", host);
+            let model = s("openai_model");
+            set_env_if_missing("LLM_MODEL", model);
+            set_env_if_missing("DIRECTOR_LLM_MODEL", model);
+            let key = s("openai_api_key");
+            set_env_if_missing("LLM_API_KEY", key);
+            set_env_if_missing("OPENAI_API_KEY", key);
+            set_env_if_missing("DIRECTOR_LLM_API_KEY", key);
+        }
+        _ => {}
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    load_launcher_config_defaults();
     load_dotenv_if_present();
     tracing_subscriber::fmt()
         .with_env_filter(

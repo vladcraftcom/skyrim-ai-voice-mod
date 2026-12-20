@@ -127,6 +127,8 @@ namespace {
             if (npc->IsUnique()) return false;
             if (npc->IsEssential() || npc->IsProtected()) return false;
             if (!npc->GetRace()->bodyPartData) return false;
+            // Require a real outfit and reject known invisible/broken template NPCs (e.g. 0x000173C2 Stormcloak template)
+            if (!npc->defaultOutfit || npc->GetFormID() == 0x000173C2) return false;
             // Reject invisible/test/dummy/template forms without real outfit/skin
             const char* edid = npc->GetFormEditorID();
             if (edid) {
@@ -291,6 +293,33 @@ namespace {
             }
         }
         return RE::PlayerCharacter::GetSingleton();
+    }
+
+    // Strict actor resolver for ApproachActor: NEVER silently falls back to PlayerCharacter
+    // when a target NPC FormID is a BaseFormID or not loaded! Resolves live RefID first,
+    // then scans highActorHandles for a loaded Actor matching BaseFormID.
+    RE::Actor* ResolveActorStrict(const std::string& id) {
+        if (id == "player") {
+            return RE::PlayerCharacter::GetSingleton();
+        }
+        RE::FormID fid = ParseHexFormId(id);
+        if (fid == 0) return nullptr;
+        if (auto* form = RE::TESForm::LookupByID(fid)) {
+            if (auto* actor = form->As<RE::Actor>()) {
+                return actor;
+            }
+        }
+        if (auto* procLists = RE::ProcessLists::GetSingleton()) {
+            for (const auto& handle : procLists->highActorHandles) {
+                auto actorPtr = handle.get();
+                auto* actor = actorPtr.get();
+                if (!actor || actor->IsDisabled() || actor->IsDeleted()) continue;
+                if (auto* base = actor->GetActorBase(); base && base->GetFormID() == fid) {
+                    return actor;
+                }
+            }
+        }
+        return nullptr;
     }
 }
 
@@ -580,9 +609,17 @@ void GameCommandExecutor::ExecuteSpawnActor(const std::string& json) {
             return;
         }
 
-        // Never spawn hostile raiders/bandits inside peaceful walled cities or interiors (journal#980)
+        // Never spawn hostile raiders/bandits inside peaceful walled cities or interiors (journal#980),
+        // and NEVER spawn ambient squads/unnamed agents inside interior cells (e.g. Dragonsreach Hall)!
+        const bool isInterior = cell->IsInteriorCell();
+        if (isInterior && (hostile || count > 1 || customName.empty())) {
+            SidecarClient::GetSingleton()->SendCommandAck(
+                reqId, "spawn_actor", true,
+                "Skipped squad/unnamed actor spawn inside interior cell",
+                "{\"skipped_interior\":true}");
+            return;
+        }
         if (hostile) {
-            const bool isInterior = cell->IsInteriorCell();
             std::string worldEdid = (world && world->GetFormEditorID()) ? std::string(world->GetFormEditorID()) : "";
             std::string worldLower = worldEdid;
             std::transform(worldLower.begin(), worldLower.end(), worldLower.begin(), ::tolower);
@@ -592,10 +629,10 @@ void GameCommandExecutor::ExecuteSpawnActor(const std::string& json) {
                 worldLower == "windhelmworld" ||
                 worldLower == "riftenworld" ||
                 worldLower == "markarthworld";
-            if (isInterior || isWalledCity) {
+            if (isWalledCity) {
                 SidecarClient::GetSingleton()->SendCommandAck(
                     reqId, "spawn_actor", true,
-                    "Skipped hostile spawn inside peaceful city/interior (" + (worldEdid.empty() ? "interior" : worldEdid) + ")",
+                    "Skipped hostile spawn inside peaceful city (" + worldEdid + ")",
                     "{\"skipped_peaceful_city\":true}");
                 return;
             }
@@ -1921,9 +1958,9 @@ void GameCommandExecutor::ExecuteApproachActor(const std::string& json) {
     std::string npcId = ExtractJsonString(json, "npc_id");
     std::string targetId = ExtractJsonString(json, "target_actor_id");
     std::string pace = ExtractJsonString(json, "pace");
-    float walkSpeed = static_cast<float>(ExtractJsonNumber(json, "walk_speed", 0.75));
+    float walkSpeed = static_cast<float>(ExtractJsonNumber(json, "walk_speed", 0.85));
     if (pace == "walk") {
-        walkSpeed = 0.45f;
+        walkSpeed = 0.75f;
     } else if (pace == "run" || pace == "sprint") {
         walkSpeed = 1.0f;
     }
@@ -1941,10 +1978,8 @@ void GameCommandExecutor::ExecuteApproachActor(const std::string& json) {
     }
 
     taskIfc->AddTask([reqId, npcId, targetId, pace, walkSpeed, stopDistMeters]() {
-        RE::FormID nfid = ParseHexFormId(npcId);
-        auto* nform = nfid ? RE::TESForm::LookupByID(nfid) : nullptr;
-        auto* npc = nform ? nform->As<RE::Actor>() : nullptr;
-        RE::Actor* target = ResolveActorByIdOrPlayer(targetId);
+        RE::Actor* npc = ResolveActorStrict(npcId);
+        RE::Actor* target = ResolveActorStrict(targetId);
 
         if (!npc || !target) {
             SidecarClient::GetSingleton()->SendCommandAck(
@@ -1957,18 +1992,22 @@ void GameCommandExecutor::ExecuteApproachActor(const std::string& json) {
                 reqId, "approach_actor", false, "Cannot approach dead actor", "{}");
             return;
         }
-        // Never yank an NPC away mid-speech for background banter (`req_banter_app_*`),
+        // Never yank an NPC away mid-speech OR mid-ActionGraph-walk for background banter (`req_banter_app_*`),
         // but DO allow player-triggered ActionGraph walks (`req_ag_app_*`) by releasing movement lock!
         const bool isBanterApproach = (reqId.rfind("req_banter_app_", 0) == 0);
         if (isBanterApproach &&
             (SpatialAudioPlayer::GetSingleton()->IsActorSpeaking(npc->GetFormID()) ||
-             SpatialAudioPlayer::GetSingleton()->IsActorSpeaking(target->GetFormID()))) {
+             SpatialAudioPlayer::GetSingleton()->IsActorSpeaking(target->GetFormID()) ||
+             SpatialAudioPlayer::GetSingleton()->IsActorWalkingToGoal(npc->GetFormID()) ||
+             SpatialAudioPlayer::GetSingleton()->IsActorWalkingToGoal(target->GetFormID()))) {
             SidecarClient::GetSingleton()->SendCommandAck(
-                reqId, "approach_actor", false, "Actor is currently speaking", "{\"reason\":\"actor_busy_speaking\"}");
+                reqId, "approach_actor", false, "Actor is currently speaking or walking to a goal", "{\"reason\":\"actor_busy\"}");
             return;
         }
         if (!isBanterApproach) {
             SpatialAudioPlayer::GetSingleton()->SetActorWalkingToGoal(npc->GetFormID(), true);
+        }
+        {
             auto& rt = npc->GetActorRuntimeData();
             rt.boolFlags.reset(RE::Actor::BOOL_FLAGS::kMovementBlocked);
             rt.boolBits.reset(RE::Actor::BOOL_BITS::kHeadingFixed);
@@ -1983,106 +2022,270 @@ void GameCommandExecutor::ExecuteApproachActor(const std::string& json) {
         std::string npcName = (rawNpcName && rawNpcName[0] != '\0') ? rawNpcName : npcId;
         std::string targetName = (rawTargetName && rawTargetName[0] != '\0') ? rawTargetName : targetId;
 
-        struct ApproachActorCallback : public RE::BSScript::IStackCallbackFunctor {
-            std::string reqId;
-            RE::FormID npcFormId;
-            RE::FormID targetFormId;
-            std::string npcName;
-            std::string targetName;
-            std::string pace;
-            float walkSpeed;
-            float stopDistMeters;
-            int retriesLeft;
-            ApproachActorCallback(
-                std::string r, RE::FormID n, RE::FormID t, std::string nn, std::string tn,
-                std::string p, float ws, float sd, int retries)
-                : reqId(std::move(r)), npcFormId(n), targetFormId(t),
-                  npcName(std::move(nn)), targetName(std::move(tn)),
-                  pace(std::move(p)), walkSpeed(ws), stopDistMeters(sd), retriesLeft(retries) {}
-            void operator()(RE::BSScript::Variable) override {
-                auto r = reqId;
-                auto nf = npcFormId;
-                auto tf = targetFormId;
-                auto nn = npcName;
-                auto tn = targetName;
-                auto p = pace;
-                float ws = walkSpeed;
-                float sd = stopDistMeters;
-                int retries = retriesLeft;
-                if (auto* ti = SKSE::GetTaskInterface()) {
-                    ti->AddTask([r, nf, tf, nn, tn, p, ws, sd, retries]() {
-                        auto* a = RE::TESForm::LookupByID<RE::Actor>(nf);
-                        auto* b = RE::TESForm::LookupByID<RE::Actor>(tf);
-                        float distMeters = 999.0f;
-                        const float arrivalThreshold = sd + 0.35f;
-                        if (a && b && !a->IsDead() && !b->IsDead()) {
-                            const auto aPos = a->GetPosition();
-                            const auto bPos = b->GetPosition();
-                            const float dx = bPos.x - aPos.x;
-                            const float dy = bPos.y - aPos.y;
-                            distMeters = std::sqrt(dx * dx + dy * dy) / WitnessResolver::kUnitsPerMeter;
-                            // M52-1: Moving-target catch-up — if target is still beyond arrivalThreshold, re-path once across same cell OR same exterior worldspace!
-                            const bool stillSameWorld = (a->GetParentCell() != nullptr && a->GetParentCell() == b->GetParentCell()) ||
-                                (a->GetWorldspace() != nullptr && a->GetWorldspace() == b->GetWorldspace());
-                            if (distMeters > arrivalThreshold && retries > 0 && stillSameWorld) {
-                                if (auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton()) {
-                                    if (auto* policy = vm->GetObjectHandlePolicy()) {
-                                        auto handle = policy->GetHandleForObject(
-                                            static_cast<RE::VMTypeID>(RE::FormType::ActorCharacter), a);
-                                        RE::BSTSmartPointer<RE::BSScript::Object> actorObj;
-                                        if (handle != policy->EmptyHandle() &&
-                                            vm->FindBoundObject(handle, "Actor", actorObj) && actorObj) {
-                                            RE::TESObjectREFR* targetRef = b;
-                                            float speedArg = ws;
-                                            auto* args = RE::MakeFunctionArguments(std::move(targetRef), std::move(speedArg));
-                                            RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb(
-                                                new ApproachActorCallback(r, nf, tf, nn, tn, p, ws, sd, retries - 1));
-                                            if (vm->DispatchMethodCall(actorObj, "PathToReference", args, cb)) {
-                                                WriteExecLog("ApproachActorCallback catch-up re-path: " + nn + " -> " + tn +
-                                                    " (dist=" + std::to_string(distMeters) + "m)");
-                                                return;
+        const bool sameCell = (npc->GetParentCell() != nullptr && npc->GetParentCell() == target->GetParentCell());
+        const bool sameWorld = sameCell ||
+            (npc->GetWorldspace() != nullptr && npc->GetWorldspace() == target->GetWorldspace());
+
+        if (!sameWorld) {
+            SpatialAudioPlayer::GetSingleton()->SetActorWalkingToGoal(npc->GetFormID(), false);
+            WriteExecLog("ApproachActor failed (no teleport): " + npcName + " -> " + targetName + " (sameWorld=false)");
+            SidecarClient::GetSingleton()->SendCommandAck(
+                reqId,
+                "approach_actor",
+                false,
+                npcName + " could not path to " + targetName + " without teleport",
+                "{\"npc_name\":\"" + EscapeJsonVal(npcName) + "\",\"target_name\":\"" + EscapeJsonVal(targetName) + "\",\"reason\":\"cannot_path_without_teleport\"}"
+            );
+            return;
+        }
+
+        // Exit furniture if the walking NPC is currently sitting or using a workbench (e.g. Farengar at Arcane Enchanter / Alchemy Lab)
+        const bool npcInFurniture =
+            static_cast<bool>(npc->GetOccupiedFurniture().get()) ||
+            (npc->AsActorState() && npc->AsActorState()->GetSitSleepState() != RE::SIT_SLEEP_STATE::kNormal);
+        if (npcInFurniture) {
+            WriteExecLog("ApproachActor: forcing furniture exit for " + npcName +
+                " (sitState=" + std::to_string(npc->AsActorState() ? static_cast<int>(npc->AsActorState()->GetSitSleepState()) : -1) + ")");
+            npc->InitiateDoNothingPackage();
+            npc->InitiateGetUpPackage();
+            npc->NotifyAnimationGraph("IdleForceDefaultState");
+        }
+
+        const RE::FormID npcFid = npc->GetFormID();
+        const RE::FormID targetFid = target->GetFormID();
+
+        auto dispatchPath = [reqId, npcFid, targetFid, npcName, targetName, pace, walkSpeed, stopDistMeters]() {
+            auto* a = RE::TESForm::LookupByID<RE::Actor>(npcFid);
+            auto* b = RE::TESForm::LookupByID<RE::Actor>(targetFid);
+            if (!a || !b || a->IsDead() || b->IsDead()) {
+                SpatialAudioPlayer::GetSingleton()->SetActorWalkingToGoal(npcFid, false);
+                SidecarClient::GetSingleton()->SendCommandAck(
+                    reqId, "approach_actor", false, "Actor disappeared or died before walk", "{}");
+                return;
+            }
+            {
+                auto& rt = a->GetActorRuntimeData();
+                rt.boolFlags.reset(RE::Actor::BOOL_FLAGS::kMovementBlocked);
+                rt.boolBits.reset(RE::Actor::BOOL_BITS::kHeadingFixed);
+                rt.boolBits.reset(RE::Actor::BOOL_BITS::kShouldRotateToTrack);
+                if (auto* proc = rt.currentProcess) {
+                    proc->StopCurrentIdle(a, true);
+                }
+            }
+            // Suppress vanilla Sandbox/UseItemAt package so it cannot override PathToReference!
+            a->InitiateDoNothingPackage();
+
+            // If target is sitting in furniture (e.g. Jarl Balgruuf on Dragonsreach throne),
+            // spawn a temporary XMarker 1.8m in front of target on the navmesh and path to it!
+            RE::FormID markerFid = 0;
+            RE::TESObjectREFR* pathGoal = b;
+            const bool targetInFurniture =
+                static_cast<bool>(b->GetOccupiedFurniture().get()) ||
+                (b->AsActorState() && b->AsActorState()->GetSitSleepState() != RE::SIT_SLEEP_STATE::kNormal);
+            if (targetInFurniture) {
+                if (auto* xmarkerForm = RE::TESForm::LookupByID(0x0000003B)) {
+                    auto markerPtr = b->PlaceObjectAtMe(xmarkerForm->As<RE::TESBoundObject>(), false);
+                    if (markerPtr) {
+                        const auto bPos = b->GetPosition();
+                        const float yaw = b->GetAngleZ();
+                        const float offsetUnits = 1.8f * WitnessResolver::kUnitsPerMeter;
+                        RE::NiPoint3 goalPos{
+                            bPos.x + std::sin(yaw) * offsetUnits,
+                            bPos.y + std::cos(yaw) * offsetUnits,
+                            bPos.z
+                        };
+                        markerPtr->SetPosition(goalPos);
+                        markerPtr->MoveToNearestNavmesh();
+                        markerFid = markerPtr->GetFormID();
+                        pathGoal = markerPtr.get();
+                        WriteExecLog("ApproachActor: target " + targetName +
+                            " is in furniture -> placed front navmesh marker id=" +
+                            std::to_string(markerFid));
+                    }
+                }
+            }
+
+            auto completed = std::make_shared<std::atomic<bool>>(false);
+
+            auto finishApproach = [reqId, npcFid, targetFid, markerFid, npcName, targetName, pace, stopDistMeters, completed](bool pathRet) {
+                if (completed->exchange(true)) {
+                    return;
+                }
+                auto* a = RE::TESForm::LookupByID<RE::Actor>(npcFid);
+                auto* b = RE::TESForm::LookupByID<RE::Actor>(targetFid);
+                auto* m = markerFid ? RE::TESForm::LookupByID<RE::TESObjectREFR>(markerFid) : nullptr;
+                float distMeters = 999.0f;
+                const float arrivalThreshold = stopDistMeters + 0.55f;
+                if (a && b && !a->IsDead() && !b->IsDead()) {
+                    const auto aPos = a->GetPosition();
+                    const auto bPos = b->GetPosition();
+                    const float dx = bPos.x - aPos.x;
+                    const float dy = bPos.y - aPos.y;
+                    distMeters = std::sqrt(dx * dx + dy * dy) / WitnessResolver::kUnitsPerMeter;
+                    if (distMeters <= arrivalThreshold && (dx * dx + dy * dy) > 1.0f) {
+                        a->StopMoving(0.0f);
+                        a->SetAngle(RE::NiPoint3{ 0.0f, 0.0f, std::atan2(dx, dy) });
+                        if (!b->GetOccupiedFurniture().get()) {
+                            b->StopMoving(0.0f);
+                            b->SetAngle(RE::NiPoint3{ 0.0f, 0.0f, std::atan2(-dx, -dy) });
+                        }
+                    }
+                }
+                if (m) {
+                    m->Disable();
+                    m->SetDelete(true);
+                }
+                const bool arrived = (distMeters <= arrivalThreshold);
+                const bool isAgWalk = (reqId.rfind("req_ag_", 0) == 0);
+                if (arrived && isAgWalk && a && !a->IsDead()) {
+                    auto& rt = a->GetActorRuntimeData();
+                    rt.boolFlags.set(RE::Actor::BOOL_FLAGS::kMovementBlocked);
+                    rt.boolBits.set(RE::Actor::BOOL_BITS::kHeadingFixed);
+                    SpatialAudioPlayer::GetSingleton()->SetActorWalkingToGoal(npcFid, false);
+                    std::thread([npcFid]() {
+                        std::this_thread::sleep_for(std::chrono::seconds(20));
+                        if (auto* ti = SKSE::GetTaskInterface()) {
+                            ti->AddTask([npcFid]() {
+                                auto* sp = SpatialAudioPlayer::GetSingleton();
+                                if (sp->IsActorSpeaking(npcFid) || sp->IsActorWalkingToGoal(npcFid)) {
+                                    return;
+                                }
+                                if (auto* act = RE::TESForm::LookupByID<RE::Actor>(npcFid); act && !act->IsDead()) {
+                                    auto& rt2 = act->GetActorRuntimeData();
+                                    rt2.boolFlags.reset(RE::Actor::BOOL_FLAGS::kMovementBlocked);
+                                    rt2.boolBits.reset(RE::Actor::BOOL_BITS::kHeadingFixed);
+                                    rt2.boolBits.reset(RE::Actor::BOOL_BITS::kShouldRotateToTrack);
+                                    act->EndInterruptPackage(true);
+                                    if (!act->IsInCombat()) {
+                                        act->EvaluatePackage(false, false);
+                                    }
+                                }
+                            });
+                        }
+                    }).detach();
+                } else {
+                    if (a && !a->IsDead()) {
+                        a->EndInterruptPackage(true);
+                    }
+                    SpatialAudioPlayer::GetSingleton()->SetActorWalkingToGoal(npcFid, false);
+                }
+                const int sitState = (a && a->AsActorState())
+                    ? static_cast<int>(a->AsActorState()->GetSitSleepState())
+                    : -1;
+                const bool hasFurn = a && static_cast<bool>(a->GetOccupiedFurniture().get());
+                const auto* curPkg = a ? a->GetCurrentPackage() : nullptr;
+                const int pkgType = curPkg ? static_cast<int>(curPkg->packData.packType.get()) : -1;
+                WriteExecLog("ApproachActorCallback finished: " + npcName + " -> " + targetName +
+                    " arrived=" + (arrived ? "true" : "false") +
+                    " pathRet=" + (pathRet ? "true" : "false") +
+                    " dist=" + std::to_string(distMeters) + "m threshold=" + std::to_string(arrivalThreshold) + "m" +
+                    " sitState=" + std::to_string(sitState) +
+                    " hasFurn=" + (hasFurn ? "true" : "false") +
+                    " pkgType=" + std::to_string(pkgType) +
+                    " pace=" + pace);
+                SidecarClient::GetSingleton()->SendCommandAck(
+                    reqId,
+                    "approach_actor",
+                    arrived,
+                    arrived
+                        ? (npcName + " reached " + targetName)
+                        : (npcName + " stopped too far from " + targetName + " (" + std::to_string(distMeters) + "m)"),
+                    "{\"npc_name\":\"" + EscapeJsonVal(npcName) + "\",\"target_name\":\"" + EscapeJsonVal(targetName) +
+                    "\",\"pace\":\"" + EscapeJsonVal(pace) + "\",\"distance_m\":" + std::to_string(distMeters) +
+                    ",\"path_ret\":" + (pathRet ? "true" : "false") +
+                    ",\"sit_state\":" + std::to_string(sitState) +
+                    ",\"pkg_type\":" + std::to_string(pkgType) +
+                    ",\"mode\":\"navmesh_walk\",\"arrived\":" + (arrived ? "true" : "false") + "}"
+                );
+            };
+
+            struct ApproachActorCallback : public RE::BSScript::IStackCallbackFunctor {
+                std::string reqId;
+                RE::FormID npcFormId;
+                RE::FormID targetFormId;
+                RE::FormID markerFormId;
+                std::string npcName;
+                std::string targetName;
+                std::string pace;
+                float walkSpeed;
+                float stopDistMeters;
+                int retriesLeft;
+                std::shared_ptr<std::atomic<bool>> completed;
+                std::function<void(bool)> onFinish;
+                ApproachActorCallback(
+                    std::string r, RE::FormID n, RE::FormID t, RE::FormID m, std::string nn, std::string tn,
+                    std::string p, float ws, float sd, int retries,
+                    std::shared_ptr<std::atomic<bool>> done, std::function<void(bool)> fin)
+                    : reqId(std::move(r)), npcFormId(n), targetFormId(t), markerFormId(m),
+                      npcName(std::move(nn)), targetName(std::move(tn)),
+                      pace(std::move(p)), walkSpeed(ws), stopDistMeters(sd), retriesLeft(retries),
+                      completed(std::move(done)), onFinish(std::move(fin)) {}
+                void operator()(RE::BSScript::Variable a_result) override {
+                    if (completed->load()) return;
+                    const bool pathRet = a_result.IsBool() ? a_result.GetBool() : false;
+                    auto r = reqId;
+                    auto nf = npcFormId;
+                    auto tf = targetFormId;
+                    auto mf = markerFormId;
+                    auto nn = npcName;
+                    auto tn = targetName;
+                    auto p = pace;
+                    float ws = walkSpeed;
+                    float sd = stopDistMeters;
+                    int retries = retriesLeft;
+                    auto done = completed;
+                    auto fin = onFinish;
+                    if (auto* ti = SKSE::GetTaskInterface()) {
+                        ti->AddTask([r, nf, tf, mf, nn, tn, p, ws, sd, retries, pathRet, done, fin]() {
+                            if (done->load()) return;
+                            auto* a = RE::TESForm::LookupByID<RE::Actor>(nf);
+                            auto* b = RE::TESForm::LookupByID<RE::Actor>(tf);
+                            auto* m = mf ? RE::TESForm::LookupByID<RE::TESObjectREFR>(mf) : nullptr;
+                            float distMeters = 999.0f;
+                            const float arrivalThreshold = sd + 0.55f;
+                            if (a && b && !a->IsDead() && !b->IsDead()) {
+                                const auto aPos = a->GetPosition();
+                                const auto bPos = b->GetPosition();
+                                const float dx = bPos.x - aPos.x;
+                                const float dy = bPos.y - aPos.y;
+                                distMeters = std::sqrt(dx * dx + dy * dy) / WitnessResolver::kUnitsPerMeter;
+                                const bool stillSameWorld = (a->GetParentCell() != nullptr && a->GetParentCell() == b->GetParentCell()) ||
+                                    (a->GetWorldspace() != nullptr && a->GetWorldspace() == b->GetWorldspace());
+                                if (distMeters > arrivalThreshold && retries > 0 && stillSameWorld) {
+                                    if (auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton()) {
+                                        if (auto* policy = vm->GetObjectHandlePolicy()) {
+                                            auto handle = policy->GetHandleForObject(
+                                                static_cast<RE::VMTypeID>(RE::FormType::ActorCharacter), a);
+                                            RE::BSTSmartPointer<RE::BSScript::Object> actorObj;
+                                            if (handle != policy->EmptyHandle() &&
+                                                vm->FindBoundObject(handle, "Actor", actorObj) && actorObj) {
+                                                // Prefer direct target on re-path if marker didn't work, or marker if target seated
+                                                RE::TESObjectREFR* targetRef = (m && b->GetOccupiedFurniture().get()) ? m : static_cast<RE::TESObjectREFR*>(b);
+                                                float speedArg = ws;
+                                                auto* args = RE::MakeFunctionArguments(std::move(targetRef), std::move(speedArg));
+                                                RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb(
+                                                    new ApproachActorCallback(r, nf, tf, mf, nn, tn, p, ws, sd, retries - 1, done, fin));
+                                                if (vm->DispatchMethodCall(actorObj, "PathToReference", args, cb)) {
+                                                    WriteExecLog("ApproachActorCallback catch-up re-path: " + nn + " -> " + tn +
+                                                        " (dist=" + std::to_string(distMeters) + "m pathRet=" + (pathRet ? "true" : "false") + ")");
+                                                    return;
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
-                            if (distMeters <= arrivalThreshold && (dx * dx + dy * dy) > 1.0f) {
-                                a->StopMoving(0.0f);
-                                b->StopMoving(0.0f);
-                                a->SetAngle(RE::NiPoint3{ 0.0f, 0.0f, std::atan2(dx, dy) });
-                                b->SetAngle(RE::NiPoint3{ 0.0f, 0.0f, std::atan2(-dx, -dy) });
-                            }
-                        }
-                        const bool arrived = (distMeters <= arrivalThreshold);
-                        SpatialAudioPlayer::GetSingleton()->SetActorWalkingToGoal(nf, false);
-                        WriteExecLog("ApproachActorCallback finished: " + nn + " -> " + tn +
-                            " arrived=" + (arrived ? "true" : "false") +
-                            " dist=" + std::to_string(distMeters) + "m threshold=" + std::to_string(arrivalThreshold) + "m pace=" + p);
-                        SidecarClient::GetSingleton()->SendCommandAck(
-                            r,
-                            "approach_actor",
-                            arrived,
-                            arrived
-                                ? (nn + " reached " + tn)
-                                : (nn + " stopped too far from " + tn + " (" + std::to_string(distMeters) + "m)"),
-                            "{\"npc_name\":\"" + EscapeJsonVal(nn) + "\",\"target_name\":\"" + EscapeJsonVal(tn) +
-                            "\",\"pace\":\"" + EscapeJsonVal(p) + "\",\"distance_m\":" + std::to_string(distMeters) +
-                            ",\"mode\":\"navmesh_walk\",\"arrived\":" + (arrived ? "true" : "false") + "}"
-                        );
-                    });
+                            fin(pathRet);
+                        });
+                    }
                 }
-            }
-            void SetObject(const RE::BSTSmartPointer<RE::BSScript::Object>&) override {}
-        };
+                void SetObject(const RE::BSTSmartPointer<RE::BSScript::Object>&) override {}
+            };
 
-        bool dispatchedWalk = false;
-        const bool sameCell = (npc->GetParentCell() != nullptr && npc->GetParentCell() == target->GetParentCell());
-        const bool sameWorld = sameCell ||
-            (npc->GetWorldspace() != nullptr && npc->GetWorldspace() == target->GetWorldspace());
-        if (sameWorld) {
+            bool dispatchedWalk = false;
             if (auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton()) {
                 if (auto* policy = vm->GetObjectHandlePolicy()) {
-                    auto handle = policy->GetHandleForObject(static_cast<RE::VMTypeID>(RE::FormType::ActorCharacter), npc);
+                    auto handle = policy->GetHandleForObject(static_cast<RE::VMTypeID>(RE::FormType::ActorCharacter), a);
                     if (handle != policy->EmptyHandle()) {
                         RE::BSTSmartPointer<RE::BSScript::Object> actorObj;
                         if (!vm->FindBoundObject(handle, "Actor", actorObj) || !actorObj) {
@@ -2093,35 +2296,124 @@ void GameCommandExecutor::ExecuteApproachActor(const std::string& json) {
                             }
                         }
                         if (actorObj) {
-                            RE::TESObjectREFR* targetRef = target;
+                            RE::TESObjectREFR* targetRef = pathGoal;
                             float speedArg = walkSpeed;
                             auto* args = RE::MakeFunctionArguments(std::move(targetRef), std::move(speedArg));
+                            const int maxRetries = (reqId.rfind("req_ag_", 0) == 0) ? 6 : 2;
                             RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb(
-                                new ApproachActorCallback(reqId, npc->GetFormID(), target->GetFormID(), npcName, targetName, pace, walkSpeed, stopDistMeters, 1));
+                                new ApproachActorCallback(reqId, npcFid, targetFid, markerFid, npcName, targetName, pace, walkSpeed, stopDistMeters, maxRetries, completed, finishApproach));
                             dispatchedWalk = vm->DispatchMethodCall(actorObj, "PathToReference", args, cb);
                         }
                     }
                 }
             }
-        }
 
-        if (dispatchedWalk) {
-            WriteExecLog("ApproachActor: dispatched PathToReference " + npcName + " -> " + targetName);
-            return;
-        }
+            if (dispatchedWalk) {
+                WriteExecLog("ApproachActor: dispatched PathToReference " + npcName + " -> " + targetName +
+                    (markerFid ? " (via front navmesh marker)" : ""));
+                // Live 500ms proximity & stall monitor for ActionGraph walks so arrival triggers
+                // immediately at <=2.35m and stalled PathToReference never hangs for 60s!
+                if (reqId.rfind("req_ag_", 0) == 0) {
+                    std::thread([completed, finishApproach, npcFid, targetFid, stopDistMeters, walkSpeed, npcName, targetName]() {
+                        const float arrivalThreshold = stopDistMeters + 0.55f;
+                        auto lastDist = std::make_shared<std::atomic<int>>(99999);
+                        auto stallTicks = std::make_shared<std::atomic<int>>(0);
+                        for (int tick = 0; tick < 80; ++tick) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                            if (completed->load()) return;
+                            if (auto* ti = SKSE::GetTaskInterface()) {
+                                ti->AddTask([completed, finishApproach, npcFid, targetFid, arrivalThreshold, walkSpeed, npcName, targetName, lastDist, stallTicks]() {
+                                    if (completed->load()) return;
+                                    auto* act = RE::TESForm::LookupByID<RE::Actor>(npcFid);
+                                    auto* tgt = RE::TESForm::LookupByID<RE::Actor>(targetFid);
+                                    if (!act || !tgt || act->IsDead() || tgt->IsDead() || act->IsInCombat()) {
+                                        finishApproach(false);
+                                        return;
+                                    }
+                                    const auto ap = act->GetPosition();
+                                    const auto bp = tgt->GetPosition();
+                                    const float dx = bp.x - ap.x;
+                                    const float dy = bp.y - ap.y;
+                                    const float dm = std::sqrt(dx * dx + dy * dy) / WitnessResolver::kUnitsPerMeter;
+                                    if (dm <= arrivalThreshold) {
+                                        finishApproach(true);
+                                        return;
+                                    }
+                                    const int curCm = static_cast<int>(dm * 100.0f);
+                                    const int prevCm = lastDist->exchange(curCm);
+                                    if (prevCm - curCm < 15) {
+                                        if (stallTicks->fetch_add(1) >= 4) {
+                                            stallTicks->store(0);
+                                            if (act->GetOccupiedFurniture().get() ||
+                                                (act->AsActorState() && act->AsActorState()->GetSitSleepState() != RE::SIT_SLEEP_STATE::kNormal)) {
+                                                act->NotifyAnimationGraph("IdleForceDefaultState");
+                                                act->MoveToNearestNavmesh();
+                                                WriteExecLog("ApproachActor monitor detached stuck furniture: " + npcName);
+                                            }
+                                            act->InitiateDoNothingPackage();
+                                            if (auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton()) {
+                                                if (auto* pol = vm->GetObjectHandlePolicy()) {
+                                                    auto h = pol->GetHandleForObject(static_cast<RE::VMTypeID>(RE::FormType::ActorCharacter), act);
+                                                    RE::BSTSmartPointer<RE::BSScript::Object> obj;
+                                                    if (h != pol->EmptyHandle() && vm->FindBoundObject(h, "Actor", obj) && obj) {
+                                                        RE::TESObjectREFR* tr = tgt;
+                                                        float sp = walkSpeed;
+                                                        auto* a2 = RE::MakeFunctionArguments(std::move(tr), std::move(sp));
+                                                        RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> noCb;
+                                                        vm->DispatchMethodCall(obj, "PathToReference", a2, noCb);
+                                                        WriteExecLog("ApproachActor monitor stall nudge: " + npcName + " -> " + targetName +
+                                                            " (dist=" + std::to_string(dm) + "m)");
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        stallTicks->store(0);
+                                    }
+                                });
+                            }
+                        }
+                        if (!completed->load()) {
+                            if (auto* ti = SKSE::GetTaskInterface()) {
+                                ti->AddTask([finishApproach]() { finishApproach(false); });
+                            }
+                        }
+                    }).detach();
+                }
+                return;
+            }
 
-        // NEVER teleport (MoveTo/SetPosition) an NPC out of thin air in front of the player!
-        // If PathToReference cannot be dispatched (e.g. different interiors), report failure cleanly.
-        SpatialAudioPlayer::GetSingleton()->SetActorWalkingToGoal(npc->GetFormID(), false);
-        WriteExecLog("ApproachActor failed (no teleport): " + npcName + " -> " + targetName +
-            " (sameWorld=" + (sameWorld ? "true" : "false") + ")");
-        SidecarClient::GetSingleton()->SendCommandAck(
-            reqId,
-            "approach_actor",
-            false,
-            npcName + " could not path to " + targetName + " without teleport",
-            "{\"npc_name\":\"" + EscapeJsonVal(npcName) + "\",\"target_name\":\"" + EscapeJsonVal(targetName) + "\",\"reason\":\"cannot_path_without_teleport\"}"
-        );
+            if (markerFid) {
+                if (auto* m = RE::TESForm::LookupByID<RE::TESObjectREFR>(markerFid)) {
+                    m->Disable();
+                    m->SetDelete(true);
+                }
+            }
+            a->EndInterruptPackage(true);
+            SpatialAudioPlayer::GetSingleton()->SetActorWalkingToGoal(npcFid, false);
+            WriteExecLog("ApproachActor failed (no teleport): " + npcName + " -> " + targetName + " (vm dispatch failed)");
+            SidecarClient::GetSingleton()->SendCommandAck(
+                reqId,
+                "approach_actor",
+                false,
+                npcName + " could not path to " + targetName + " without teleport",
+                "{\"npc_name\":\"" + EscapeJsonVal(npcName) + "\",\"target_name\":\"" + EscapeJsonVal(targetName) + "\",\"reason\":\"cannot_path_without_teleport\"}"
+            );
+        };
+
+        if (npcInFurniture) {
+            // Give Skyrim's GetUp animation 950ms to stand the NPC up off furniture onto the navmesh
+            std::thread([dispatchPath]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(950));
+                if (auto* ti = SKSE::GetTaskInterface()) {
+                    ti->AddTask([dispatchPath]() {
+                        dispatchPath();
+                    });
+                }
+            }).detach();
+        } else {
+            dispatchPath();
+        }
     });
 }
 

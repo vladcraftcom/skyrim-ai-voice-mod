@@ -417,17 +417,178 @@ pub fn parse_action_graph_plan(
         .ok_or(ActionGraphValidationError::EmptyPlan)?;
 
     let mut nodes: Vec<ActionNode> = Vec::with_capacity(raw_nodes.len());
+    let mut seen_ids: HashSet<String> = HashSet::with_capacity(raw_nodes.len());
     for (idx, item) in raw_nodes.iter().enumerate() {
-        let id = item
+        let base_id = item
             .get("id")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| format!("step_{}", idx + 1));
+        let id = if seen_ids.insert(base_id.clone()) {
+            base_id
+        } else {
+            let dedup = format!("{}_{}", base_id, idx + 1);
+            seen_ids.insert(dedup.clone());
+            dedup
+        };
 
-        let action_val = item.get("action").unwrap_or(item);
-        let action: ActionKind = serde_json::from_value(action_val.clone())
+        let mut action_val = item.get("action").unwrap_or(item).clone();
+        if let Some(obj) = action_val.as_object_mut() {
+            let raw_kind = obj
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let normalized_kind = match raw_kind.as_str() {
+                "walk" | "run" | "sprint" | "approach" | "go_to" | "move_to" | "walk_to" => {
+                    obj.insert(
+                        "kind".to_string(),
+                        serde_json::Value::String("approach_actor".to_string()),
+                    );
+                    "approach_actor".to_string()
+                }
+                "call_actor_over" => {
+                    // If the LLM picked `call_actor_over` while its own `line` or `goal` says
+                    // the speaker is walking/going to the target (e.g. "Иду к вам..." / "Пойти к Ярлу"),
+                    // rewrite to `approach_actor` so the speaker walks to the target rather than summoning a Jarl.
+                    let line_lower = obj
+                        .get("line")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    let goal_lower = trigger_summary.to_lowercase();
+                    let speaker_is_going = [
+                        "иду к",
+                        "пойду",
+                        "пойти",
+                        "сходить",
+                        "дойти",
+                        "подойти",
+                        "walk to",
+                        "go to",
+                        "head to",
+                        "approach",
+                    ]
+                    .iter()
+                    .any(|kw| line_lower.contains(kw) || goal_lower.contains(kw));
+                    if speaker_is_going {
+                        obj.insert(
+                            "kind".to_string(),
+                            serde_json::Value::String("approach_actor".to_string()),
+                        );
+                        "approach_actor".to_string()
+                    } else {
+                        "call_actor_over".to_string()
+                    }
+                }
+                "talk" | "ask" | "speak_to" | "question" | "verify" => {
+                    obj.insert(
+                        "kind".to_string(),
+                        serde_json::Value::String("talk_to_npc".to_string()),
+                    );
+                    "talk_to_npc".to_string()
+                }
+                _ => raw_kind,
+            };
+            let kind_str = normalized_kind;
+            // Normalize common LLM target aliases (`target_npc`, `authority`, `npc`, `recipient`)
+            let needs_target = matches!(
+                kind_str.as_str(),
+                "approach_actor"
+                    | "talk_to_npc"
+                    | "call_actor_over"
+                    | "flee_from"
+                    | "attack_target"
+            );
+            let missing_target = obj
+                .get("target")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .is_none_or(|s| s.is_empty());
+            if needs_target && missing_target {
+                let alias = ["target_npc", "authority", "npc", "recipient"]
+                    .iter()
+                    .find_map(|k| {
+                        obj.get(*k)
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    })
+                    .or_else(|| {
+                        // Fallback to a target specified on another step in the same plan, or the plan goal text
+                        raw_nodes.iter().find_map(|other| {
+                            let o = other.get("action").unwrap_or(other);
+                            ["target", "target_npc", "authority", "npc"]
+                                .iter()
+                                .find_map(|k| {
+                                    o.get(*k)
+                                        .and_then(|v| v.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string)
+                                })
+                        })
+                    })
+                    .or_else(|| Some(trigger_summary.clone()));
+                if let Some(t) = alias {
+                    obj.insert("target".to_string(), serde_json::Value::String(t));
+                }
+            }
+            if kind_str == "talk_to_npc" {
+                let missing_q = obj
+                    .get("question")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .is_none_or(|s| s.is_empty());
+                if missing_q
+                    && let Some(q) = ["line", "text", "message", "topic"].iter().find_map(|k| {
+                        obj.get(*k)
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    })
+                {
+                    obj.insert("question".to_string(), serde_json::Value::String(q));
+                }
+                let missing_topic = obj
+                    .get("topic")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .is_none_or(|s| s.is_empty());
+                if missing_topic {
+                    obj.insert(
+                        "topic".to_string(),
+                        serde_json::Value::String(trigger_summary.clone()),
+                    );
+                }
+            }
+            if kind_str == "confront_player" {
+                let missing_topic = obj
+                    .get("topic")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .is_none_or(|s| s.is_empty());
+                if missing_topic {
+                    let fallback = ["line", "text", "message"]
+                        .iter()
+                        .find_map(|k| {
+                            obj.get(*k)
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                        })
+                        .unwrap_or_else(|| trigger_summary.clone());
+                    obj.insert("topic".to_string(), serde_json::Value::String(fallback));
+                }
+            }
+        }
+        let action: ActionKind = serde_json::from_value(action_val)
             .map_err(|_| ActionGraphValidationError::EmptyPlan)?;
 
         let on_ok = item
@@ -473,6 +634,53 @@ pub fn parse_action_graph_plan(
             let next_id = nodes[i + 1].id.clone();
             nodes[i].on_ok = Some(next_id);
         }
+    }
+
+    // Auto-append a `TalkToNpc` follow-up step when an agent emits a plan that ends with
+    // `ApproachActor` toward another NPC (not the player/self) without any `TalkToNpc` step.
+    // Otherwise the NPC walks all the way to the target NPC, arrives silently, and walks away.
+    let has_talk_to_npc = nodes
+        .iter()
+        .any(|n| matches!(n.action, ActionKind::TalkToNpc { .. }));
+    if !has_talk_to_npc
+        && let Some(last_target) = nodes.last().and_then(|n| match &n.action {
+            ActionKind::ApproachActor { target, .. } | ActionKind::CallActorOver { target, .. } => {
+                let lower = target.trim().to_ascii_lowercase();
+                if lower.is_empty()
+                    || lower == "player"
+                    || lower == "игрок"
+                    || lower == "self"
+                    || lower == "protagonist"
+                {
+                    None
+                } else {
+                    Some(target.clone())
+                }
+            }
+            _ => None,
+        })
+    {
+        let mut talk_id = "talk_after_approach".to_string();
+        if seen_ids.contains(&talk_id) {
+            talk_id = format!("talk_after_approach_{}", nodes.len() + 1);
+        }
+        if let Some(last) = nodes.last_mut()
+            && last.on_ok.is_none()
+        {
+            last.on_ok = Some(talk_id.clone());
+        }
+        nodes.push(ActionNode {
+            id: talk_id,
+            action: ActionKind::TalkToNpc {
+                target: last_target,
+                topic: trigger_summary.clone(),
+                question: trigger_summary.clone(),
+                max_turns: 3,
+            },
+            on_ok: None,
+            on_fail: None,
+            outcome_branches: HashMap::new(),
+        });
     }
 
     let entry_node_id = args
@@ -1236,5 +1444,111 @@ mod tests {
                 ])
                 .output();
         }
+    }
+
+    #[test]
+    fn parse_action_graph_normalizes_authority_alias_and_deduplicates_step_ids() {
+        let plan = parse_action_graph_plan(
+            "0x0001A67E",
+            &json!({
+                "goal": "Пойти к Ярлу для проверки приказа.",
+                "steps": [
+                    {
+                        "id": "Hrongar",
+                        "kind": "approach_actor",
+                        "authority": "Ярл",
+                        "line": "Пойдем к Ярлу."
+                    },
+                    {
+                        "id": "Hrongar",
+                        "kind": "talk_to_npc",
+                        "authority": "Ярл",
+                        "line": "Я пришел по поводу магического камня."
+                    }
+                ]
+            }),
+            0,
+        )
+        .expect("must normalize authority->target, line->question, and deduplicate ids");
+
+        assert_eq!(plan.nodes.len(), 2);
+        assert_ne!(plan.nodes[0].id, plan.nodes[1].id);
+        assert_eq!(plan.nodes[0].on_ok.as_deref(), Some(plan.nodes[1].id.as_str()));
+        assert!(matches!(
+            &plan.nodes[0].action,
+            ActionKind::ApproachActor { target, .. } if target == "Ярл"
+        ));
+        assert!(matches!(
+            &plan.nodes[1].action,
+            ActionKind::TalkToNpc { target, question, .. }
+                if target == "Ярл" && question.contains("магического камня")
+        ));
+        let guard = ActionGraphGuardrails::default();
+        guard
+            .validate_plan(&plan)
+            .expect("normalized plan must pass ActionGraphGuardrails");
+    }
+
+    #[test]
+    fn parse_action_graph_auto_appends_talk_after_npc_approach() {
+        let plan = parse_action_graph_plan(
+            "0x0001A67E",
+            &json!({
+                "goal": "Пойти в тронный зал к Ярлу Балгруфу и подтвердить приказ о камне связи.",
+                "steps": [
+                    {
+                        "id": "approach",
+                        "kind": "approach_actor",
+                        "pace": "walk",
+                        "target": "Jarl Balgruuf the Greater"
+                    }
+                ]
+            }),
+            0,
+        )
+        .expect("must auto-append TalkToNpc after ApproachActor to another NPC");
+
+        assert_eq!(plan.nodes.len(), 2);
+        assert_eq!(plan.nodes[0].on_ok.as_deref(), Some("talk_after_approach"));
+        assert!(matches!(
+            &plan.nodes[1].action,
+            ActionKind::TalkToNpc { target, topic, question, .. }
+                if target == "Jarl Balgruuf the Greater"
+                    && topic.contains("камне связи")
+                    && question.contains("камне связи")
+        ));
+        let guard = ActionGraphGuardrails::default();
+        guard
+            .validate_plan(&plan)
+            .expect("auto-appended plan must pass ActionGraphGuardrails");
+    }
+
+    #[test]
+    fn parse_action_graph_rewrites_going_call_actor_over_to_approach_and_appends_talk() {
+        let plan = parse_action_graph_plan(
+            "0x0001A67E",
+            &json!({
+                "goal": "Проверить приказ у Ярла в тронном зале и подтвердить просьбу о камне связи.",
+                "steps": [
+                    {
+                        "kind": "call_actor_over",
+                        "line": "Иду к вам за подтверждением приказа выдать магический камень.",
+                        "target": "Jarl Balgruuf the Greater"
+                    }
+                ]
+            }),
+            0,
+        )
+        .expect("must rewrite call_actor_over -> approach_actor and append TalkToNpc");
+
+        assert_eq!(plan.nodes.len(), 2);
+        assert!(matches!(
+            &plan.nodes[0].action,
+            ActionKind::ApproachActor { target, .. } if target == "Jarl Balgruuf the Greater"
+        ));
+        assert!(matches!(
+            &plan.nodes[1].action,
+            ActionKind::TalkToNpc { target, .. } if target == "Jarl Balgruuf the Greater"
+        ));
     }
 }

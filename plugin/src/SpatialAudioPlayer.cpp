@@ -417,7 +417,9 @@ namespace {
             rt.boolFlags.reset(RE::Actor::BOOL_FLAGS::kMovementBlocked);
             rt.boolBits.reset(RE::Actor::BOOL_BITS::kHeadingFixed);
             rt.boolBits.reset(RE::Actor::BOOL_BITS::kShouldRotateToTrack);
-            if (!actor->IsInCombat()) {
+            if (!actor->IsInCombat() &&
+                !SpatialAudioPlayer::GetSingleton()->IsActorWalkingToGoal(actor->GetFormID())) {
+                actor->EndInterruptPackage(true);
                 actor->EvaluatePackage(false, false);
             }
         }

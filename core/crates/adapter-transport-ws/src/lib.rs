@@ -4230,6 +4230,30 @@ impl SidecarRuntime {
         )
         .await;
 
+        let display_seeder = domain::spoken_npc_name(&seeder_name);
+        let lang_code = self.language_tracker.effective().effective_code;
+        let hud_text = if lang_code.eq_ignore_ascii_case("ru") {
+            match req.rumor_kind.as_str() {
+                "news" => format!("[НОВОСТЬ] {} пустил весть: {}", display_seeder, req.topic),
+                "bait" => format!(
+                    "[СЛУХ-ПРИМАНКА] {} пустил слух: {}",
+                    display_seeder, req.topic
+                ),
+                _ => format!("[СЛУХ] {} пустил слух: {}", display_seeder, req.topic),
+            }
+        } else {
+            match req.rumor_kind.as_str() {
+                "news" => format!("[NEWS] {} spread word: {}", display_seeder, req.topic),
+                "bait" => format!(
+                    "[BAIT RUMOR] {} spread a rumor: {}",
+                    display_seeder, req.topic
+                ),
+                _ => format!("[RUMOR] {} spread a rumor: {}", display_seeder, req.topic),
+            }
+        };
+        self.push_game_command(GameCommand::ShowNotification { text: hud_text })
+            .await;
+
         Ok(outcome)
     }
 
@@ -5487,8 +5511,10 @@ impl SidecarRuntime {
     }
 
     /// M50-4 (journal#891, #892, #893): Resolves a target NPC for `verify_claim_with_npc`
-    /// by checking live nearby NPCs first (matching FormID, name, stem, or title), then
-    /// falling back to the active KG commit's NPC list.
+    /// by checking ALL fresh live nearby NPCs first (not just the top-5 economy circle, so a
+    /// Jarl 20m away in Dragonsreach is never dropped when 5 guards/servants are closer),
+    /// matching live RefID, BaseFormID, name, stem, or title; then falling back to the seeded
+    /// WorldPack NPC list (preferring the asker's current location for titles like "Jarl"/"Ярл").
     pub async fn resolve_verification_target_npc(
         &self,
         query: &str,
@@ -5498,21 +5524,46 @@ impl SidecarRuntime {
         if q.is_empty() {
             return None;
         }
-        let circle = self.select_economy_circle();
-        let filtered: Vec<EconomyCircleNpc> = circle
-            .into_iter()
-            .filter(|c| !c.npc_id.eq_ignore_ascii_case(asker_id))
-            .collect();
-        // Direct FormID hit in live circle
-        if let Some(hit) = filtered.iter().find(|c| c.npc_id.eq_ignore_ascii_case(&q)) {
+        let live_fresh = self.orchestrator.live_perception().list_fresh();
+        let asker_location = live_fresh
+            .iter()
+            .find(|obs| obs.npc_id.eq_ignore_ascii_case(asker_id))
+            .map(|obs| obs.location_id.to_lowercase());
+        // Direct RefID or BaseFormID hit across ALL fresh live NPCs
+        if let Some(hit) = live_fresh.iter().find(|obs| {
+            !obs.npc_id.eq_ignore_ascii_case(asker_id)
+                && (obs.npc_id.eq_ignore_ascii_case(&q)
+                    || obs
+                        .base_form_id
+                        .as_deref()
+                        .is_some_and(|b| b.eq_ignore_ascii_case(&q)))
+        }) {
             return Some((hit.npc_id.clone(), hit.npc_name.clone()));
         }
-        let (ranked, matched) = Self::rank_addressed_public_responders(filtered, &q);
+        let mut live_candidates: Vec<EconomyCircleNpc> = live_fresh
+            .iter()
+            .filter(|obs| !obs.npc_id.eq_ignore_ascii_case(asker_id))
+            .map(|obs| EconomyCircleNpc {
+                npc_id: obs.npc_id.clone(),
+                npc_name: obs.npc_name.clone(),
+                location_id: obs.location_id.clone(),
+                distance_meters: obs.distance_to_player_meters,
+            })
+            .collect();
+        live_candidates.sort_by(|a, b| {
+            a.distance_meters
+                .partial_cmp(&b.distance_meters)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let (ranked, matched) = Self::rank_addressed_public_responders(live_candidates, &q);
         if matched && let Some(best) = ranked.first() {
             return Some((best.npc_id.clone(), best.npc_name.clone()));
         }
-        // Fallback: search seeded WorldPack NPCs (including phonetic Cyrillic <-> Latin token matching)
+        // Fallback: search seeded WorldPack NPCs (including phonetic Cyrillic <-> Latin token
+        // matching and title queries like "ярл"/"jarl", preferring the asker's location).
         let q_phon = Self::normalize_phonetic_latin(&q);
+        let q_asks_jarl = q.contains("ярл") || q.contains("jarl");
+        let mut best_wp: Option<(u8, String, String)> = None;
         for npc in &self.world_pack.npcs {
             if npc.id.eq_ignore_ascii_case(asker_id) || npc.is_dead {
                 continue;
@@ -5526,13 +5577,39 @@ impl SidecarRuntime {
                     let stem = &tok[..tok.len().saturating_sub(1).max(4)];
                     q_phon.contains(tok) || (stem.len() >= 4 && q_phon.contains(stem))
                 });
+            let title_hit = q_asks_jarl
+                && (nlow.contains("jarl")
+                    || nlow.contains("ярл")
+                    || npc.traits.iter().any(|t| t.eq_ignore_ascii_case("jarl")));
             if npc.id.eq_ignore_ascii_case(&q)
                 || nlow.contains(&q)
                 || q.contains(&nlow)
                 || phon_hit
+                || title_hit
             {
-                return Some((npc.id.clone(), npc.name.clone()));
+                let same_loc = asker_location
+                    .as_deref()
+                    .is_some_and(|loc| npc.current_location.eq_ignore_ascii_case(loc));
+                let score = if same_loc { 2 } else { 1 };
+                if best_wp.as_ref().is_none_or(|(s, _, _)| score > *s) {
+                    best_wp = Some((score, npc.id.clone(), npc.name.clone()));
+                }
             }
+        }
+        if let Some((_, wp_id, wp_name)) = best_wp {
+            // If that WorldPack NPC is currently loaded in live_perception under a live RefID,
+            // return its live RefID rather than BaseFormID.
+            if let Some(live) = live_fresh.iter().find(|obs| {
+                obs.npc_id.eq_ignore_ascii_case(&wp_id)
+                    || obs
+                        .base_form_id
+                        .as_deref()
+                        .is_some_and(|b| b.eq_ignore_ascii_case(&wp_id))
+                    || obs.npc_name.eq_ignore_ascii_case(&wp_name)
+            }) {
+                return Some((live.npc_id.clone(), live.npc_name.clone()));
+            }
+            return Some((wp_id, wp_name));
         }
         None
     }
@@ -6654,8 +6731,33 @@ impl SidecarRuntime {
                 }
                 // M4A-3 (journal#134): Route AI NPC MCP actions to live Skyrim execution handles
                 // (Template Quest Engine + outbound WS push + `ai:mcp_action_dispatched` callback).
+                // If an ActionGraph / social-verification pipeline is present, flush the NPC's
+                // initial spoken reply to SKSE *before* awaiting the physical walk + conversation
+                // pipeline so the NPC speaks as they depart rather than after arriving.
+                let has_action_pipeline = out.commands.iter().any(|c| {
+                    matches!(
+                        c,
+                        GameCommand::ExecuteWorldAction { tool_name, .. }
+                            if tool_name == domain::TOOL_EXECUTE_ACTION_PIPELINE
+                                || tool_name == domain::TOOL_VERIFY_CLAIM_WITH_NPC
+                    )
+                });
                 let mut final_cmds = Vec::new();
-                for cmd in out.commands {
+                let mut deferred_commands = Vec::with_capacity(out.commands.len());
+                for mut cmd in out.commands {
+                    if has_action_pipeline
+                        && matches!(
+                            cmd,
+                            GameCommand::NpcSpeak { .. } | GameCommand::NpcSpeakAmbient { .. }
+                        )
+                    {
+                        self.apply_rvc_to_speak_command(&mut cmd).await;
+                        let _ = self.push_game_command(cmd).await;
+                    } else {
+                        deferred_commands.push(cmd);
+                    }
+                }
+                for cmd in deferred_commands {
                     match &cmd {
                         GameCommand::ExecuteWorldAction {
                             npc_id: action_npc_id,
@@ -8997,8 +9099,8 @@ impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
                             &req_id,
                             actor_id,
                             &target_id,
-                            5.0,
-                            std::time::Duration::from_secs(25),
+                            2.5,
+                            std::time::Duration::from_secs(60),
                         )
                         .await
                     {
@@ -9072,7 +9174,7 @@ impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
                             &sub_id,
                             actor_id,
                             5.0,
-                            std::time::Duration::from_secs(25),
+                            std::time::Duration::from_secs(60),
                         )
                         .await
                     {
@@ -9171,8 +9273,8 @@ impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
                         &req_id,
                         actor_id,
                         &target_id,
-                        5.0,
-                        std::time::Duration::from_secs(25),
+                        2.5,
+                        std::time::Duration::from_secs(60),
                     );
                     let (approach_res, dlg_res) = tokio::join!(approach_fut, dialogue_fut);
                     match approach_res {
@@ -9201,11 +9303,23 @@ impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
 
                 match dialogue_res {
                     Ok((outcome, tag, referred)) => {
+                        let mut total_audio_ms: u64 = 0;
                         for cmd in &outcome.spoken_commands {
+                            if let GameCommand::NpcSpeakAmbient { duration_ms, .. }
+                            | GameCommand::NpcSpeak { duration_ms, .. } = cmd
+                            {
+                                total_audio_ms = total_audio_ms.saturating_add((*duration_ms as u64).max(2500));
+                            }
                             let _ = self.runtime.push_game_command(cmd.clone()).await;
                         }
                         for cmd in &outcome.target_commands {
                             let _ = self.runtime.push_game_command(cmd.clone()).await;
+                        }
+                        // Hold the pipeline (and prevent the NPC from walking away) until the
+                        // live NPC-to-NPC conversation audio finishes playing!
+                        if self.runtime.connected_ws_clients() > 0 && total_audio_ms > 0 {
+                            let wait_ms = total_audio_ms.clamp(2500, 35_000);
+                            tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
                         }
                         ActionStepResult::Ok {
                             outcome: Some(tag),
@@ -15635,12 +15749,19 @@ mod tests {
             events
         );
 
-        // Verify WICourier trap letter was pushed AND ZERO premature BindNativeQuestSlot before BookOpened (M38-3!)
+        // Verify top-left HUD notification, WICourier trap letter, AND ZERO premature BindNativeQuestSlot before BookOpened (M38-3!)
         let mut courier_quest_id: Option<String> = None;
         let mut courier_title: Option<String> = None;
         let mut saw_premature_bind = false;
+        let mut saw_rumor_hud_notification = false;
         while let Ok(env) = cmd_rx.try_recv() {
             match env.body {
+                GameCommand::ShowNotification { text }
+                    if text.contains("Necromancer Staff in Whiterun")
+                        && text.contains("Jarl Balgruuf") =>
+                {
+                    saw_rumor_hud_notification = true;
+                }
                 GameCommand::SpawnCourierNote {
                     quest_id,
                     title,
@@ -15660,6 +15781,10 @@ mod tests {
                 _ => {}
             }
         }
+        assert!(
+            saw_rumor_hud_notification,
+            "handle_seed_rumor must emit a top-left Skyrim HUD ShowNotification with seeder name and topic"
+        );
         let courier_quest_id = courier_quest_id.expect("WICourier trap letter must be dispatched");
         let courier_title = courier_title.expect("WICourier title must be present");
         assert!(
@@ -15757,6 +15882,98 @@ mod tests {
             saw_bound_on_read,
             "Reading the WICourier trap letter (BookOpened) must bind the deferred native quest slot!"
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_verification_target_finds_jarl_beyond_economy_circle_and_excludes_hrongar() {
+        let wp = Arc::new(load_world_pack());
+        // Regression: Hrongar must NOT be tagged as "jarl" in world_pack.json
+        let hrongar = wp
+            .npcs
+            .iter()
+            .find(|n| n.id.eq_ignore_ascii_case("0x00013BBC"))
+            .expect("Hrongar must exist in world_pack");
+        assert!(
+            !hrongar.traits.iter().any(|t| t.eq_ignore_ascii_case("jarl")),
+            "Hrongar is NOT the Jarl of Whiterun and must not carry the 'jarl' trait"
+        );
+
+        let kg = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone()),
+        );
+        let mcp = Arc::new(PortableWorldMcpAdapter::new(wp.supported_tools.clone()));
+        let orchestrator = Arc::new(AgentOrchestrator::new(
+            wp.clone(),
+            kg.clone(),
+            Arc::new(domain::DailyHopPropagator),
+            Arc::new(MockLlmAdapter),
+            Arc::new(ProfileStubTtsAdapter),
+            mcp,
+        ));
+        let runtime = Arc::new(SidecarRuntime::new(
+            wp,
+            kg,
+            orchestrator,
+            Arc::new(domain::NoopDebugCallback),
+        ));
+
+        // Seed 6 closer NPCs (pushing Balgruuf at 20.4m OUTSIDE the top-5 select_economy_circle!)
+        let mut obs = vec![
+            ("0x0001A67E", "Farengar Secret-Fire", Some("0x00013BBB"), 2.0f32),
+            ("0x0001A67A", "Dagny", None, 4.0f32),
+            ("0x00037057", "Whiterun Guard", None, 6.0f32),
+            ("0x00037058", "Whiterun Guard", None, 8.0f32),
+            ("0x0001A67C", "Fianna", None, 10.0f32),
+            ("0x0001A67D", "Proventus Avenicci", None, 12.0f32),
+            ("0x0001A677", "Balgruuf the Greater", Some("0x00013BBD"), 20.4f32),
+        ];
+        for (id, name, base, dist) in obs.drain(..) {
+            runtime
+                .orchestrator
+                .live_perception()
+                .upsert_observation(domain::NpcLiveAwareness {
+                    npc_id: id.into(),
+                    npc_name: name.into(),
+                    base_form_id: base.map(|s| s.into()),
+                    voice_type: None,
+                    location_id: "whiterun".into(),
+                    is_interior: true,
+                    distance_to_player_meters: dist,
+                    can_see_player: true,
+                    can_hear_player: true,
+                    detection_level: 50,
+                    player_weapon_drawn: false,
+                    player_is_sneaking: false,
+                    player_in_combat: false,
+                    npc_in_combat: false,
+                    npc_weapon_drawn: false,
+                    npc_health_pct: 1.0,
+                    npc_activity: None,
+                    seen_entities: vec![],
+                    heard_signals: vec![],
+                    nearby_living_npcs: vec![],
+                    nearby_dead_npcs: vec![],
+                    nearby_items: vec![],
+                    updated_game_time: 10.0,
+                    updated_wall_ms: 0,
+                });
+        }
+
+        // Balgruuf is #7 closest (outside top-5 economy circle), yet "Ярл", "Jarl", and BaseFormID
+        // 0x00013BBD must ALL resolve to Balgruuf's live RefID 0x0001A677!
+        for query in ["Ярл", "Jarl", "Balgruuf", "0x00013BBD"] {
+            let resolved = runtime
+                .resolve_verification_target_npc(query, "0x0001A67E")
+                .await
+                .unwrap_or_else(|| panic!("query '{query}' must resolve to Balgruuf"));
+            assert_eq!(
+                resolved.0, "0x0001A677",
+                "query '{query}' resolved to wrong NPC: {:?}",
+                resolved
+            );
+        }
     }
 }
 
