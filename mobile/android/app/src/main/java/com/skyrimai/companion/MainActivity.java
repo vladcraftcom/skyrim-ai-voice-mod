@@ -36,6 +36,7 @@ import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -97,6 +98,12 @@ public class MainActivity extends Activity {
 
     private TextView statusBadge;
     private TextView countBadge;
+    private TextView costBadge;
+    private double gptInitialBalanceUsd = 20.83;
+    private double lastEstimatedUsd = 0.0;
+    private int lastTotalCalls = 0;
+    private long lastTotalTokens = 0;
+    private String lastActiveModel = "gpt";
     private EventAdapter eventAdapter;
     private ListView feedListView;
     private WebView graphWebView;
@@ -104,12 +111,16 @@ public class MainActivity extends Activity {
     private LinearLayout graphContainer;
     private LinearLayout controlsContainer;
     private LinearLayout chatContainer;
+    private LinearLayout actionsContainer;
+    private WebView actionsWebView;
+    private int currentTabIndex = 0;
     private TextView cadenceStatusText;
     private TextView consequencesText;
     private Button tabFeedBtn;
     private Button tabGraphBtn;
     private Button tabControlsBtn;
     private Button tabChatBtn;
+    private Button tabActionsBtn;
 
     // M28-4 (journal#524, #525, #531): Telegram-style NPC Chat + Google STT + Google Neural TTS Bridge.
     private static final int REQ_RECORD_AUDIO = 2801;
@@ -197,11 +208,13 @@ public class MainActivity extends Activity {
         graphContainer = buildGraphTab();
         controlsContainer = buildControlsTab();
         chatContainer = buildChatTab();
+        actionsContainer = buildActionsTab();
 
         contentFrame.addView(feedContainer);
         contentFrame.addView(graphContainer);
         contentFrame.addView(controlsContainer);
         contentFrame.addView(chatContainer);
+        contentFrame.addView(actionsContainer);
         root.addView(contentFrame);
 
         setContentView(root);
@@ -211,6 +224,10 @@ public class MainActivity extends Activity {
         selectTab(0);
         startLiveStream();
         fetchActiveDialogue();
+        gptInitialBalanceUsd = Double.longBitsToDouble(
+                getSharedPreferences(PREFS, MODE_PRIVATE)
+                        .getLong("gpt_balance_bits", Double.doubleToRawLongBits(20.83)));
+        mainHandler.post(costPollRunnable);
     }
 
     private void requestNotificationPermissionIfNeeded() {
@@ -274,8 +291,22 @@ public class MainActivity extends Activity {
         countBadge.setText("0 events");
         countBadge.setTextColor(TEXT_MUTED);
         countBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        countBadge.setPadding(dp(8), dp(4), dp(8), dp(4));
+        countBadge.setPadding(dp(6), dp(4), dp(6), dp(4));
         header.addView(countBadge);
+
+        costBadge = new TextView(this);
+        costBadge.setText("$20.83");
+        costBadge.setTextColor(Color.parseColor("#34D399"));
+        costBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        costBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        costBadge.setPadding(dp(8), dp(4), dp(8), dp(4));
+        GradientDrawable costBg = new GradientDrawable();
+        costBg.setColor(Color.parseColor("#0F2922"));
+        costBg.setCornerRadius(dp(6));
+        costBg.setStroke(dp(1), Color.parseColor("#10B981"));
+        costBadge.setBackground(costBg);
+        costBadge.setOnClickListener(v -> showBalanceDialog());
+        header.addView(costBadge);
 
         Button settingsBtn = makeSmallButton("URL");
         settingsBtn.setOnClickListener(v -> showUrlDialog());
@@ -294,16 +325,19 @@ public class MainActivity extends Activity {
         tabGraphBtn = makeTabButton("Graph");
         tabControlsBtn = makeTabButton("World");
         tabChatBtn = makeTabButton("Chat");
+        tabActionsBtn = makeTabButton("Actions");
 
         tabFeedBtn.setOnClickListener(v -> selectTab(0));
         tabGraphBtn.setOnClickListener(v -> selectTab(1));
         tabControlsBtn.setOnClickListener(v -> selectTab(2));
         tabChatBtn.setOnClickListener(v -> selectTab(3));
+        tabActionsBtn.setOnClickListener(v -> selectTab(4));
 
         bar.addView(tabFeedBtn);
         bar.addView(tabGraphBtn);
         bar.addView(tabControlsBtn);
         bar.addView(tabChatBtn);
+        bar.addView(tabActionsBtn);
         return bar;
     }
 
@@ -568,16 +602,128 @@ public class MainActivity extends Activity {
         return container;
     }
 
+    private final Runnable costPollRunnable = new Runnable() {
+        @Override
+        public void run() {
+            fetchGptCostTelemetry();
+            mainHandler.postDelayed(this, 4000);
+        }
+    };
+
+    private void fetchGptCostTelemetry() {
+        executor.execute(() -> {
+            try {
+                URL url = new URL(baseUrl + "/api/telemetry/cost");
+                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                conn.setConnectTimeout(3000);
+                conn.setReadTimeout(4000);
+                if (conn.getResponseCode() == 200) {
+                    StringBuilder sb = new StringBuilder();
+                    try (BufferedReader br = new BufferedReader(
+                            new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = br.readLine()) != null) sb.append(line);
+                    }
+                    JSONObject obj = new JSONObject(sb.toString());
+                    double spend = obj.optDouble("estimated_usd", 0.0);
+                    int calls = obj.optInt("total_calls", 0);
+                    long tokens = obj.optLong("total_tokens", 0L);
+                    String model = obj.optString("active_model", "gpt");
+                    mainHandler.post(() -> {
+                        lastEstimatedUsd = spend;
+                        lastTotalCalls = calls;
+                        lastTotalTokens = tokens;
+                        lastActiveModel = model;
+                        updateCostBadgeUi();
+                    });
+                }
+                conn.disconnect();
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
+    private void updateCostBadgeUi() {
+        if (costBadge == null) return;
+        double remaining = Math.max(0.0, gptInitialBalanceUsd - lastEstimatedUsd);
+        costBadge.setText(String.format(java.util.Locale.US, "$%.2f", remaining));
+        int color = remaining < 0.25 ? Color.parseColor("#F87171")
+                : (remaining < 1.00 ? Color.parseColor("#FBBF24") : Color.parseColor("#34D399"));
+        costBadge.setTextColor(color);
+    }
+
+    private void showBalanceDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(14), dp(20), dp(8));
+
+        double remaining = Math.max(0.0, gptInitialBalanceUsd - lastEstimatedUsd);
+        TextView info = new TextView(this);
+        info.setText(String.format(java.util.Locale.US,
+                "Model: %s\nAPI Calls: %d | Tokens: %d\nSession Spend: $%.4f\nRemaining: $%.4f\n\nEnter your current OpenAI USD balance:",
+                lastActiveModel, lastTotalCalls, lastTotalTokens, lastEstimatedUsd, remaining));
+        info.setTextSize(13f);
+        box.addView(info);
+
+        EditText input = new EditText(this);
+        input.setInputType(android.text.InputType.TYPE_CLASS_NUMBER | android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        input.setText(String.format(java.util.Locale.US, "%.2f", gptInitialBalanceUsd));
+        box.addView(input);
+
+        new AlertDialog.Builder(this)
+                .setTitle("GPT API Balance & Spend")
+                .setView(box)
+                .setPositiveButton("Save", (d, w) -> {
+                    try {
+                        double val = Double.parseDouble(input.getText().toString().trim());
+                        if (val >= 0.0) {
+                            gptInitialBalanceUsd = val;
+                            getSharedPreferences(PREFS, MODE_PRIVATE)
+                                    .edit()
+                                    .putLong("gpt_balance_bits", Double.doubleToRawLongBits(val))
+                                    .apply();
+                            updateCostBadgeUi();
+                        }
+                    } catch (Exception ignored) {
+                    }
+                })
+                .setNegativeButton("Close", null)
+                .show();
+    }
+
+    private LinearLayout buildActionsTab() {
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        actionsWebView = new WebView(this);
+        actionsWebView.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.0f));
+        actionsWebView.setBackgroundColor(Color.parseColor("#0B1120"));
+        WebSettings ws = actionsWebView.getSettings();
+        ws.setJavaScriptEnabled(true);
+        ws.setDomStorageEnabled(true);
+        ws.setBuiltInZoomControls(true);
+        ws.setDisplayZoomControls(false);
+        actionsWebView.setWebViewClient(new WebViewClient());
+        container.addView(actionsWebView);
+        return container;
+    }
+
     private void selectTab(int index) {
+        currentTabIndex = index;
         feedContainer.setVisibility(index == 0 ? View.VISIBLE : View.GONE);
         graphContainer.setVisibility(index == 1 ? View.VISIBLE : View.GONE);
         controlsContainer.setVisibility(index == 2 ? View.VISIBLE : View.GONE);
         chatContainer.setVisibility(index == 3 ? View.VISIBLE : View.GONE);
+        actionsContainer.setVisibility(index == 4 ? View.VISIBLE : View.GONE);
 
         styleTabButton(tabFeedBtn, index == 0);
         styleTabButton(tabGraphBtn, index == 1);
         styleTabButton(tabControlsBtn, index == 2);
         styleTabButton(tabChatBtn, index == 3);
+        styleTabButton(tabActionsBtn, index == 4);
 
         if (index == 1 && TextUtils.isEmpty(graphWebView.getUrl())) {
             graphWebView.loadUrl(baseUrl + "/");
@@ -588,6 +734,12 @@ public class MainActivity extends Activity {
         }
         if (index == 3) {
             fetchActiveDialogue();
+        }
+        if (index == 4 && actionsWebView != null) {
+            String targetUrl = baseUrl + "/actions-graph";
+            if (!targetUrl.equals(actionsWebView.getUrl())) {
+                actionsWebView.loadUrl(targetUrl);
+            }
         }
     }
 

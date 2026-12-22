@@ -41,17 +41,22 @@ pub use audit::{
 pub use action_graph::{
     ActionExecutionPort, ActionGraphGuardrails, ActionGraphPlan, ActionGraphRunner,
     ActionGraphValidationError, ActionKind, ActionNode, ActionPlanExecutionRecord,
-    ActionPlanStatus, ActionStepResult, DEFAULT_MAX_ACTION_GRAPH_NODES, DEFAULT_MAX_CASCADE_DEPTH,
-    DialogueOutcomeTag, ExecutedNodeTrace, InterruptReason, MovementPace,
-    lower_social_verification_to_plan, parse_action_graph_plan,
+    ActionPlanStatus, ActionPipelineStorePort, ActionStepResult, ConditionExpr,
+    DEFAULT_MAX_ACTION_GRAPH_NODES, DEFAULT_MAX_CASCADE_DEPTH, DialogueOutcomeTag,
+    ExecutedNodeTrace, HandoffEntityType, HandoffTarget, InterruptReason,
+    MAX_ACTION_GRAPH_METADATA_BYTES, MovementPace, PersistedActionPipeline, PriorGraphSegment,
+    TransferDirection, is_handoff_ping_pong, lower_social_verification_to_plan,
+    merge_action_graph_metadata, parse_action_graph_plan, sanitize_action_graph_metadata,
+    validate_action_pipeline_handoff_contract, validate_action_pipeline_known_ids,
 };
 pub use behavior_protocols::{
-    BEHAVIORAL_PIPELINE_PROTOCOL_DIRECTIVE, COGNITIVE_CLAIM_VERIFICATION_PROTOCOL_DIRECTIVE,
-    SocialVerificationOutcome, SocialVerificationRequest, TOOL_EXECUTE_ACTION_PIPELINE,
+    ACTION_GRAPH_PASM_MANUAL, BEHAVIORAL_PIPELINE_PROTOCOL_DIRECTIVE,
+    COGNITIVE_CLAIM_VERIFICATION_PROTOCOL_DIRECTIVE, SocialVerificationOutcome,
+    SocialVerificationRequest, TOOL_EXECUTE_ACTION_PIPELINE, TOOL_PLAN_ACTION,
     TOOL_SCAN_NEARBY_ACTORS, TOOL_SCAN_NEARBY_ITEMS, TOOL_VERIFY_CLAIM_WITH_NPC,
     execute_action_pipeline_tool_definition, parse_social_verification_request,
-    scan_nearby_actors_tool_definition, scan_nearby_items_tool_definition,
-    social_verification_tool_definition,
+    plan_action_tool_definition, scan_nearby_actors_tool_definition,
+    scan_nearby_items_tool_definition, social_verification_tool_definition,
 };
 pub use consolidation::{
     ConsolidationConfig, ConsolidationPromotion, DEFAULT_CONSOLIDATION_COOLDOWN_HOURS,
@@ -102,13 +107,15 @@ pub use personas::{
 };
 pub use ports::*;
 pub use prompt_engine::{
-    ANTI_FOURTH_WALL_AND_NATURAL_SPEECH_DIRECTIVE, PromptBlockKind, PromptOverrideScope,
+    ANTI_FOURTH_WALL_AND_NATURAL_SPEECH_DIRECTIVE,
+    ANTI_FOURTH_WALL_AND_NATURAL_SPEECH_DIRECTIVE_RU, PromptBlockKind, PromptOverrideScope,
     PromptTemplateBlock, PromptTemplateEngine, RenderedBlock, RenderedPrompt,
-    default_global_blocks, spoken_npc_name, strip_stage_directions,
+    anti_fourth_wall_directive, default_global_blocks, default_global_blocks_for_lang,
+    spoken_npc_name, spoken_npc_name_for_lang, strip_stage_directions,
 };
 pub use protocol::{
     BranchingDialogueTree, DialogueBranchChoice, DialogueBranchNode, Envelope, GameCommand,
-    GameEvent, InputMode,
+    GameEvent, InputMode, WatchPhase, WatchedActorEventKind,
 };
 pub use quest_dag::{
     QuestBlueprintContract, QuestDagPatternKind, QuestTriageContract, instantiate_dag_pattern,
@@ -1463,6 +1470,7 @@ mod tests {
             can_hear_player: true,
             detection_level: 100,
             distance_to_player_meters: 3.2,
+                world_pos_meters: None,
             player_is_sneaking: false,
             player_weapon_drawn: true,
             player_in_combat: true,
@@ -1511,6 +1519,7 @@ mod tests {
             can_hear_player: false,
             detection_level: 0,
             distance_to_player_meters: 999.0,
+                world_pos_meters: None,
             player_is_sneaking: false,
             player_weapon_drawn: false,
             player_in_combat: false,
@@ -1742,6 +1751,7 @@ mod tests {
             can_hear_player: true,
             detection_level: 85,
             distance_to_player_meters: 2.5,
+                world_pos_meters: None,
             player_is_sneaking: false,
             player_weapon_drawn: true,
             player_in_combat: false,
@@ -2237,6 +2247,7 @@ mod tests {
             location_id: "riverwood".into(),
             is_interior: false,
             distance_to_player_meters: 25.0,
+                world_pos_meters: None,
             can_see_player: false,
             can_hear_player: false,
             detection_level: 0,
@@ -2276,6 +2287,7 @@ mod tests {
             location_id: "riverwood".into(),
             is_interior: false,
             distance_to_player_meters: 4.0,
+                world_pos_meters: None,
             can_see_player: true,
             can_hear_player: true,
             detection_level: 80,
@@ -2450,6 +2462,7 @@ mod tests {
             location_id: "riverwood".into(),
             is_interior: false,
             distance_to_player_meters: 3.0,
+                world_pos_meters: None,
             can_see_player: true,
             can_hear_player: true,
             detection_level: 100,
@@ -2521,7 +2534,6 @@ mod tests {
             max_context_chars: 256,
             max_recent_turns_per_npc: 6,
             max_tool_observation_chars: 64,
-            max_steps_per_turn: 4,
             prune_tool_observations_after_turn: true,
             session_usd_soft_cap: Some(0.001),
         });
@@ -2775,6 +2787,7 @@ mod tests {
             location_id: "riverwood".into(),
             is_interior: false,
             distance_to_player_meters: 6.0,
+                world_pos_meters: None,
             can_see_player: true,
             can_hear_player: true,
             detection_level: 80,
@@ -2864,6 +2877,7 @@ mod tests {
             location_id: "riverwood".into(),
             is_interior: false,
             distance_to_player_meters: 6.0,
+                world_pos_meters: None,
             can_see_player: true,
             can_hear_player: true,
             detection_level: 80,
@@ -3696,6 +3710,7 @@ mod tests {
             can_hear_player: true,
             detection_level: 100,
             distance_to_player_meters: 2.0,
+                world_pos_meters: None,
             player_is_sneaking: false,
             player_weapon_drawn: false,
             player_in_combat: false,
@@ -3964,5 +3979,1046 @@ mod tests {
             idx_classified < idx_recorded,
             "epistemic:utterance_classified must fire BEFORE epistemic:testimony_recorded"
         );
+    }
+
+    #[tokio::test]
+    async fn m61_2_two_turn_cinematic_dialogue_and_chain_of_command_handoff() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct LocalRecordingCb(Mutex<Vec<String>>);
+        #[async_trait]
+        impl DebugCallbackPort for LocalRecordingCb {
+            async fn emit(&self, label: &str, _payload: serde_json::Value) {
+                self.0.lock().unwrap().push(label.to_string());
+            }
+        }
+        struct ScriptedM61Llm {
+            calls: AtomicUsize,
+            seen_prompts: Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl LLMPort for ScriptedM61Llm {
+            async fn generate(&self, req: LlmRequest) -> DomainResult<LlmResponse> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(ref sp) = req.rendered_system_prompt {
+                    self.seen_prompts.lock().unwrap().push(sp.clone());
+                }
+                match n {
+                    0 => Ok(LlmResponse {
+                        reply_text: "Герда, сходи в тронный зал — там опять намусорили.".into(),
+                        relationship_delta: None,
+                        new_trait: None,
+                        tool_calls: vec![],
+                        usage: None,
+                    }),
+                    1 => Ok(LlmResponse {
+                        reply_text: "Ох, святые боги… иду, сейчас всё приберу.".into(),
+                        relationship_delta: None,
+                        new_trait: None,
+                        tool_calls: vec![],
+                        usage: None,
+                    }),
+                    _ => Ok(LlmResponse {
+                        reply_text: String::new(),
+                        relationship_delta: None,
+                        new_trait: None,
+                        tool_calls: vec![ToolCall {
+                            id: "call_m61_report".into(),
+                            name: TOOL_EXECUTE_ACTION_PIPELINE.into(),
+                            arguments: serde_json::json!({
+                                "goal": "Доложить ярлу об уборке",
+                                "steps": [
+                                    { "id": "s1", "kind": "approach_actor", "target": "0x0001A677", "pace": "walk" },
+                                    { "id": "s2", "kind": "talk_to_npc", "target": "0x0001A677", "topic": "Уборка завершена", "question": "Ярл, в зале чисто.", "max_turns": 2 }
+                                ],
+                                "next_responsible": null
+                            }),
+                        }],
+                        usage: None,
+                    }),
+                }
+            }
+        }
+
+        let wp = Arc::new(sample_skyrim_world());
+        let kg = Arc::new(InMemoryKg::new(wp.clone()));
+        let cb = Arc::new(LocalRecordingCb(Mutex::new(Vec::new())));
+        let lang = Arc::new(LanguageTracker::new(Some("ru".into()), "en".into()));
+
+        let make_npc = |id: &str, name: &str| NpcProfile {
+            id: id.into(),
+            name: name.into(),
+            race: "Nord".into(),
+            gender: "Male".into(),
+            current_location: "whiterun".into(),
+            factions: vec![],
+            traits: vec!["dutiful".into()],
+            base_lore: name.into(),
+            player_relationship: 0.0,
+            capabilities: vec![],
+            voice_profile: None,
+            backstory: String::new(),
+            motivations: vec![],
+            values_and_taboos: vec![],
+            speech_style: String::new(),
+            social_links: vec![],
+            knowledge_boundaries: vec![],
+            quest_archetypes: vec![],
+            is_dead: false,
+            birthsign: None,
+            mood_score: 50,
+        };
+        let root_id = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let head = kg
+            .append_commit(
+                &root_id,
+                10.0,
+                "seed M61-2 NPCs".into(),
+                None,
+                vec![
+                    GraphDelta::UpsertNpc(make_npc("0x0001A677", "Jarl Balgruuf the Greater")),
+                    GraphDelta::UpsertNpc(make_npc("0x000D0FF5", "Whiterun Guard #0FF5")),
+                    GraphDelta::UpsertNpc(make_npc("0x000C247E", "Gerda")),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let llm = Arc::new(ScriptedM61Llm {
+            calls: AtomicUsize::new(0),
+            seen_prompts: Mutex::new(Vec::new()),
+        });
+        let orch = AgentOrchestrator::new(
+            wp,
+            kg,
+            Arc::new(GraphDistancePropagator),
+            llm.clone(),
+            Arc::new(MockTts),
+            Arc::new(MockMcp),
+        )
+        .with_language_tracker(lang)
+        .with_debug_callback(cb.clone());
+
+        // 1. Verify 2-turn cinematic dialogue skips Turn 3 and uses localized Russian prompts
+        let (outcome, _, _) = orch
+            .run_npc_to_npc_dialogue_node_with_turns(
+                &head,
+                &"0x000D0FF5".into(),
+                &"0x000C247E".into(),
+                "Уборка в зале",
+                "Передай Герде убрать в зале",
+                &"whiterun".into(),
+                &[],
+                10.5,
+                2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.spoken_commands.len(), 2, "max_turns=2 must skip Turn 3 filler");
+        assert!(outcome.asker_closing_line.is_empty());
+        assert_eq!(llm.calls.load(Ordering::SeqCst), 2, "must make only 2 LLM calls for max_turns=2");
+
+        // 2. Verify Chain-of-Command handoff recognizes original issuer (Balgruuf) & terminates on completion report without retry
+        let prior = vec![
+            crate::action_graph::PriorGraphSegment {
+                plan_id: "p0".into(),
+                actor_id: "0x0001A677".into(),
+                actor_name: "Jarl Balgruuf the Greater".into(),
+                trigger_summary: "Приказать стражнику позвать Герду".into(),
+                executed_steps: vec!["talk_to_npc(ok)".into()],
+                spoken_summary: Some("Сходи за Гердой.".into()),
+            },
+            crate::action_graph::PriorGraphSegment {
+                plan_id: "p1".into(),
+                actor_id: "0x000D0FF5".into(),
+                actor_name: "Whiterun Guard #0FF5".into(),
+                trigger_summary: "Позвать Герду".into(),
+                executed_steps: vec!["approach_actor(ok)".into(), "talk_to_npc(ok)".into()],
+                spoken_summary: Some("Герда, ярл зовёт убрать в зале.".into()),
+            },
+            crate::action_graph::PriorGraphSegment {
+                plan_id: "p2".into(),
+                actor_id: "0x000C247E".into(),
+                actor_name: "Gerda".into(),
+                trigger_summary: "Убрать мусор в зале".into(),
+                executed_steps: vec!["pickup_item(ok)".into(), "talk_to_npc(ok)".into()],
+                spoken_summary: Some("Я всё убрала, пол чистый.".into()),
+            },
+        ];
+        let scene = SceneContext {
+            location_id: "whiterun".into(),
+            weather: None,
+            game_time_hours: 11.0,
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec![
+                "Ярл Балгруф Старший (entity_id: 0x0001A677, 5.0m)".into(),
+                "Стражник Вайтрана (entity_id: 0x000D0FF4, 2.0m)".into(),
+            ],
+            nearby_items: vec![],
+        };
+        let plan = orch
+            .plan_handoff_continuation(
+                &outcome.commit_id,
+                &"0x000D0FF5".into(),
+                &scene,
+                "p0",
+                3,
+                &prior,
+                "Герда: Я всё убрала, пол чистый.",
+                &serde_json::Value::Null,
+            )
+            .await
+            .unwrap()
+            .expect("guard must produce a clean completion report plan");
+        assert!(plan.next_responsible.is_none(), "completion report must terminate cleanly with next_responsible: null");
+        assert_eq!(llm.calls.load(Ordering::SeqCst), 3, "completion report with next_responsible: null must NOT trigger extra null-handoff retry");
+
+        let prompts = llm.seen_prompts.lock().unwrap();
+        assert!(prompts[0].contains("КИНЕМАТОГРАФИЧНАЯ СЦЕНА"));
+        assert!(!prompts[0].contains("#0FF5"), "dialogue prompt must not leak debug FormID #0FF5");
+        assert!(prompts[2].contains("ЦЕПОЧКА КОМАНДОВАНИЯ"));
+        assert!(prompts[2].contains("0x0001A677"), "guard handoff prompt must highlight original issuer Balgruuf 0x0001A677");
+
+        let recorded = cb.0.lock().unwrap();
+        assert!(recorded.contains(&"dialogue:cinematic_scene_generated".to_string()));
+        assert!(recorded.contains(&"action_graph:chain_of_command_hint".to_string()));
+    }
+
+    #[tokio::test]
+    async fn m62_1_shared_metadata_parsing_merge_and_handoff_prompt() {
+        // 1. Parse free-form object metadata (with item RefIDs, names, purposes)
+        let args_obj = serde_json::json!({
+            "goal": "Убрать капусту и сладкий рулет в тронном зале",
+            "next_responsible": { "entity_type": "npc", "entity_id": "0x000C247E" },
+            "metadata": {
+                "target_items": [
+                    { "ref_id": "0xFF000DD9", "name": "Cabbage", "purpose": "remove trash from throne hall floor" },
+                    { "ref_id": "0xFF000DDB", "name": "Sweet Roll", "purpose": "remove trash from throne hall floor" }
+                ],
+                "issuer_note": "clean both items"
+            },
+            "steps": [
+                { "id": "s1", "kind": "approach_actor", "target": "0x000C247E", "pace": "walk" },
+                { "id": "s2", "kind": "talk_to_npc", "target": "0x000C247E", "topic": "cleanup", "question": "Убери капусту и рулет", "max_turns": 2 }
+            ]
+        });
+        let parent_plan = parse_action_graph_plan("0x000D0FF5", &args_obj, 1).unwrap();
+        assert_eq!(
+            parent_plan.metadata["target_items"].as_array().unwrap().len(),
+            2
+        );
+
+        // 2. Parse free-form JSON array metadata directly
+        let args_arr = serde_json::json!({
+            "goal": "Check two swords",
+            "next_responsible": null,
+            "metadata": [
+                { "ref_id": "0xFF001111", "name": "Iron Sword", "purpose": "evidence weapon" },
+                { "ref_id": "0xFF002222", "name": "Steel Sword", "purpose": "guard spare" }
+            ],
+            "steps": [
+                { "id": "s1", "kind": "wait_seconds", "seconds": 1 }
+            ]
+        });
+        let arr_plan = parse_action_graph_plan("0x000D0FF5", &args_arr, 0).unwrap();
+        assert!(arr_plan.metadata.is_array());
+        assert_eq!(arr_plan.metadata.as_array().unwrap().len(), 2);
+
+        // 3. Merge semantics: Object+Object, Array+Array, Null preservation, oversized truncation
+        let child_ext = serde_json::json!({
+            "cleaned_by": "0x000C247E",
+            "issuer_note": "both picked up"
+        });
+        let merged = merge_action_graph_metadata(&parent_plan.metadata, &child_ext);
+        assert_eq!(merged["target_items"].as_array().unwrap().len(), 2);
+        assert_eq!(merged["cleaned_by"], "0x000C247E");
+        assert_eq!(merged["issuer_note"], "both picked up");
+
+        let merged_arr = merge_action_graph_metadata(
+            &arr_plan.metadata,
+            &serde_json::json!([
+                { "ref_id": "0xFF001111", "name": "Iron Sword", "purpose": "evidence weapon" },
+                { "ref_id": "0xFF003333", "name": "Dagger", "purpose": "hidden blade" }
+            ]),
+        );
+        assert_eq!(merged_arr.as_array().unwrap().len(), 3);
+
+        let huge_val = serde_json::json!({ "blob": "x".repeat(MAX_ACTION_GRAPH_METADATA_BYTES + 500) });
+        let sanitized_huge = sanitize_action_graph_metadata(Some(&huge_val));
+        assert!(
+            serde_json::to_string(&sanitized_huge).unwrap().len() <= MAX_ACTION_GRAPH_METADATA_BYTES
+        );
+
+        // 4. Verify plan_handoff_continuation injects incoming metadata into downstream NPC prompt
+        struct MetadataMockLlm {
+            seen_prompts: std::sync::Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl LLMPort for MetadataMockLlm {
+            async fn generate(&self, req: LlmRequest) -> DomainResult<LlmResponse> {
+                self.seen_prompts
+                    .lock()
+                    .unwrap()
+                    .push(req.rendered_system_prompt.clone().unwrap_or_default());
+                Ok(LlmResponse {
+                    reply_text: String::new(),
+                    relationship_delta: None,
+                    new_trait: None,
+                    tool_calls: vec![ToolCall {
+                        id: "call_gerda_meta".into(),
+                        name: crate::behavior_protocols::TOOL_EXECUTE_ACTION_PIPELINE.into(),
+                        arguments: serde_json::json!({
+                            "goal": "Убрать оба предмета по metadata",
+                            "next_responsible": null,
+                            "metadata": { "status": "both_cleaned" },
+                            "steps": [
+                                { "id": "s1", "kind": "approach_object", "item_ref_id": "0xFF000DD9", "item_name": "Cabbage", "pace": "walk" },
+                                { "id": "s2", "kind": "pickup_item", "item_ref_id": "0xFF000DD9", "item_name": "Cabbage" },
+                                { "id": "s3", "kind": "approach_object", "item_ref_id": "0xFF000DDB", "item_name": "Sweet Roll", "pace": "walk" },
+                                { "id": "s4", "kind": "pickup_item", "item_ref_id": "0xFF000DDB", "item_name": "Sweet Roll" }
+                            ]
+                        }),
+                    }],
+                    usage: None,
+                })
+            }
+        }
+
+        let wp = Arc::new(sample_skyrim_world());
+        let kg = Arc::new(InMemoryKg::new(wp.clone()));
+        let root_id = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let head = kg
+            .append_commit(
+                &root_id,
+                12.0,
+                "seed Gerda".into(),
+                None,
+                vec![GraphDelta::UpsertNpc(NpcProfile {
+                    id: "0x000C247E".into(),
+                    name: "Gerda".into(),
+                    race: "Nord".into(),
+                    gender: "Female".into(),
+                    current_location: "whiterun".into(),
+                    factions: vec![],
+                    traits: vec!["practical".into()],
+                    base_lore: "Gerda".into(),
+                    player_relationship: 0.0,
+                    capabilities: vec![],
+                    voice_profile: None,
+                    backstory: String::new(),
+                    motivations: vec![],
+                    values_and_taboos: vec![],
+                    speech_style: "concise".into(),
+                    social_links: vec![],
+                    knowledge_boundaries: vec![],
+                    quest_archetypes: vec![],
+                    is_dead: false,
+                    birthsign: None,
+                    mood_score: 50,
+                })],
+            )
+            .await
+            .unwrap();
+
+        let llm = Arc::new(MetadataMockLlm {
+            seen_prompts: Mutex::new(Vec::new()),
+        });
+        let lang = Arc::new(LanguageTracker::new(Some("ru".into()), "en".into()));
+        let orch = AgentOrchestrator::new(
+            wp,
+            kg,
+            Arc::new(GraphDistancePropagator),
+            llm.clone(),
+            Arc::new(MockTts),
+            Arc::new(MockMcp),
+        )
+        .with_language_tracker(lang);
+
+        let prior = vec![PriorGraphSegment {
+            plan_id: "p1".into(),
+            actor_id: "0x000D0FF5".into(),
+            actor_name: "Whiterun Guard #0FF5".into(),
+            trigger_summary: "Передать приказ Герде".into(),
+            executed_steps: vec!["approach_actor(ok)".into(), "talk_to_npc(ok)".into()],
+            spoken_summary: Some("Герда, убери капусту и рулет в тронном зале.".into()),
+        }];
+        let scene = SceneContext {
+            location_id: "whiterun".into(),
+            weather: None,
+            game_time_hours: 12.0,
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec!["Стражник Вайтрана (entity_id: 0x000D0FF5, 2.0m)".into()],
+            nearby_items: vec![],
+        };
+        let gerda_plan = orch
+            .plan_handoff_continuation(
+                &head,
+                &"0x000C247E".into(),
+                &scene,
+                "p0",
+                2,
+                &prior,
+                "Убери капусту и сладкий рулет в тронном зале.",
+                &parent_plan.metadata,
+            )
+            .await
+            .unwrap()
+            .expect("Gerda must produce a plan");
+
+        let prompts = llm.seen_prompts.lock().unwrap();
+        assert!(prompts[0].contains("ОБЩИЙ JSON-БУФЕР `metadata`"));
+        assert!(prompts[0].contains("0xFF000DD9"));
+        assert!(prompts[0].contains("0xFF000DDB"));
+        assert_eq!(gerda_plan.nodes.len(), 4);
+        let final_meta = merge_action_graph_metadata(&parent_plan.metadata, &gerda_plan.metadata);
+        assert_eq!(final_meta["status"], "both_cleaned");
+        assert_eq!(final_meta["target_items"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn m62_2_clarifying_question_triggers_dynamic_turn_3() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ClarifyMockLlm {
+            calls: AtomicUsize,
+            turn2_reply: String,
+            seen_prompts: Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl LLMPort for ClarifyMockLlm {
+            async fn generate(&self, req: LlmRequest) -> DomainResult<LlmResponse> {
+                self.seen_prompts
+                    .lock()
+                    .unwrap()
+                    .push(req.rendered_system_prompt.clone().unwrap_or_default());
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                let reply = match idx {
+                    0 => "Герда, убери там в зале, ярл просил.".to_string(),
+                    1 => self.turn2_reply.clone(),
+                    _ => "На полу у трона валяются капуста и сладкий рулет, убери оба.".to_string(),
+                };
+                Ok(LlmResponse {
+                    reply_text: reply,
+                    relationship_delta: None,
+                    new_trait: None,
+                    tool_calls: vec![],
+                    usage: None,
+                })
+            }
+        }
+        struct RecordingCb(Mutex<Vec<String>>);
+        #[async_trait::async_trait]
+        impl DebugCallbackPort for RecordingCb {
+            async fn emit(&self, label: &str, _payload: serde_json::Value) {
+                self.0.lock().unwrap().push(label.to_string());
+            }
+        }
+
+        let wp = Arc::new(sample_skyrim_world());
+        let kg = Arc::new(InMemoryKg::new(wp.clone()));
+        let root_id = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let make_npc = |id: &str, name: &str| NpcProfile {
+            id: id.into(),
+            name: name.into(),
+            race: "Nord".into(),
+            gender: "Male".into(),
+            current_location: "whiterun".into(),
+            factions: vec![],
+            traits: vec!["dutiful".into()],
+            base_lore: name.into(),
+            player_relationship: 0.0,
+            capabilities: vec![],
+            voice_profile: None,
+            backstory: String::new(),
+            motivations: vec![],
+            values_and_taboos: vec![],
+            speech_style: String::new(),
+            social_links: vec![],
+            knowledge_boundaries: vec![],
+            quest_archetypes: vec![],
+            is_dead: false,
+            birthsign: None,
+            mood_score: 50,
+        };
+        let head = kg
+            .append_commit(
+                &root_id,
+                10.0,
+                "seed M62-2 NPCs".into(),
+                None,
+                vec![
+                    GraphDelta::UpsertNpc(make_npc("0x000D0FF5", "Whiterun Guard #0FF5")),
+                    GraphDelta::UpsertNpc(make_npc("0x000C247E", "Gerda")),
+                ],
+            )
+            .await
+            .unwrap();
+
+        // Case A: Statement reply on max_turns=2 -> stays 2 turns, NO clarification callback
+        let cb_a = Arc::new(RecordingCb(Mutex::new(Vec::new())));
+        let llm_a = Arc::new(ClarifyMockLlm {
+            calls: AtomicUsize::new(0),
+            turn2_reply: "Хорошо, сейчас всё сделаю.".into(),
+            seen_prompts: Mutex::new(Vec::new()),
+        });
+        let orch_a = AgentOrchestrator::new(
+            wp.clone(),
+            kg.clone(),
+            Arc::new(GraphDistancePropagator),
+            llm_a.clone(),
+            Arc::new(MockTts),
+            Arc::new(MockMcp),
+        )
+        .with_language_tracker(Arc::new(LanguageTracker::new(Some("ru".into()), "en".into())))
+        .with_debug_callback(cb_a.clone());
+
+        let (out_a, _, _) = orch_a
+            .run_npc_to_npc_dialogue_node_with_turns(
+                &head,
+                &"0x000D0FF5".into(),
+                &"0x000C247E".into(),
+                "Уборка",
+                "Убери в зале",
+                &"whiterun".into(),
+                &[],
+                10.5,
+                2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out_a.spoken_commands.len(), 2);
+        assert!(out_a.asker_closing_line.is_empty());
+        assert!(!cb_a
+            .0
+            .lock()
+            .unwrap()
+            .contains(&"dialogue:clarification_turn_triggered".to_string()));
+
+        // Case B: Clarifying question ('?') on max_turns=2 -> dynamically triggers Turn 3 + callback
+        let cb_b = Arc::new(RecordingCb(Mutex::new(Vec::new())));
+        let llm_b = Arc::new(ClarifyMockLlm {
+            calls: AtomicUsize::new(0),
+            turn2_reply: "А что именно там убрать и где?".into(),
+            seen_prompts: Mutex::new(Vec::new()),
+        });
+        let orch_b = AgentOrchestrator::new(
+            wp,
+            kg,
+            Arc::new(GraphDistancePropagator),
+            llm_b.clone(),
+            Arc::new(MockTts),
+            Arc::new(MockMcp),
+        )
+        .with_language_tracker(Arc::new(LanguageTracker::new(Some("ru".into()), "en".into())))
+        .with_debug_callback(cb_b.clone());
+
+        let (out_b, _, _) = orch_b
+            .run_npc_to_npc_dialogue_node_with_turns(
+                &head,
+                &"0x000D0FF5".into(),
+                &"0x000C247E".into(),
+                "Уборка",
+                "Убери в зале",
+                &"whiterun".into(),
+                &[],
+                11.0,
+                2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out_b.spoken_commands.len(), 3, "clarifying '?' in Turn 2 must trigger dynamic Turn 3");
+        assert!(out_b.asker_closing_line.contains("капуста"));
+        assert!(llm_b.seen_prompts.lock().unwrap()[1].contains("УТОЧНЯЮЩИЕ ВОПРОСЫ"));
+        assert!(llm_b.seen_prompts.lock().unwrap()[2].contains("ответ на уточняющий вопрос"));
+        assert!(cb_b
+            .0
+            .lock()
+            .unwrap()
+            .contains(&"dialogue:clarification_turn_triggered".to_string()));
+    }
+
+    #[tokio::test]
+    async fn m63_1_caller_relative_distances_and_object_only_metadata_prompts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct PlanActionCaptureLlm {
+            calls: AtomicUsize,
+            seen_tool_results: Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl LLMPort for PlanActionCaptureLlm {
+            async fn generate(&self, req: LlmRequest) -> DomainResult<LlmResponse> {
+                for m in &req.turn_messages {
+                    if let LlmMessage::Tool { content, .. } = m {
+                        self.seen_tool_results.lock().unwrap().push(content.clone());
+                    }
+                }
+                let step = self.calls.fetch_add(1, Ordering::SeqCst);
+                if step == 0 {
+                    Ok(LlmResponse {
+                        reply_text: String::new(),
+                        relationship_delta: None,
+                        new_trait: None,
+                        tool_calls: vec![ToolCall {
+                            id: "call_plan_m63".into(),
+                            name: crate::behavior_protocols::TOOL_PLAN_ACTION.into(),
+                            arguments: serde_json::json!({ "intent": "позвать ближайшего стражника" }),
+                        }],
+                        usage: None,
+                    })
+                } else {
+                    Ok(LlmResponse {
+                        reply_text: "Позову стражника у трона.".into(),
+                        relationship_delta: None,
+                        new_trait: None,
+                        tool_calls: vec![],
+                        usage: None,
+                    })
+                }
+            }
+        }
+        struct RecordingCb(Mutex<Vec<(String, serde_json::Value)>>);
+        #[async_trait::async_trait]
+        impl DebugCallbackPort for RecordingCb {
+            async fn emit(&self, label: &str, payload: serde_json::Value) {
+                self.0.lock().unwrap().push((label.to_string(), payload));
+            }
+        }
+
+        let wp = Arc::new(sample_skyrim_world());
+        let kg = Arc::new(InMemoryKg::new(wp.clone()));
+        let root_id = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let make_npc = |id: &str, name: &str| NpcProfile {
+            id: id.into(),
+            name: name.into(),
+            race: "Nord".into(),
+            gender: "Male".into(),
+            current_location: "whiterun".into(),
+            factions: vec![],
+            traits: vec!["dutiful".into()],
+            base_lore: name.into(),
+            player_relationship: 0.0,
+            capabilities: vec![],
+            voice_profile: None,
+            backstory: String::new(),
+            motivations: vec![],
+            values_and_taboos: vec![],
+            speech_style: String::new(),
+            social_links: vec![],
+            knowledge_boundaries: vec![],
+            quest_archetypes: vec![],
+            is_dead: false,
+            birthsign: None,
+            mood_score: 50,
+        };
+        let head = kg
+            .append_commit(
+                &root_id,
+                10.0,
+                "seed M63-1 NPCs".into(),
+                None,
+                vec![
+                    GraphDelta::UpsertNpc(make_npc("0x0001A677", "Jarl Balgruuf the Greater")),
+                    GraphDelta::UpsertNpc(make_npc("0x000D0FF5", "Whiterun Guard #0FF5")),
+                    GraphDelta::UpsertNpc(make_npc("0x00037057", "Whiterun Guard #7057")),
+                ],
+            )
+            .await
+            .unwrap();
+
+        struct PlanActionMcp;
+        #[async_trait::async_trait]
+        impl WorldActionMCPPort for PlanActionMcp {
+            fn eligible_tools(&self, _npc: &NpcProfile, _scene: &SceneContext) -> Vec<ToolDefinition> {
+                vec![
+                    plan_action_tool_definition(),
+                    scan_nearby_actors_tool_definition(),
+                ]
+            }
+            async fn validate_and_translate(
+                &self,
+                _npc: &NpcProfile,
+                _scene: &SceneContext,
+                call: &ToolCall,
+            ) -> DomainResult<GameCommand> {
+                MockMcp.validate_and_translate(_npc, _scene, call).await
+            }
+        }
+
+        let llm = Arc::new(PlanActionCaptureLlm {
+            calls: AtomicUsize::new(0),
+            seen_tool_results: Mutex::new(Vec::new()),
+        });
+        let cb = Arc::new(RecordingCb(Mutex::new(Vec::new())));
+        let orch = AgentOrchestrator::new(
+            wp,
+            kg,
+            Arc::new(GraphDistancePropagator),
+            llm.clone(),
+            Arc::new(MockTts),
+            Arc::new(PlanActionMcp),
+        )
+        .with_language_tracker(Arc::new(LanguageTracker::new(Some("ru".into()), "en".into())))
+        .with_debug_callback(cb.clone());
+
+        // Seed 3D positions: Balgruuf at (0,0,0), Guard A (#0FF5) at 1.5m from Balgruuf (10.0m from player),
+        // Guard B (#7057) at 12.0m from Balgruuf (1.0m from player!).
+        let mk_obs = |id: &str, name: &str, dist_player: f32, pos: [f32; 3]| NpcLiveAwareness {
+            npc_id: id.into(),
+            base_form_id: None,
+            voice_type: None,
+            npc_name: name.into(),
+            location_id: "whiterun".into(),
+            is_interior: true,
+            can_see_player: true,
+            can_hear_player: true,
+            detection_level: 100,
+            distance_to_player_meters: dist_player,
+            world_pos_meters: Some(pos),
+            player_is_sneaking: false,
+            player_weapon_drawn: false,
+            player_in_combat: false,
+            npc_in_combat: false,
+            npc_weapon_drawn: false,
+            npc_health_pct: 1.0,
+            npc_activity: None,
+            seen_entities: vec![],
+            heard_signals: vec![],
+            nearby_living_npcs: vec![],
+            nearby_dead_npcs: vec![],
+            nearby_items: vec![NearbyGroundItem {
+                ref_id: "0xFF000DE4".into(),
+                name: "Sweet Roll".into(),
+                item_kind: "potion".into(),
+                distance_meters: 1.2,
+            }],
+            updated_game_time: 10.5,
+            updated_wall_ms: 0,
+        };
+        orch.live_perception().upsert_snapshot(vec![
+            mk_obs("0x0001A677", "Jarl Balgruuf the Greater", 11.5, [0.0, 0.0, 0.0]),
+            mk_obs("0x000D0FF5", "Whiterun Guard #0FF5", 10.0, [1.5, 0.0, 0.0]),
+            mk_obs("0x00037057", "Whiterun Guard #7057", 1.0, [12.0, 0.0, 0.0]),
+        ]);
+
+        // 1. Direct LivePerceptionStore check: Guard A (#0FF5) MUST be first at 1.5m, NOT Guard B (#7057)
+        let rel = orch.live_perception().list_fresh_relative_to("0x0001A677");
+        assert_eq!(rel.len(), 2);
+        assert_eq!(rel[0].0.npc_id, "0x000D0FF5");
+        assert!((rel[0].1 - 1.5).abs() < 0.01);
+        assert_eq!(rel[1].0.npc_id, "0x00037057");
+        assert!((rel[1].1 - 12.0).abs() < 0.01);
+
+        // 2. End-to-end `plan_action` tool call via orchestrator returns Guard A first + emits callback
+        let scene = SceneContext {
+            location_id: "whiterun".into(),
+            weather: None,
+            game_time_hours: 10.5,
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec![],
+            nearby_items: vec![],
+        };
+        let _ = orch
+            .handle_player_input(
+                &head,
+                &"0x0001A677".into(),
+                "Позови ближайшего стражника!",
+                InputMode::Speech,
+                &scene,
+            )
+            .await
+            .unwrap();
+
+        let tool_results = llm.seen_tool_results.lock().unwrap();
+        assert!(!tool_results.is_empty(), "plan_action tool result must be captured");
+        let parsed: serde_json::Value = serde_json::from_str(&tool_results[0]).unwrap();
+        let actors = parsed["nearby_actors"].as_array().unwrap();
+        assert_eq!(actors[0]["entity_id"], "0x000D0FF5", "nearest guard to Balgruuf must be first");
+        assert_eq!(actors[0]["distance_meters"], 1.5);
+        assert_eq!(actors[1]["entity_id"], "0x00037057");
+        assert_eq!(actors[1]["distance_meters"], 12.0);
+
+        let cbs = cb.0.lock().unwrap();
+        let dist_cb = cbs
+            .iter()
+            .find(|(lbl, _)| lbl == "perception:caller_relative_distances_computed")
+            .expect("must emit perception:caller_relative_distances_computed");
+        assert_eq!(dist_cb.1["caller_id"], "0x0001A677");
+        assert_eq!(dist_cb.1["nearest_actor_id"], "0x000D0FF5");
+        assert_eq!(dist_cb.1["nearest_actor_dist_m"], 1.5);
+
+        // 3. Verify strict object-only metadata rule in manual & tool schema
+        assert!(ACTION_GRAPH_PASM_MANUAL.contains("NEVER put SUBJECTS"));
+        let exec_def = execute_action_pipeline_tool_definition();
+        let meta_desc = exec_def.parameters_schema["properties"]["metadata"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(meta_desc.contains("OBJECTS ONLY"));
+        assert!(meta_desc.contains("NEVER put subjects/NPCs"));
+    }
+
+    #[tokio::test]
+    async fn m64_1_pasm_rejects_unknown_actor_item_and_metadata_ids() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Direct unit checks on `validate_action_pipeline_known_ids`
+        let known_actors = vec!["0x0001A677".to_string(), "0x000D0FF5".to_string(), "0x000C247E".to_string()];
+        let known_items = vec!["0xFF000DDE".to_string(), "0xFF000A99".to_string()];
+
+        // Rejects placeholder slug `throne_hall_cabbage` in approach_object even with empty known_items
+        let bad_slug_step = serde_json::json!({
+            "goal": "Pick up cabbage",
+            "next_responsible": null,
+            "steps": [
+                { "id": "s1", "kind": "approach_object", "item_ref_id": "throne_hall_cabbage", "item_name": "Cabbage" }
+            ]
+        });
+        let err = validate_action_pipeline_known_ids(&bad_slug_step, &[], &[]).unwrap_err();
+        assert!(err.contains("CONTRACT VIOLATION [PASM]"));
+        assert!(err.contains("throne_hall_cabbage"));
+
+        // Rejects placeholder slug inside metadata `ref_id`
+        let bad_slug_meta = serde_json::json!({
+            "goal": "Tell Gerda",
+            "next_responsible": { "entity_type": "npc", "entity_id": "0x000C247E" },
+            "metadata": { "target_items": [{ "ref_id": "throne_hall_cabbage", "name": "Cabbage" }] },
+            "steps": [
+                { "id": "s1", "kind": "approach_actor", "target": "0x000C247E" },
+                { "id": "s2", "kind": "talk_to_npc", "target": "0x000C247E", "topic": "clean", "question": "clean" }
+            ]
+        });
+        let err_meta = validate_action_pipeline_known_ids(&bad_slug_meta, &known_actors, &known_items).unwrap_err();
+        assert!(err_meta.contains("throne_hall_cabbage"));
+
+        // Rejects non-existent hex actor ID
+        let bad_actor = serde_json::json!({
+            "goal": "Talk to ghost",
+            "next_responsible": { "entity_type": "npc", "entity_id": "0x00099999" },
+            "steps": [
+                { "id": "s1", "kind": "approach_actor", "target": "0x00099999" },
+                { "id": "s2", "kind": "talk_to_npc", "target": "0x00099999", "topic": "hi", "question": "hi" }
+            ]
+        });
+        let err_actor = validate_action_pipeline_known_ids(&bad_actor, &known_actors, &known_items).unwrap_err();
+        assert!(err_actor.contains("0x00099999"));
+        assert!(err_actor.contains("0x000D0FF5"));
+
+        // Rejects non-existent hex item ID against live perception
+        let bad_item = serde_json::json!({
+            "goal": "Pick up hallucinated item",
+            "next_responsible": null,
+            "steps": [
+                { "id": "s1", "kind": "approach_object", "item_ref_id": "0xFF999999", "item_name": "Ghost Roll" }
+            ]
+        });
+        let err_item = validate_action_pipeline_known_ids(&bad_item, &known_actors, &known_items).unwrap_err();
+        assert!(err_item.contains("0xFF999999"));
+        assert!(err_item.contains("0xFF000DDE"));
+
+        // Accepts valid actor, valid item_ref_id, `$found_item_ref_id`, and valid metadata
+        let valid_plan = serde_json::json!({
+            "goal": "Pick up both items",
+            "next_responsible": null,
+            "metadata": { "target_items": [{ "ref_id": "0xFF000DDE", "name": "Cabbage" }] },
+            "steps": [
+                { "id": "s1", "kind": "approach_object", "item_ref_id": "0xFF000DDE", "item_name": "Cabbage" },
+                { "id": "s2", "kind": "pickup_item", "item_ref_id": "0xFF000DDE", "item_name": "Cabbage" },
+                { "id": "s3", "kind": "approach_object", "item_ref_id": "0xFF000A99", "item_name": "Sweet Roll" },
+                { "id": "s4", "kind": "pickup_item", "item_ref_id": "0xFF000A99", "item_name": "Sweet Roll" }
+            ]
+        });
+        assert!(validate_action_pipeline_known_ids(&valid_plan, &known_actors, &known_items).is_ok());
+
+        // 2. End-to-end mocked PASM self-correction in `plan_handoff_continuation`:
+        // Attempt 1 submits `throne_hall_cabbage` -> rejected + `action_graph:unknown_id_rejected` emitted.
+        // Attempt 2 self-corrects with real `0xFF000DDE` & `0xFF000A99` + `next_responsible: null` -> exit self-check.
+        // Attempt 3 confirms `next_responsible: null` -> succeeds!
+        struct SelfCorrectLlm {
+            calls: AtomicUsize,
+            seen_tool_feedback: Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl LLMPort for SelfCorrectLlm {
+            async fn generate(&self, req: LlmRequest) -> DomainResult<LlmResponse> {
+                for m in &req.turn_messages {
+                    if let LlmMessage::Tool { content, .. } = m {
+                        self.seen_tool_feedback.lock().unwrap().push(content.clone());
+                    }
+                }
+                let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+                let args = if attempt == 0 {
+                    serde_json::json!({
+                        "goal": "Убрать капусту",
+                        "next_responsible": null,
+                        "steps": [
+                            { "id": "s1", "kind": "approach_object", "item_ref_id": "throne_hall_cabbage", "item_name": "Cabbage" },
+                            { "id": "s2", "kind": "pickup_item", "item_ref_id": "throne_hall_cabbage", "item_name": "Cabbage" }
+                        ]
+                    })
+                } else {
+                    serde_json::json!({
+                        "goal": "Убрать капусту и сладкий рулет",
+                        "next_responsible": null,
+                        "steps": [
+                            { "id": "s1", "kind": "approach_object", "item_ref_id": "0xFF000DDE", "item_name": "Cabbage" },
+                            { "id": "s2", "kind": "pickup_item", "item_ref_id": "0xFF000DDE", "item_name": "Cabbage" },
+                            { "id": "s3", "kind": "approach_object", "item_ref_id": "0xFF000A99", "item_name": "Sweet Roll" },
+                            { "id": "s4", "kind": "pickup_item", "item_ref_id": "0xFF000A99", "item_name": "Sweet Roll" }
+                        ]
+                    })
+                };
+                Ok(LlmResponse {
+                    reply_text: String::new(),
+                    relationship_delta: None,
+                    new_trait: None,
+                    tool_calls: vec![ToolCall {
+                        id: format!("call_m64_{attempt}"),
+                        name: crate::behavior_protocols::TOOL_EXECUTE_ACTION_PIPELINE.into(),
+                        arguments: args,
+                    }],
+                    usage: None,
+                })
+            }
+        }
+        struct RecordingCb(Mutex<Vec<(String, serde_json::Value)>>);
+        #[async_trait::async_trait]
+        impl DebugCallbackPort for RecordingCb {
+            async fn emit(&self, label: &str, payload: serde_json::Value) {
+                self.0.lock().unwrap().push((label.to_string(), payload));
+            }
+        }
+
+        let wp = Arc::new(sample_skyrim_world());
+        let kg = Arc::new(InMemoryKg::new(wp.clone()));
+        let root_id = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+        let head = kg
+            .append_commit(
+                &root_id,
+                10.0,
+                "seed Gerda M64".into(),
+                None,
+                vec![GraphDelta::UpsertNpc(NpcProfile {
+                    id: "0x000C247E".into(),
+                    name: "Gerda".into(),
+                    race: "Nord".into(),
+                    gender: "Female".into(),
+                    current_location: "whiterun".into(),
+                    factions: vec![],
+                    traits: vec!["practical".into()],
+                    base_lore: "Gerda".into(),
+                    player_relationship: 0.0,
+                    capabilities: vec![],
+                    voice_profile: None,
+                    backstory: String::new(),
+                    motivations: vec![],
+                    values_and_taboos: vec![],
+                    speech_style: String::new(),
+                    social_links: vec![],
+                    knowledge_boundaries: vec![],
+                    quest_archetypes: vec![],
+                    is_dead: false,
+                    birthsign: None,
+                    mood_score: 50,
+                })],
+            )
+            .await
+            .unwrap();
+
+        let llm = Arc::new(SelfCorrectLlm {
+            calls: AtomicUsize::new(0),
+            seen_tool_feedback: Mutex::new(Vec::new()),
+        });
+        let cb = Arc::new(RecordingCb(Mutex::new(Vec::new())));
+        let orch = AgentOrchestrator::new(
+            wp,
+            kg,
+            Arc::new(GraphDistancePropagator),
+            llm.clone(),
+            Arc::new(MockTts),
+            Arc::new(MockMcp),
+        )
+        .with_language_tracker(Arc::new(LanguageTracker::new(Some("ru".into()), "en".into())))
+        .with_debug_callback(cb.clone());
+
+        orch.live_perception().upsert_snapshot(vec![NpcLiveAwareness {
+            npc_id: "0x000C247E".into(),
+            base_form_id: None,
+            voice_type: None,
+            npc_name: "Gerda".into(),
+            location_id: "whiterun".into(),
+            is_interior: true,
+            can_see_player: false,
+            can_hear_player: false,
+            detection_level: 0,
+            distance_to_player_meters: 30.0,
+            world_pos_meters: Some([0.0, 0.0, 0.0]),
+            player_is_sneaking: false,
+            player_weapon_drawn: false,
+            player_in_combat: false,
+            npc_in_combat: false,
+            npc_weapon_drawn: false,
+            npc_health_pct: 1.0,
+            npc_activity: None,
+            seen_entities: vec![],
+            heard_signals: vec![],
+            nearby_living_npcs: vec![],
+            nearby_dead_npcs: vec![],
+            nearby_items: vec![
+                NearbyGroundItem {
+                    ref_id: "0xFF000DDE".into(),
+                    name: "Cabbage".into(),
+                    item_kind: "potion".into(),
+                    distance_meters: 10.0,
+                },
+                NearbyGroundItem {
+                    ref_id: "0xFF000A99".into(),
+                    name: "Sweet Roll".into(),
+                    item_kind: "potion".into(),
+                    distance_meters: 10.5,
+                },
+            ],
+            updated_game_time: 10.5,
+            updated_wall_ms: 0,
+        }]);
+
+        let scene = SceneContext {
+            location_id: "whiterun".into(),
+            weather: None,
+            game_time_hours: 10.5,
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec!["Стражник Вайтрана (entity_id: 0x000D0FF5, 2.0m)".into()],
+            nearby_items: vec![
+                "Cabbage (ref_id: 0xFF000DDE, 10.0m)".into(),
+                "Sweet Roll (ref_id: 0xFF000A99, 10.5m)".into(),
+            ],
+        };
+        let plan = orch
+            .plan_handoff_continuation(
+                &head,
+                &"0x000C247E".into(),
+                &scene,
+                "p_root",
+                2,
+                &[],
+                "Убери капусту и сладкий рулет.",
+                &serde_json::Value::Null,
+            )
+            .await
+            .unwrap()
+            .expect("Gerda must self-correct and produce valid plan");
+
+        assert_eq!(plan.nodes.len(), 4);
+        assert_eq!(llm.calls.load(Ordering::SeqCst), 3, "attempt 1 rejected -> attempt 2 exit check -> attempt 3 confirmed");
+        let cbs = cb.0.lock().unwrap();
+        assert!(
+            cbs.iter().any(|(lbl, p)| lbl == "action_graph:unknown_id_rejected"
+                && p["reason"].as_str().unwrap_or("").contains("throne_hall_cabbage")),
+            "must emit action_graph:unknown_id_rejected for placeholder slug"
+        );
+        let feedback = llm.seen_tool_feedback.lock().unwrap();
+        assert!(feedback.iter().any(|f| f.contains("PASM EXIT SELF-CHECK") && f.contains("social role & authority")));
     }
 }

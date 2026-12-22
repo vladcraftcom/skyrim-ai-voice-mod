@@ -1,17 +1,22 @@
 # Single canonical stack launcher/verifier for Skyrim AI Voice Mod.
 # Always use this script (or skyrim-ai-launcher.exe) instead of ad-hoc process starts.
 param(
-    [switch]$OpenLauncherGui
+    [switch]$OpenLauncherGui,
+    [switch]$KeepOmniVoice,
+    [string]$DebugCallbackUrl = ""
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $RepoRoot
 
-Write-Host "[stack] Stopping any stale sidecar / OmniVoice processes..." -ForegroundColor Cyan
+Write-Host "[stack] Stopping any stale sidecar processes..." -ForegroundColor Cyan
 Stop-Process -Name sidecar -Force -ErrorAction SilentlyContinue
-Get-CimInstance Win32_Process -Filter "Name = 'python.exe' AND CommandLine LIKE '%omnivoice_server%'" -ErrorAction SilentlyContinue |
-    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+if (-not $KeepOmniVoice) {
+    Write-Host "[stack] Stopping any stale OmniVoice processes..." -ForegroundColor Cyan
+    Get-CimInstance Win32_Process -Filter "Name = 'python.exe' AND CommandLine LIKE '%omnivoice_server%'" -ErrorAction SilentlyContinue |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+}
 Start-Sleep -Milliseconds 600
 
 # Stage latest Release binaries into installer payload & Skyrim game directory (when SkyrimSE is closed)
@@ -54,37 +59,62 @@ if ($OpenLauncherGui) {
     }
 }
 
+# Hidden startup info so background sidecar/OmniVoice never pop up blank cmd.exe windows
+$hiddenStartup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly
+
 # Start OmniVoice if selected in launcher_config.json
 if ($cfg.voice_engine -eq "local_omni_voice") {
-    $omniPy = (Resolve-Path (Join-Path $RepoRoot "tools\omnivoice_server\.venv\Scripts\python.exe")).Path
-    $omniScript = (Resolve-Path (Join-Path $RepoRoot "tools\omnivoice_server\server.py")).Path
-    $res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
-        CommandLine = "`"$omniPy`" `"$omniScript`" --host 127.0.0.1 --port $omniPort"
-        CurrentDirectory = $RepoRoot
-    }
-    Write-Host "[stack] Started OmniVoice PID=$($res.ProcessId) on port $omniPort; waiting for /health..." -ForegroundColor Cyan
-    $ready = $false
-    for ($i = 0; $i -lt 60; $i++) {
-        Start-Sleep -Seconds 1
+    $alreadyReady = $false
+    if ($KeepOmniVoice) {
         try {
             $h = Invoke-RestMethod -Uri "$omniUrl/health" -TimeoutSec 2
             if ($h.ready -eq $true) {
-                Write-Host "[stack] OmniVoice READY: device=$($h.device) gpu=$($h.gpu) profiles=$($h.profiles_loaded)" -ForegroundColor Green
-                $ready = $true
-                break
+                Write-Host "[stack] OmniVoice already READY: device=$($h.device) gpu=$($h.gpu) profiles=$($h.profiles_loaded)" -ForegroundColor Green
+                $alreadyReady = $true
             }
         } catch {}
     }
-    if (-not $ready) {
-        Write-Error "[stack] FAIL: OmniVoice did not become ready on $omniUrl/health within 60s!"
-        exit 1
+    if (-not $alreadyReady) {
+        $omniPy = (Resolve-Path (Join-Path $RepoRoot "tools\omnivoice_server\.venv\Scripts\python.exe")).Path
+        $omniScript = (Resolve-Path (Join-Path $RepoRoot "tools\omnivoice_server\server.py")).Path
+        $res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+            CommandLine = "`"$omniPy`" `"$omniScript`" --host 127.0.0.1 --port $omniPort"
+            CurrentDirectory = $RepoRoot
+            ProcessStartupInformation = $hiddenStartup
+        }
+        Write-Host "[stack] Started OmniVoice PID=$($res.ProcessId) on port $omniPort; waiting for /health..." -ForegroundColor Cyan
+        $ready = $false
+        for ($i = 0; $i -lt 60; $i++) {
+            Start-Sleep -Seconds 1
+            try {
+                $h = Invoke-RestMethod -Uri "$omniUrl/health" -TimeoutSec 2
+                if ($h.ready -eq $true) {
+                    Write-Host "[stack] OmniVoice READY: device=$($h.device) gpu=$($h.gpu) profiles=$($h.profiles_loaded)" -ForegroundColor Green
+                    $ready = $true
+                    break
+                }
+            } catch {}
+        }
+        if (-not $ready) {
+            Write-Error "[stack] FAIL: OmniVoice did not become ready on $omniUrl/health within 60s!"
+            exit 1
+        }
     }
 }
 
 # Start sidecar.exe (which auto-loads data/launcher_config.json)
+$sidecarLogDir = Join-Path $RepoRoot "data\logs"
+New-Item -ItemType Directory -Force -Path $sidecarLogDir | Out-Null
+$sidecarLog = Join-Path $sidecarLogDir "sidecar_runtime.log"
+$sidecarCmd = if ($DebugCallbackUrl) {
+    "cmd.exe /c `"set MULTITOOL_DEBUG_MODE=1&& set MULTITOOL_CALLBACK_URL=$DebugCallbackUrl&& `"$sidecarSrc`" >> `"$sidecarLog`" 2>&1`""
+} else {
+    "cmd.exe /c `"`"$sidecarSrc`" >> `"$sidecarLog`" 2>&1`""
+}
 $resSidecar = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
-    CommandLine = "`"$sidecarSrc`""
+    CommandLine = $sidecarCmd
     CurrentDirectory = $RepoRoot
+    ProcessStartupInformation = $hiddenStartup
 }
 Write-Host "[stack] Started sidecar.exe PID=$($resSidecar.ProcessId); waiting for /api/dev/status..." -ForegroundColor Cyan
 $status = $null

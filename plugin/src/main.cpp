@@ -7,6 +7,8 @@
 #include "SettingsMenu.h"
 #include "SidecarClient.h"
 #include "GameCommandExecutor.h"
+#include "VanillaAiInterceptor.h"
+#include "NpcWatchManager.h"
 #include "WorldEventListener.h"
 #include "PerceptionPoller.h"
 #include "RE/C/Calendar.h"
@@ -17,12 +19,163 @@
 #include <memory>
 #include <thread>
 #include <chrono>
+#include <Windows.h>
+#include <sstream>
+#include <iomanip>
+#include <exception>
+#include <csignal>
 
 using namespace SKSE;
 using namespace RE;
 using namespace std::literals;
 
 namespace {
+    void WriteRawCrashFile(const char* text, DWORD len) {
+        HANDLE h = CreateFileA(
+            "C:\\Users\\madwh\\Desktop\\skyrim-ai-voice-mod\\data\\logs\\skyrim_crash_veh.txt",
+            GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            WriteFile(h, text, len, &written, nullptr);
+            FlushFileBuffers(h);
+            CloseHandle(h);
+        }
+    }
+
+    LONG WINAPI CrashVehHandler(EXCEPTION_POINTERS* ep) {
+        if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        const DWORD code = ep->ExceptionRecord->ExceptionCode;
+        // Ignore C++ EH (0xE06D7363), thread naming (0x406D1388), and non-fatal codes (< 0xC0000000).
+        if (code < 0xC0000000 || code == 0xE06D7363) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        static std::atomic<bool> logged{ false };
+        if (logged.exchange(true)) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        char buf[4096];
+        auto* er = ep->ExceptionRecord;
+        auto* ctx = ep->ContextRecord;
+        HMODULE mod = nullptr;
+        char modName[MAX_PATH] = "<unknown>";
+        uintptr_t rva = 0;
+        if (GetModuleHandleExA(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCSTR>(ctx->Rip), &mod) && mod) {
+            GetModuleFileNameA(mod, modName, MAX_PATH);
+            rva = static_cast<uintptr_t>(ctx->Rip) - reinterpret_cast<uintptr_t>(mod);
+        }
+        int off = std::snprintf(
+            buf, sizeof(buf),
+            "VEH ExceptionCode=0x%08lX Addr=0x%llX RIP=0x%llX Module=%s+0x%llX\r\n"
+            "RCX=0x%llX RDX=0x%llX R8=0x%llX R9=0x%llX RAX=0x%llX RBX=0x%llX RSP=0x%llX\r\n",
+            code,
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(er->ExceptionAddress)),
+            static_cast<unsigned long long>(ctx->Rip),
+            modName,
+            static_cast<unsigned long long>(rva),
+            static_cast<unsigned long long>(ctx->Rcx),
+            static_cast<unsigned long long>(ctx->Rdx),
+            static_cast<unsigned long long>(ctx->R8),
+            static_cast<unsigned long long>(ctx->R9),
+            static_cast<unsigned long long>(ctx->Rax),
+            static_cast<unsigned long long>(ctx->Rbx),
+            static_cast<unsigned long long>(ctx->Rsp));
+        if (off > 0 && static_cast<size_t>(off) < sizeof(buf)) {
+            void* frames[20]{};
+            USHORT n = RtlCaptureStackBackTrace(0, 20, frames, nullptr);
+            off += std::snprintf(buf + off, sizeof(buf) - off, "Backtrace (%u frames):\r\n", static_cast<unsigned>(n));
+            for (USHORT i = 0; i < n && off > 0 && static_cast<size_t>(off) < sizeof(buf) - 128; ++i) {
+                HMODULE fm = nullptr;
+                char fn[MAX_PATH] = "<unknown>";
+                uintptr_t frva = 0;
+                if (GetModuleHandleExA(
+                        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                        reinterpret_cast<LPCSTR>(frames[i]), &fm) && fm) {
+                    GetModuleFileNameA(fm, fn, MAX_PATH);
+                    const char* base = std::strrchr(fn, '\\');
+                    frva = reinterpret_cast<uintptr_t>(frames[i]) - reinterpret_cast<uintptr_t>(fm);
+                    off += std::snprintf(buf + off, sizeof(buf) - off, "  [%u] %s+0x%llX\r\n",
+                        static_cast<unsigned>(i), base ? base + 1 : fn, static_cast<unsigned long long>(frva));
+                } else {
+                    off += std::snprintf(buf + off, sizeof(buf) - off, "  [%u] 0x%llX\r\n",
+                        static_cast<unsigned>(i), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(frames[i])));
+                }
+            }
+        }
+        if (off > 0) {
+            WriteRawCrashFile(buf, static_cast<DWORD>(off));
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    void LogFatalBacktrace(const char* reason) {
+        try {
+            auto path = std::filesystem::path(std::getenv("USERPROFILE"));
+            path /= "Documents";
+            path /= "My Games";
+            path /= "Skyrim Special Edition";
+            path /= "SKSE";
+            std::filesystem::create_directories(path);
+            path /= "SkyrimAIVoiceMod_crash.txt";
+            std::ofstream f(path, std::ios::trunc);
+            if (f.is_open()) {
+                f << "FATAL: " << (reason ? reason : "unknown") << "\n";
+                if (auto ep = std::current_exception()) {
+                    try {
+                        std::rethrow_exception(ep);
+                    } catch (const std::exception& ex) {
+                        f << "std::exception::what() = " << ex.what() << "\n";
+                    } catch (...) {
+                        f << "non-std::exception active\n";
+                    }
+                }
+                void* frames[20]{};
+                USHORT n = RtlCaptureStackBackTrace(0, 20, frames, nullptr);
+                f << "Backtrace (" << std::dec << n << " frames):\n";
+                for (USHORT i = 0; i < n; ++i) {
+                    HMODULE fm = nullptr;
+                    char fn[MAX_PATH] = "<unknown>";
+                    uintptr_t frva = 0;
+                    if (GetModuleHandleExA(
+                            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCSTR>(frames[i]), &fm) && fm) {
+                        GetModuleFileNameA(fm, fn, MAX_PATH);
+                        const char* base = std::strrchr(fn, '\\');
+                        frva = reinterpret_cast<uintptr_t>(frames[i]) - reinterpret_cast<uintptr_t>(fm);
+                        f << "  [" << std::dec << i << "] " << (base ? base + 1 : fn) << "+0x" << std::hex << frva << "\n";
+                    } else {
+                        f << "  [" << std::dec << i << "] 0x" << std::hex << reinterpret_cast<uintptr_t>(frames[i]) << "\n";
+                    }
+                }
+                f.flush();
+            }
+        } catch (...) {}
+    }
+
+    void CrashTerminateHandler() {
+        LogFatalBacktrace("std::terminate");
+        std::_Exit(1);
+    }
+
+    void CrashSigAbrtHandler(int) {
+        LogFatalBacktrace("SIGABRT");
+        std::_Exit(1);
+    }
+
+    LONG WINAPI CrashUnhandledFilter(EXCEPTION_POINTERS* ep) {
+        if (ep && ep->ExceptionRecord) {
+            std::ostringstream oss;
+            oss << "UnhandledException code=0x" << std::hex << ep->ExceptionRecord->ExceptionCode;
+            LogFatalBacktrace(oss.str().c_str());
+        } else {
+            LogFatalBacktrace("UnhandledException (null ep)");
+        }
+        return EXCEPTION_EXECUTE_HANDLER;
+    }
+
     void WriteDebugFile(const std::string& message) {
         try {
             auto path = std::filesystem::path(std::getenv("USERPROFILE"));
@@ -85,8 +238,33 @@ namespace {
     }
 
     void OnRevertGame(SKSE::SerializationInterface*) {
+        VanillaAiInterceptor::GetSingleton()->ReleaseAllLeases(false);
+        NpcWatchManager::GetSingleton()->ClearAll();
         SidecarClient::GetSingleton()->SetActiveCommitId("");
-        WriteDebugFile("OnRevertGame: cleared active commit_id");
+        WriteDebugFile("OnRevertGame: cleared active commit_id, AI leases, and NPC watches");
+    }
+
+    LPTOP_LEVEL_EXCEPTION_FILTER g_prevExceptionFilter = nullptr;
+    LONG WINAPI CrashDiagFilter(EXCEPTION_POINTERS* ep) {
+        if (ep && ep->ExceptionRecord) {
+            std::ostringstream oss;
+            oss << "CRASH_DIAG: code=0x" << std::hex << std::uppercase
+                << ep->ExceptionRecord->ExceptionCode
+                << " addr=0x" << reinterpret_cast<std::uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
+            HMODULE mod = nullptr;
+            if (GetModuleHandleExA(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    reinterpret_cast<LPCSTR>(ep->ExceptionRecord->ExceptionAddress),
+                    &mod) && mod) {
+                char modPath[MAX_PATH]{};
+                GetModuleFileNameA(mod, modPath, MAX_PATH);
+                const auto rva = reinterpret_cast<std::uintptr_t>(ep->ExceptionRecord->ExceptionAddress)
+                    - reinterpret_cast<std::uintptr_t>(mod);
+                oss << " mod=" << modPath << " +0x" << rva;
+            }
+            WriteDebugFile(oss.str());
+        }
+        return g_prevExceptionFilter ? g_prevExceptionFilter(ep) : EXCEPTION_CONTINUE_SEARCH;
     }
 }
 
@@ -99,6 +277,7 @@ SKSEPluginInfo(
 )
 
 SKSEPluginLoad(const LoadInterface* a_skse) {
+    g_prevExceptionFilter = SetUnhandledExceptionFilter(CrashDiagFilter);
     WriteDebugFile("SKSEPlugin_Load called");
     
     Init(a_skse);
@@ -145,6 +324,17 @@ SKSEPluginLoad(const LoadInterface* a_skse) {
     GameCommandExecutor::GetSingleton()->InstallHooks();
     WriteDebugFile("GameCommandExecutor hooks installed");
 
+    AddVectoredExceptionHandler(1, CrashVehHandler);
+    std::set_terminate(CrashTerminateHandler);
+    std::signal(SIGABRT, CrashSigAbrtHandler);
+    SetUnhandledExceptionFilter(CrashUnhandledFilter);
+    // Install Creation Engine AI Package Interceptor hooks (journal#1050)
+    if (VanillaAiInterceptor::GetSingleton()->InstallHooks()) {
+        WriteDebugFile("VanillaAiInterceptor hooks installed (EvaluatePackage + ApplyNewPackage + PutCreatedPackage)");
+    } else {
+        WriteDebugFile("WARN: VanillaAiInterceptor hooks failed to install");
+    }
+
     // Запускаем фоновый WebSocket клиент к Rust sidecar (ws://127.0.0.1:17420/ws/game)
     SidecarClient::GetSingleton()->Start(L"127.0.0.1", 17420, L"/ws/game");
 
@@ -163,6 +353,7 @@ SKSEPluginLoad(const LoadInterface* a_skse) {
         messaging->RegisterListener([](MessagingInterface::Message* a_msg) {
             if (a_msg->type == MessagingInterface::kDataLoaded) {
                 WriteDebugFile("kDataLoaded: Game data loaded, showing welcome message");
+                NpcWatchManager::GetSingleton()->Install();
                 auto* settingsMenu = SettingsMenu::GetSingleton();
                 settingsMenu->ShowWelcomeMessage();
                 PerceptionPoller::GetSingleton()->Start(1500);

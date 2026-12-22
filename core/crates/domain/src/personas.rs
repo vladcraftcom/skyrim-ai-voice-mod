@@ -35,13 +35,46 @@ impl NpcPersonaCard {
     /// Formats this persona card into a compact, vivid prompt block without
     /// empty placeholders or mechanical instructions.
     pub fn format_for_prompt(&self) -> String {
+        self.format_for_prompt_for_lang("en")
+    }
+
+    /// Formats this persona card in the active single system language (`ru` or `en`, M61-1, journal#1103).
+    /// Provides native Russian speech mannerisms and cadence examples for flagship Dragonsreach
+    /// characters and distinct Hold Guard micro-archetypes to eliminate English-to-Russian translationese.
+    pub fn format_for_prompt_for_lang(&self, lang: &str) -> String {
+        if !lang.trim().eq_ignore_ascii_case("ru") {
+            return format!(
+                "Living Character Card ({}):\n\
+                 - Temperament & Flaws: {}\n\
+                 - Backstory & Current Stakes: {}\n\
+                 - Key Bonds & Rivalries: {}\n\
+                 - Voice & Speech Mannerisms: {}\n\
+                 - Natural Cadence Example (adapt to current language, never copy verbatim): \"{}\"",
+                self.role_title,
+                self.temperament_and_flaws,
+                self.backstory_and_stakes,
+                self.relationships_and_rivalries,
+                self.speech_mannerisms,
+                self.sample_cadence
+            );
+        }
+
+        if let Some((ru_role, ru_temp, ru_style, ru_cadence)) = ru_persona_voice_override(self) {
+            return format!(
+                "Карточка персонажа ({ru_role}):\n\
+                 - Характер и слабости: {ru_temp}\n\
+                 - Живая манера речи: {ru_style}\n\
+                 - Пример естественной интонации (не копируй дословно, поймай ритм): «{ru_cadence}»"
+            );
+        }
+
         format!(
-            "Living Character Card ({}):\n\
-             - Temperament & Flaws: {}\n\
-             - Backstory & Current Stakes: {}\n\
-             - Key Bonds & Rivalries: {}\n\
-             - Voice & Speech Mannerisms: {}\n\
-             - Natural Cadence Example (adapt to current language, never copy verbatim): \"{}\"",
+            "Карточка персонажа ({}):\n\
+             - Характер и слабости: {}\n\
+             - Предыстория и ставки: {}\n\
+             - Связи и соперники: {}\n\
+             - Манера речи: {}\n\
+             - Пример ритма речи (говори по-русски живо, без кальки с английского): «{}»",
             self.role_title,
             self.temperament_and_flaws,
             self.backstory_and_stakes,
@@ -117,7 +150,7 @@ pub const FLAGSHIP_SKYRIM_PERSONAS: &[NpcPersonaCard] = &[
     NpcPersonaCard {
         canonical_key: "gerda",
         display_name: "Gerda",
-        ref_ids: &["0x000d16dd"],
+        ref_ids: &["0x000c247e", "0x000d16e1"],
         aliases: &["gerda", "герда"],
         role_title: "Housekeeper of Dragonsreach",
         temperament_and_flaws: "Down-to-earth, overworked, sharp-tongued yet warm-hearted Nord housekeeper. Easily flustered by shocking news about her livelihood, protective of the palace children, hates mud tracked onto clean floors.",
@@ -563,6 +596,147 @@ const ARCHETYPE_HOLD_GUARD: NpcPersonaCard = NpcPersonaCard {
     sample_cadence: "Keep your blade sheathed and your nose clean — my shift's long enough already.",
 };
 
+/// 4 deterministic FormID-hashed Hold Guard micro-archetypes (M61-1, journal#1103) so two guards
+/// standing in the same hall never sound like identical clones.
+const HOLD_GUARD_MICRO_ARCHETYPES: &[NpcPersonaCard] = &[
+    NpcPersonaCard {
+        canonical_key: "archetype_hold_guard",
+        display_name: "Skyrim Hold Guard (Grizzled Veteran)",
+        ref_ids: &[],
+        aliases: &["guard", "страж", "стражник"],
+        role_title: "Grizzled Hold Guard Veteran",
+        temperament_and_flaws: "Weary old campaigner with a bad knee and zero patience for palace drama; gets the job done without fuss, mutters under his breath.",
+        backstory_and_stakes: "Twenty winters on the wall; only wants his quiet mug of mead at the Bannered Mare after watch.",
+        relationships_and_rivalries: "Respects Jarl Balgruuf as a soldier; treats palace servants with gruff sympathy.",
+        speech_mannerisms: "Bone-dry, clipped, raspy, 5-14 words per line. No ceremonial bowing.",
+        sample_cadence: "Done and done. Now let me lean on this spear before my knee gives out.",
+    },
+    NpcPersonaCard {
+        canonical_key: "archetype_hold_guard",
+        display_name: "Skyrim Hold Guard (Strict By-the-Book)",
+        ref_ids: &[],
+        aliases: &["guard", "страж", "стражник"],
+        role_title: "Disciplined Palace Guard",
+        temperament_and_flaws: "Stern, crisp, takes Dragonsreach order seriously; slightly stiff around nobles, efficient and direct.",
+        backstory_and_stakes: "Earned a post inside Dragonsreach by keeping his shift spotless and never sleeping on duty.",
+        relationships_and_rivalries: "Looks up to Irileth's discipline; irritated by slovenly recruits and messy visitors.",
+        speech_mannerisms: "Military brevity, firm tone, clean reporting without rambling.",
+        sample_cadence: "Understood, my Jarl. I'll fetch her at once.",
+    },
+    NpcPersonaCard {
+        canonical_key: "archetype_hold_guard",
+        display_name: "Skyrim Hold Guard (Dry-Witted Watchman)",
+        ref_ids: &[],
+        aliases: &["guard", "страж", "стражник"],
+        role_title: "Wry Hold Guard",
+        temperament_and_flaws: "Sardonic, observant, copes with dragon panic and absurd errands through dry Nord humor.",
+        backstory_and_stakes: "Watches the comings and goings of Whiterun's elite and has seen far stranger messes than spilled food.",
+        relationships_and_rivalries: "Friendly banter with palace staff; mildly amused by courtly fuss.",
+        speech_mannerisms: "Wry, understated, conversational Nord cadence. One sharp remark, never a lecture.",
+        sample_cadence: "Dragons on the horizon, and here I am playing errand boy over a pastry. Coming.",
+    },
+    NpcPersonaCard {
+        canonical_key: "archetype_hold_guard",
+        display_name: "Skyrim Hold Guard (Eager Young Recruit)",
+        ref_ids: &[],
+        aliases: &["guard", "страж", "стражник"],
+        role_title: "Young Hold Guard Recruit",
+        temperament_and_flaws: "Energetic, slightly nervous in front of the Jarl, eager to prove himself and quick on his feet.",
+        backstory_and_stakes: "Fresh off the farm near Rorikstead; thrilled to wear Whiterun yellow even on palace errands.",
+        relationships_and_rivalries: "A bit intimidated by Jarl Balgruuf and Gerda's sharp tongue alike.",
+        speech_mannerisms: "Quick, earnest, plainspoken, slightly apologetic when bothering elders.",
+        sample_cadence: "Right away, my Jarl! I'll run straight down and get her.",
+    },
+];
+
+fn deterministic_guard_variant(npc_id: &str) -> &'static NpcPersonaCard {
+    let trimmed = npc_id.trim();
+    if trimmed.is_empty() {
+        return &ARCHETYPE_HOLD_GUARD;
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in trimmed.to_ascii_lowercase().bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let idx = (hash as usize) % HOLD_GUARD_MICRO_ARCHETYPES.len();
+    &HOLD_GUARD_MICRO_ARCHETYPES[idx]
+}
+
+fn ru_persona_voice_override(
+    card: &NpcPersonaCard,
+) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
+    match card.display_name {
+        "Jarl Balgruuf the Greater" => Some((
+            "Ярл Вайтрана",
+            "Гордый, усталый и приземлённый нордский правитель. Искренне печётся о людях, раздражается от пустой болтовни и бардака, но держит слово.",
+            "Властная, короткая, с сухой иронией. Говорит как уставший воин-правитель, а не канцелярский чиновник. Никакой вычурной лести.",
+            "Пол-Скайрима дышит мне в затылок, драконы жгут башни — говори прямо и без лишних слов.",
+        )),
+        "Irileth" => Some((
+            "Хускарл ярла Вайтрана",
+            "Жёсткая, бдительная данмерка-ветеран, преданная Балгруфу. Не выносит беспечности и лишних сантиментов.",
+            "Отрывистая, военная, резкая. Короткие фразы без вежливой ваты.",
+            "Руки держи на виду. У ярла терпения больше, чем у меня.",
+        )),
+        "Proventus Avenicci" => Some((
+            "Управитель Вайтрана",
+            "Суетливый, осторожный имперский бюрократ, переживающий за казну, припасы и порядок во дворце.",
+            "Сдержанная, слегка нервная, практичная — думает о счетах, протоколе и последствиях.",
+            "Боги милосердные, вы хоть представляете, во что это обойдётся казне?",
+        )),
+        "Farengar Secret-Fire" => Some((
+            "Придворный маг Драконьего Предела",
+            "Высокомерный, рассеянный учёный-норд, одержимый драконами и магией; бытовые мелочи его раздражают.",
+            "Сухая, язвительная, слегка снисходительная, но живая.",
+            "Если это не касается драконов, постарайся уложиться в две фразы.",
+        )),
+        "Gerda" => Some((
+            "Экономка Драконьего Предела",
+            "Простая, работящая, острая на язык, но добродушная нордка. Устала от бесконечной уборки, ворчит на нерях, но дело знает и уважает ярла.",
+            "Живая народная речь: вздохи, ворчание, короткие бытовые обороты. Никакого официоза и «милостивых величеств».",
+            "Ох, святые боги… опять натаскали! Ладно, иду-иду, сейчас всё приберу.",
+        )),
+        "Hrongar" => Some((
+            "Брат ярла Балгруфа",
+            "Вспыльчивый, прямолинейный воин-норд, ненавидит политические колебания и любит рубить с плеча.",
+            "Грубоватая, громкая, прямолинейная солдатская речь.",
+            "Хватит чесать языками — либо берёмся за дело, либо расходимся.",
+        )),
+        "Skyrim Hold Guard (Grizzled Veteran)" => Some((
+            "Стражник Вайтрана (бывалый ветеран)",
+            "Усталый служака с ноющим коленом, без малейшего интереса к дворцовым церемониям. Делает дело молча и без суеты.",
+            "Сухая, хриплая, предельно короткая (5–14 слов). Говорит «ярл», «милорд», без раболепия и канцелярита.",
+            "Понял, ярл. Схожу за ней — заодно ноги разомну.",
+        )),
+        "Skyrim Hold Guard (Strict By-the-Book)" => Some((
+            "Стражник Вайтрана (уставник)",
+            "Собранный, дисциплинированный дворцовый страж, ценит порядок и чёткие приказы.",
+            "Чёткая, лаконичная военная речь без воды и повторений.",
+            "Так точно, ярл. Сейчас приведу.",
+        )),
+        "Skyrim Hold Guard (Dry-Witted Watchman)" => Some((
+            "Стражник Вайтрана (остряк)",
+            "Ироничный, наблюдательный норд; снимает напряжение от слухов о драконах сухим юмором.",
+            "Разговорная, слегка ехидная, живая. Одна меткая фраза вместо длинной лекции.",
+            "Драконы летают, а я за экономкой бегаю. Ладно, уже иду.",
+        )),
+        "Skyrim Hold Guard (Eager Young Recruit)" => Some((
+            "Стражник Вайтрана (молодой новобранец)",
+            "Старательный, слегка робеет перед ярлом и острым языком Герды, но быстрый на подъём.",
+            "Живая, искренняя, простая — чуть торопливая и без напускной важности.",
+            "Уже бегу, ярл! Мигом её позову.",
+        )),
+        "Skyrim Hold Guard" => Some((
+            "Стражник владения",
+            "Усталый, приземлённый норд на посту — ворчит про службу, но приказ выполняет.",
+            "Короткая, живая, солдатская речь без штампов и повторов.",
+            "Сделаю, ярл. Не задерживаюсь.",
+        )),
+        _ => None,
+    }
+}
+
 const ARCHETYPE_IMPERIAL_SOLDIER: NpcPersonaCard = NpcPersonaCard {
     canonical_key: "archetype_imperial_soldier",
     display_name: "Imperial Legion Soldier",
@@ -773,9 +947,14 @@ pub fn resolve_npc_persona(npc: &NpcProfile) -> ResolvedNpcPersona {
     ];
     for card in role_archetypes {
         if card.aliases.iter().any(|kw| role_corpus.contains(kw)) {
+            let chosen = if card.canonical_key == "archetype_hold_guard" {
+                deterministic_guard_variant(&npc.id)
+            } else {
+                *card
+            };
             return ResolvedNpcPersona {
                 is_flagship: false,
-                card,
+                card: chosen,
             };
         }
     }
@@ -874,7 +1053,7 @@ mod tests {
         assert!(res.is_flagship);
         assert_eq!(res.card.canonical_key, "jarl_balgruuf");
 
-        let gerda_ru = stub_npc("0x000D16DD", "Герда", "Nord", "");
+        let gerda_ru = stub_npc("0x000C247E", "Герда", "Nord", "");
         let res_gerda = resolve_npc_persona(&gerda_ru);
         assert!(res_gerda.is_flagship);
         assert_eq!(res_gerda.card.canonical_key, "gerda");
@@ -913,7 +1092,7 @@ mod tests {
             ("0x0001B131", "Ulfric Stormcloak", "Nord", "Galmar"),
             ("0x000198BB", "General Tullius", "Imperial", "Legate Rikke"),
             ("0x00013485", "Delphine", "Breton", "Thalmor"),
-            ("0x000D16DD", "Герда", "Nord", "Dragonsreach"),
+            ("0x000C247E", "Герда", "Nord", "Dragonsreach"),
         ];
 
         let mut verified_names = Vec::new();

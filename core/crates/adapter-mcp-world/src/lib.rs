@@ -190,6 +190,9 @@ impl PortableWorldMcpAdapter {
             domain::TOOL_VERIFY_CLAIM_WITH_NPC => {
                 return Some(domain::social_verification_tool_definition());
             }
+            domain::TOOL_PLAN_ACTION => {
+                return Some(domain::plan_action_tool_definition());
+            }
             domain::TOOL_EXECUTE_ACTION_PIPELINE => {
                 return Some(domain::execute_action_pipeline_tool_definition());
             }
@@ -241,6 +244,7 @@ impl WorldActionMCPPort for PortableWorldMcpAdapter {
             "give_currency",
             "request_currency",
             domain::TOOL_VERIFY_CLAIM_WITH_NPC,
+            domain::TOOL_PLAN_ACTION,
             domain::TOOL_EXECUTE_ACTION_PIPELINE,
             domain::TOOL_SCAN_NEARBY_ACTORS,
             domain::TOOL_SCAN_NEARBY_ITEMS,
@@ -257,6 +261,7 @@ impl WorldActionMCPPort for PortableWorldMcpAdapter {
                         | "request_currency"
                         | "get_emotional_state"
                         | domain::TOOL_VERIFY_CLAIM_WITH_NPC
+                        | domain::TOOL_PLAN_ACTION
                         | domain::TOOL_EXECUTE_ACTION_PIPELINE
                         | domain::TOOL_SCAN_NEARBY_ACTORS
                         | domain::TOOL_SCAN_NEARBY_ITEMS
@@ -455,6 +460,7 @@ impl WorldActionMCPPort for PortableWorldMcpAdapter {
                     duration_ms: 2500,
                     voice_profile: npc.voice_profile.clone(),
                     spatial_3d: true,
+                    listener_npc_id: None,
                 })
             }
             domain::TOOL_SPREAD_WORD | domain::TOOL_SEED_RUMOR => {

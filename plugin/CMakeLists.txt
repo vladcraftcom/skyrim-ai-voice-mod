@@ -85,6 +85,15 @@ set(RAPIDCSV_INCLUDE_DIRS "" CACHE PATH "RAPIDCSV include directories")
 # Нам не нужно устанавливать CommonLibSSE-NG, только использовать его
 set(CMAKE_SKIP_INSTALL_RULES TRUE)
 
+# Загружаем MinHook (x64 instruction-relocating detour для перехвата AI-пакетов Creation Engine, journal#1050)
+FetchContent_Declare(
+    minhook
+    GIT_REPOSITORY https://github.com/TsudaKageyu/minhook.git
+    GIT_TAG        v1.3.4
+    GIT_SHALLOW    TRUE
+)
+FetchContent_MakeAvailable(minhook)
+
 # Подключаем CommonLibSSE NG
 add_subdirectory(${CommonLibSSE_PATH} ${CMAKE_BINARY_DIR}/CommonLibSSE)
 
@@ -107,6 +116,8 @@ set(SOURCES
     src/PerceptionPoller.cpp
     src/GameCommandExecutor.cpp
     src/SpatialAudioPlayer.cpp
+    src/VanillaAiInterceptor.cpp
+    src/NpcWatchManager.cpp
 )
 
 set(HEADERS
@@ -123,6 +134,8 @@ set(HEADERS
     src/PerceptionPoller.h
     src/GameCommandExecutor.h
     src/SpatialAudioPlayer.h
+    src/VanillaAiInterceptor.h
+    src/NpcWatchManager.h
 )
 
 # Создаём плагин
@@ -131,6 +144,7 @@ add_library(${PROJECT_NAME} SHARED ${SOURCES} ${HEADERS})
 target_link_libraries(${PROJECT_NAME}
     PRIVATE
         CommonLibSSE::CommonLibSSE
+        minhook
         winhttp
         xaudio2
         winmm

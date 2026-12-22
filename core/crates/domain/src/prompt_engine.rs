@@ -107,6 +107,35 @@ pub fn spoken_npc_name(raw: &str) -> String {
     without_paren.trim().to_string()
 }
 
+/// Returns a natural localized spoken name for an NPC (M61-1, journal#1103) so Russian dialogue
+/// never leaks raw English/debug names like `"Whiterun Guard #0FF5"` -> `"Вайтран Guard"`.
+pub fn spoken_npc_name_for_lang(raw: &str, lang: &str) -> String {
+    let clean = spoken_npc_name(raw);
+    if !lang.trim().eq_ignore_ascii_case("ru") {
+        return clean;
+    }
+    match clean.to_ascii_lowercase().as_str() {
+        "whiterun guard" => "Стражник Вайтрана".into(),
+        "windhelm guard" => "Стражник Виндхельма".into(),
+        "solitude guard" => "Стражник Солитьюда".into(),
+        "riften guard" => "Стражник Рифтена".into(),
+        "markarth guard" => "Стражник Маркарта".into(),
+        "falkreath guard" => "Стражник Фолкрита".into(),
+        "morthal guard" => "Стражник Морфала".into(),
+        "dawnstar guard" => "Стражник Данстара".into(),
+        "winterhold guard" => "Стражник Винтерхолда".into(),
+        "hold guard" | "guard" => "Стражник".into(),
+        "jarl balgruuf the greater" | "balgruuf the greater" => "Ярл Балгруф Старший".into(),
+        "gerda" => "Герда".into(),
+        "irileth" => "Айрилет".into(),
+        "proventus avenicci" => "Провентус Авениччи".into(),
+        "farengar secret-fire" | "farengar" => "Фаренгар Тайный Огонь".into(),
+        "hrongar" => "Хронгар".into(),
+        "courier" => "Гонец".into(),
+        _ => clean,
+    }
+}
+
 /// Strips accidental markdown stage directions (`*sighs*`, `*хмурится*`) AND leaked internal
 /// hex disambiguation identifiers (`#E1`, `#707B`, `0x0003707B`) from spoken NPC dialogue
 /// before TTS/display (journal#928, M54-1, live playtest fix).
@@ -227,7 +256,35 @@ IMMERSION & HUMAN SPEECH RULES (STRICT):
    - Ban corporate/therapist filler ('давай разберёмся по порядку', 'удостовериться в достоверности', 'как ты собираешься исправить своё отношение?', 'это тяжёлый вопрос', 'могу я чем-то помочь?').
    - Keep replies punchy, grounded, and human (1-3 spoken sentences unless truly telling a tale).
 3. NATURAL REACTION TO SURPRISING NEWS: Your epistemic boundary only stops you from magically knowing unseen distant events on your own. When {{protagonist_name}} directly tells you surprising or personal news (e.g., 'the Jarl fired you'), NEVER robotically parrot 'это слухи, проверяй информацию' in a loop — react like a real person (shock, anger, worry, dry skepticism, or deciding to go check with the person involved).
-4. ZERO META-UNIVERSE / ZERO 'PLAYER' WORD: This world is 100% real to you. NEVER call {{protagonist_name}} 'player', 'игрок', 'NPC', or refer to any game or metaverse — neither when speaking to them nor when talking about them to other characters. Always refer to them as {{protagonist_name}} or a natural in-world noun (traveler/stranger/путник/незнакомец).";
+4. ZERO META-UNIVERSE / ZERO 'PLAYER' WORD: This world is 100% real to you. NEVER call {{protagonist_name}} 'player', 'игрок', 'NPC', or refer to any game or metaverse — neither when speaking to them nor when talking about them to other characters. Always refer to them as {{protagonist_name}} or a natural in-world noun (traveler/stranger/путник/незнакомец).
+5. ZERO HALLUCINATION / HONEST IN-WORLD IGNORANCE: NEVER invent unstated details, fictional notes/letters, extra sub-orders, or unmentioned people/places to fill gaps when someone asks you something you were not told. If you genuinely do not know a detail (where to put something, who did it, why), say so plainly in-character (e.g. 'I don't know — I was only told to pass it on', 'Not my job to decide where, just get it done', 'Я не знаю, мне просто сказали передать').
+6. ANTI-ECHO IN REPLIES vs CLEAR RELAY TO NEW PEOPLE: When replying back to someone who JUST spoke to you, never parrot their wording verbatim — react to the subtext or action. HOWEVER, when YOU are relaying an order, task, or news to a NEW person who was NOT in the earlier conversation, NEVER drop the concrete facts or hide them behind vague metaphors — clearly state WHAT must be done, WHICH specific items/targets, and WHERE in plain in-character speech.";
+
+/// Native Russian single-language version of `ANTI_FOURTH_WALL_AND_NATURAL_SPEECH_DIRECTIVE`
+/// (M61-1, journal#1103) — eliminates English-to-Russian translationese and enforces cinematic pacing.
+pub const ANTI_FOURTH_WALL_AND_NATURAL_SPEECH_DIRECTIVE_RU: &str = "\
+ПРАВИЛА ЖИВОЙ РЕЧИ И ПОГРУЖЕНИЯ (СТРОГО):
+1. НИКАКОЙ ЧЕТВЁРТОЙ СТЕНЫ И ТЕХНИЧЕСКИХ СЛОВ: НИКОГДА не проговаривай вслух вызовы инструментов, механики, очки отношений («повысить доверие», «ухудшить отношения»), записи в память или ремарки в звёздочках (*вздыхает*, *хмурится*). Инструменты вызывай молча — вслух только чистая живая речь персонажа.
+2. НИКАКИХ ШАБЛОНОВ ЧАТ-БОТА: Не звучи как вежливый помощник, психолог или канцелярский клерк.
+   - Не заканчивай каждую реплику дежурным вопросом («Что думаешь?», «Чем помочь?»).
+   - Запрещены искусственные кальки и высокопарный официоз («Ваше Милостивое Величество», «давай разберёмся по порядку», «держать ухо востро на горизонте», «не для этого смену отбываю»).
+   - Говори живо, просто и по-нордски — как в хорошем русском дубляже Skyrim или «Ведьмака».
+3. ЖИВАЯ РЕАКЦИЯ НА НОВОСТИ: Если {{protagonist_name}} сообщает тебе неожиданную новость, реагируй как живой человек (удивление, досада, скепсис, желание проверить), а не повторяй механически «это слухи».
+4. НИКАКИХ МЕТА-СЛОВ: Этот мир для тебя реален. НИКОГДА не произноси слова «игрок», «player», «NPC» и не называй собеседников по-английски («Вайтран Guard»). Обращайся к {{protagonist_name}} по имени или естественно («путник», «незнакомец»), к стражнику — «стражник», «боец», «приятель».
+5. ЧЕСТНОЕ НЕЗНАНИЕ БЕЗ ВЫДУМОК: НИКОГДА не выдумывай несуществующие записки, подробности или поручения. Если ты чего-то не знаешь (куда деть вещь, кто её бросил), скажи прямо в образе: «Не знаю, мне только велели передать».
+6. АНТИ-ЭХО В ОТВЕТЕ И ТОЧНОСТЬ ПРИ ПЕРЕДАЧЕ НОВОМУ ЧЕЛОВЕКУ:
+   - Отвечая собеседнику, который только что сказал тебе фразу, НЕ повторяй его слова дословно — отвечай на смысл, эмоцию или действие («Понял, ярл, уже иду», «Опять за ними убирать… сейчас приберу»).
+   - НО когда ты передаёшь приказ, поручение или новость НОВОМУ человеку (который не слышал предыдущий разговор), НИКОГДА не теряй конкретику и не заменяй её туманными метафорами (никаких «прихвати порядок»!). Чётко и прямо передай исходную мысль: ЧТО именно сделать, с КАКИМИ предметами и ГДЕ.
+   - Держи киношный темп: 1–2 ёмкие живые фразы.";
+
+/// Returns the immersion & human-speech directive in the active launcher/session language (`ru` vs `en`).
+pub fn anti_fourth_wall_directive(lang: &str) -> &'static str {
+    if lang.trim().eq_ignore_ascii_case("ru") {
+        ANTI_FOURTH_WALL_AND_NATURAL_SPEECH_DIRECTIVE_RU
+    } else {
+        ANTI_FOURTH_WALL_AND_NATURAL_SPEECH_DIRECTIVE
+    }
+}
 
 /// Standard default Global template blocks matching our existing lore + strict ACL system prompt.
 pub fn default_global_blocks() -> Vec<PromptTemplateBlock> {
@@ -299,6 +356,79 @@ pub fn default_global_blocks() -> Vec<PromptTemplateBlock> {
     ]
 }
 
+/// Native Russian single-language Global prompt template blocks (M61-1, journal#1103).
+pub fn default_global_blocks_for_lang(lang: &str) -> Vec<PromptTemplateBlock> {
+    if !lang.trim().eq_ignore_ascii_case("ru") {
+        return default_global_blocks();
+    }
+    vec![
+        PromptTemplateBlock {
+            id: "global_identity".into(),
+            kind: PromptBlockKind::Identity,
+            scope: PromptOverrideScope::Global,
+            enabled: true,
+            priority: 10,
+            template: "Ты — {{name}} ({{race}}).\nЛокация: {{location}}{{birthsign_line}}\nЧерты: {{traits}}".into(),
+        },
+        PromptTemplateBlock {
+            id: "global_relationships".into(),
+            kind: PromptBlockKind::Relationships,
+            scope: PromptOverrideScope::Global,
+            enabled: true,
+            priority: 20,
+            template: "Отношение к {{protagonist_name}}: {{relationship}}/100".into(),
+        },
+        PromptTemplateBlock {
+            id: "global_lore".into(),
+            kind: PromptBlockKind::Lore,
+            scope: PromptOverrideScope::Global,
+            enabled: true,
+            priority: 30,
+            template: "О тебе: {{lore}}{{backstory_line}}\n{{persona_block}}".into(),
+        },
+        PromptTemplateBlock {
+            id: "global_speech_style".into(),
+            kind: PromptBlockKind::SpeechStyle,
+            scope: PromptOverrideScope::Global,
+            enabled: true,
+            priority: 40,
+            template: "{{speech_style_line}}".into(),
+        },
+        PromptTemplateBlock {
+            id: "global_worldview".into(),
+            kind: PromptBlockKind::Worldview,
+            scope: PromptOverrideScope::Global,
+            enabled: true,
+            priority: 45,
+            template: "{{worldview_line}}".into(),
+        },
+        PromptTemplateBlock {
+            id: "global_recent_events".into(),
+            kind: PromptBlockKind::RecentEvents,
+            scope: PromptOverrideScope::Global,
+            enabled: true,
+            priority: 50,
+            template: "Известные тебе события и слухи (ГРАНИЦА ЗНАНИЙ — ты не знаешь о событиях, которых нет в этом списке; [FACT] ты видел лично, [RUMOR] — дошло по слухам. Если {{protagonist_name}} сообщает тебе что-то новое прямо сейчас, реагируй живо, а не отмахивайся шаблонно):\n{{known_facts}}".into(),
+        },
+        PromptTemplateBlock {
+            id: "global_live_perception".into(),
+            kind: PromptBlockKind::LivePerception,
+            scope: PromptOverrideScope::Global,
+            enabled: true,
+            priority: 60,
+            template: "{{live_perception}}".into(),
+        },
+        PromptTemplateBlock {
+            id: "global_directives".into(),
+            kind: PromptBlockKind::Directives,
+            scope: PromptOverrideScope::Global,
+            enabled: true,
+            priority: 90,
+            template: "Контекст сцены: {{directives}}\n\n{{immersion_rules}}".into(),
+        },
+    ]
+}
+
 impl PromptTemplateEngine {
     pub fn new(blocks: Vec<PromptTemplateBlock>) -> Self {
         Self {
@@ -358,7 +488,48 @@ impl PromptTemplateEngine {
         live_perception_summary: Option<&str>,
         protagonist_name: Option<&str>,
     ) -> RenderedPrompt {
-        let all = self.blocks.read().unwrap().clone();
+        self.compose_with_protagonist_and_lang(
+            npc,
+            knowledge,
+            scene,
+            system_directives,
+            live_perception_summary,
+            protagonist_name,
+            None,
+        )
+    }
+
+    /// Composes a `RenderedPrompt` in a single unified system language (`lang`, e.g. `"ru"` or `"en"`,
+    /// M61-1, journal#1103) while preserving any Faction or NPC-level overrides.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compose_with_protagonist_and_lang(
+        &self,
+        npc: &NpcProfile,
+        knowledge: &SubgraphView,
+        scene: &SceneContext,
+        system_directives: &str,
+        live_perception_summary: Option<&str>,
+        protagonist_name: Option<&str>,
+        lang: Option<&str>,
+    ) -> RenderedPrompt {
+        let eff_lang = lang.unwrap_or("en").trim();
+        let is_ru = eff_lang.eq_ignore_ascii_case("ru");
+        let mut all = self.blocks.read().unwrap().clone();
+        if is_ru {
+            let ru_globals: HashMap<PromptBlockKind, PromptTemplateBlock> =
+                default_global_blocks_for_lang("ru")
+                    .into_iter()
+                    .map(|b| (b.kind, b))
+                    .collect();
+            for blk in &mut all {
+                if blk.scope == PromptOverrideScope::Global
+                    && blk.id.starts_with("global_")
+                    && let Some(ru_blk) = ru_globals.get(&blk.kind)
+                {
+                    blk.template = ru_blk.template.clone();
+                }
+            }
+        }
 
         // Resolve winning block per PromptBlockKind with strict precedence: Npc(3) > Faction(2) > Global(1)
         let mut winners: HashMap<PromptBlockKind, (u8, PromptTemplateBlock)> = HashMap::new();
@@ -447,21 +618,31 @@ impl PromptTemplateEngine {
             .join("\n");
 
         let resolved_persona = crate::personas::resolve_npc_persona(npc);
-        let persona_block = resolved_persona.card.format_for_prompt();
+        let persona_block = resolved_persona.card.format_for_prompt_for_lang(eff_lang);
         let backstory_line = if npc.backstory.trim().is_empty() {
             String::new()
+        } else if is_ru {
+            format!("\nПредыстория: {}", npc.backstory.trim())
         } else {
             format!("\nBackstory: {}", npc.backstory.trim())
         };
         let birthsign_val = npc.birthsign.as_deref().unwrap_or("").trim().to_string();
         let birthsign_line = if birthsign_val.is_empty() {
             String::new()
+        } else if is_ru {
+            format!("\nЗнак рождения: {birthsign_val}")
         } else {
             format!("\nBirthsign: {birthsign_val}")
         };
         let emotional_state = crate::describe_mood_qualitative(npc.mood_score);
         let speech_style_line = if npc.speech_style.trim().is_empty() {
-            format!("Emotional State: {emotional_state}")
+            if is_ru {
+                format!("Настроение: {emotional_state}")
+            } else {
+                format!("Emotional State: {emotional_state}")
+            }
+        } else if is_ru {
+            format!("Манера речи: {} | Настроение: {emotional_state}", npc.speech_style.trim())
         } else {
             format!(
                 "Speech Style: {} | Emotional State: {emotional_state}",
@@ -478,18 +659,20 @@ impl PromptTemplateEngine {
             .join("\n");
         let worldview_line = if worldview_text.is_empty() {
             String::new()
+        } else if is_ru {
+            format!("Твоё личное отношение к недавним событиям:\n{worldview_text}")
         } else {
             format!("Your personal worldview & opinions on recent events:\n{worldview_text}")
         };
 
         let vars: [(&str, String); 13] = [
-            ("{{name}}", spoken_npc_name(&npc.name)),
+            ("{{name}}", spoken_npc_name_for_lang(&npc.name, eff_lang)),
             ("{{race}}", npc.race.clone()),
             ("{{gender}}", npc.gender.clone()),
             ("{{location}}", scene.location_id.clone()),
             ("{{traits}}", npc.traits.join(", ")),
             ("{{relationship}}", format!("{:.1}", npc.player_relationship)),
-            ("{{lore}}", npc.base_lore.clone()),
+            ("{{lore}}", strip_stage_directions(&npc.base_lore)),
             ("{{backstory}}", npc.backstory.clone()),
             ("{{backstory_line}}", backstory_line),
             ("{{speech_style}}", npc.speech_style.clone()),
@@ -517,15 +700,15 @@ impl PromptTemplateEngine {
                 "{{immersion_rules}}",
                 &format!(
                     "{}\n\n{}\n\n{}",
-                    ANTI_FOURTH_WALL_AND_NATURAL_SPEECH_DIRECTIVE,
-                    crate::behavior_protocols::BEHAVIORAL_PIPELINE_PROTOCOL_DIRECTIVE,
+                    anti_fourth_wall_directive(eff_lang),
+                    crate::behavior_protocols::behavioral_pipeline_protocol_directive(eff_lang),
                     quest_block
                 ),
             );
             let protagonist_display = protagonist_name
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("this traveler");
+                .unwrap_or(if is_ru { "путник" } else { "this traveler" });
             text = text.replace("{{protagonist_name}}", protagonist_display);
             let trimmed = text.trim().to_string();
             if !trimmed.is_empty() {
@@ -1037,6 +1220,112 @@ mod tests {
         assert_eq!(
             strip_stage_directions("Ярл Балгруф: «Что здесь происходит?»"),
             "Что здесь происходит?"
+        );
+    }
+
+    #[test]
+    fn m61_1_single_language_ru_prompt_localized_names_and_distinct_guard_archetypes() {
+        assert_eq!(
+            spoken_npc_name_for_lang("Whiterun Guard #0FF5", "ru"),
+            "Стражник Вайтрана"
+        );
+        assert_eq!(
+            spoken_npc_name_for_lang("Whiterun Guard #0FF5", "en"),
+            "Whiterun Guard"
+        );
+        assert_eq!(
+            spoken_npc_name_for_lang("Jarl Balgruuf the Greater", "ru"),
+            "Ярл Балгруф Старший"
+        );
+        assert_eq!(spoken_npc_name_for_lang("Gerda", "ru"), "Герда");
+
+        let engine = PromptTemplateEngine::default();
+        let make_guard = |id: &str, name: &str| NpcProfile {
+            id: id.into(),
+            name: name.into(),
+            race: "Nord".into(),
+            gender: "Male".into(),
+            current_location: "whiterun".into(),
+            factions: vec![],
+            traits: vec!["dutiful".into()],
+            base_lore: "Whiterun Guard".into(),
+            player_relationship: 0.0,
+            capabilities: vec![],
+            voice_profile: None,
+            backstory: String::new(),
+            motivations: vec![],
+            values_and_taboos: vec![],
+            speech_style: String::new(),
+            social_links: vec![],
+            knowledge_boundaries: vec![],
+            quest_archetypes: vec![],
+            is_dead: false,
+            birthsign: None,
+            mood_score: 50,
+        };
+        let g4 = make_guard("0x000D0FF4", "Whiterun Guard #0FF4");
+        let g5 = make_guard("0x000D0FF5", "Whiterun Guard #0FF5");
+        let g6 = make_guard("0x000D0FF6", "Whiterun Guard #0FF6");
+
+        let p4 = crate::personas::resolve_npc_persona(&g4);
+        let p5 = crate::personas::resolve_npc_persona(&g5);
+        let p6 = crate::personas::resolve_npc_persona(&g6);
+        assert_eq!(p4.card.canonical_key, "archetype_hold_guard");
+        assert_eq!(p5.card.canonical_key, "archetype_hold_guard");
+        assert_eq!(p6.card.canonical_key, "archetype_hold_guard");
+        // Deterministic FormID hashing yields at least 2 distinct micro-archetypes across #0FF4/#0FF5/#0FF6
+        let distinct_roles: std::collections::HashSet<&str> = [
+            p4.card.role_title,
+            p5.card.role_title,
+            p6.card.role_title,
+        ]
+        .into_iter()
+        .collect();
+        assert!(
+            distinct_roles.len() >= 2,
+            "expected distinct guard micro-archetypes, got {:?}",
+            distinct_roles
+        );
+
+        let knowledge = SubgraphView {
+            commit_id: "c_m61".into(),
+            viewed_as_npc: Some(g5.id.clone()),
+            npc_profile: Some(g5.clone()),
+            nodes: vec![],
+            edges: vec![],
+            grants: vec![],
+            reputation: None,
+        };
+        let scene = SceneContext {
+            location_id: "whiterun".into(),
+            weather: None,
+            game_time_hours: 12.0,
+            player_activity: None,
+            npc_activity: None,
+            nearby_npcs: vec![],
+            nearby_items: vec![],
+        };
+        let rendered_ru = engine.compose_with_protagonist_and_lang(
+            &g5,
+            &knowledge,
+            &scene,
+            "Отвечай коротко и по делу.",
+            None,
+            Some("Джеймс"),
+            Some("ru"),
+        );
+        assert!(rendered_ru.full_text.contains("Ты — Стражник Вайтрана"));
+        assert!(rendered_ru.full_text.contains("ПРАВИЛА ЖИВОЙ РЕЧИ И ПОГРУЖЕНИЯ"));
+        assert!(rendered_ru.full_text.contains("АНТИ-ЭХО В ОТВЕТЕ"));
+        assert!(rendered_ru.full_text.contains("НОВОМУ человеку"));
+        assert!(rendered_ru.full_text.contains("Карточка персонажа"));
+        assert!(
+            !rendered_ru.full_text.contains("IMMERSION & HUMAN SPEECH RULES"),
+            "RU prompt must not mix in English immersion boilerplate"
+        );
+        assert!(
+            !rendered_ru.full_text.contains("#0FF5"),
+            "RU prompt must not leak debug FormID suffix"
         );
     }
 }

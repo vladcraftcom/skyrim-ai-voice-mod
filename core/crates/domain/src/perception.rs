@@ -74,6 +74,10 @@ pub struct NpcLiveAwareness {
     #[serde(default)]
     pub detection_level: i32,
     pub distance_to_player_meters: f32,
+    /// Optional 3D world coordinates of this NPC in meters (`[x, y, z]`, Skyrim units / 70.0),
+    /// enabling exact O(1) caller-relative NPC-to-NPC distances without pairwise matrices (M63-1, journal#1122).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_pos_meters: Option<[f32; 3]>,
     #[serde(default)]
     pub player_is_sneaking: bool,
     #[serde(default)]
@@ -131,6 +135,30 @@ impl NpcLiveAwareness {
             || self.heard_signals.len() != prev.heard_signals.len()
             || self.nearby_items.len() != prev.nearby_items.len()
             || (self.distance_to_player_meters - prev.distance_to_player_meters).abs() >= 5.0
+            || match (self.world_pos_meters, prev.world_pos_meters) {
+                (Some(a), Some(b)) => {
+                    let dx = a[0] - b[0];
+                    let dy = a[1] - b[1];
+                    let dz = a[2] - b[2];
+                    (dx * dx + dy * dy + dz * dz).sqrt() >= 3.0
+                }
+                (Some(_), None) | (None, Some(_)) => true,
+                (None, None) => false,
+            }
+    }
+
+    /// Computes exact 3D Euclidean distance in meters from `self` (the calling NPC) to `other`.
+    /// Falls back to `other.distance_to_player_meters` when either observation lacks `world_pos_meters`.
+    pub fn distance_to_actor_meters(&self, other: &Self) -> f32 {
+        match (self.world_pos_meters, other.world_pos_meters) {
+            (Some(a), Some(b)) => {
+                let dx = a[0] - b[0];
+                let dy = a[1] - b[1];
+                let dz = a[2] - b[2];
+                (dx * dx + dy * dy + dz * dz).sqrt()
+            }
+            _ => other.distance_to_player_meters,
+        }
     }
 }
 
@@ -240,11 +268,63 @@ impl LivePerceptionStore {
         out
     }
 
+    /// Lists all fresh NPC awareness records excluding `caller_npc_id`, paired with the exact
+    /// 3D Euclidean distance in meters from `caller_npc_id` (falling back to
+    /// `other.distance_to_player_meters` if either observation lacks `world_pos_meters`),
+    /// sorted nearest-first (M63-1, journal#1122).
+    pub fn list_fresh_relative_to(&self, caller_npc_id: &str) -> Vec<(NpcLiveAwareness, f32)> {
+        let now = Self::now_wall_ms();
+        let Ok(map) = self.entries.read() else {
+            return Vec::new();
+        };
+        let fresh: Vec<&NpcLiveAwareness> = map
+            .values()
+            .filter(|obs| now.saturating_sub(obs.updated_wall_ms) <= self.ttl_ms)
+            .collect();
+        let caller = fresh
+            .iter()
+            .copied()
+            .find(|obs| obs.npc_id.eq_ignore_ascii_case(caller_npc_id));
+        let mut out: Vec<(NpcLiveAwareness, f32)> = fresh
+            .into_iter()
+            .filter(|obs| !obs.npc_id.eq_ignore_ascii_case(caller_npc_id))
+            .map(|obs| {
+                let dist = caller
+                    .map(|c| c.distance_to_actor_meters(obs))
+                    .unwrap_or(obs.distance_to_player_meters);
+                (obs.clone(), dist)
+            })
+            .collect();
+        out.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        out
+    }
+
     /// Removes a specific NPC (e.g., on `ActorDeath`).
     pub fn remove_npc(&self, npc_id: &EntityId) {
         if let Ok(mut map) = self.entries.write() {
             map.remove(npc_id);
         }
+    }
+
+    /// Immediately evicts a picked-up or removed ground item RefID from all cached NPC observations
+    /// so back-to-back `pickup_item -> scan_nearby_items` steps never see stale pre-pickup items
+    /// before the next 1500ms SKSE PerceptionPoller refresh.
+    pub fn remove_ground_item(&self, item_ref_id: &str) -> usize {
+        let trimmed = item_ref_id.trim();
+        if trimmed.is_empty() {
+            return 0;
+        }
+        let Ok(mut map) = self.entries.write() else {
+            return 0;
+        };
+        let mut removed = 0usize;
+        for obs in map.values_mut() {
+            let before = obs.nearby_items.len();
+            obs.nearby_items
+                .retain(|item| !item.ref_id.eq_ignore_ascii_case(trimmed));
+            removed += before.saturating_sub(obs.nearby_items.len());
+        }
+        removed
     }
 
     /// Evicts all live observations whose `location_id` does not match `active_location_id` (M14-1).

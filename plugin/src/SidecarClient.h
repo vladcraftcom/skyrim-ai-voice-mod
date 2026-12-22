@@ -29,6 +29,15 @@ public:
     void SendBookOpened(const std::string& formId, const std::string& title, bool isCustomCourierNote, double gameTimeHours);
     void SendPerceptionSnapshotJson(const std::string& locationId, bool isInterior, double gameTimeHours, const std::string& observationsJsonArray);
     void SendCommandAck(const std::string& requestId, const std::string& command, bool success, const std::string& detail, const std::string& dataJson = "{}");
+    /// M60-2 (journal#1068, #1071): Pushes a native SKSE watched-actor callback (`GameEvent::WatchedActorCallback`).
+    void SendWatchedActorCallback(
+        const std::string& planId,
+        const std::string& actorId,
+        const std::string& eventKind,
+        const std::string& detail,
+        float distanceMeters,
+        const std::string& dataJson,
+        double gameTimeHours);
     void SendPlayerConsentResult(const std::string& requestId, const std::string& npcId, bool accepted, const std::string& itemFormId, int amount);
     void SendSetLlmModel(const std::string& model);
     void SendRequestAiCostMenu();

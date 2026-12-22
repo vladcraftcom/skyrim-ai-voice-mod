@@ -11,11 +11,64 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-/// Default maximum nodes permitted in a single agent-generated action pipeline.
-pub const DEFAULT_MAX_ACTION_GRAPH_NODES: usize = 5;
+/// Default maximum nodes permitted in a single agent-generated action pipeline (high safety fuse).
+pub const DEFAULT_MAX_ACTION_GRAPH_NODES: usize = 64;
 
-/// Default maximum cascade depth (NPC-A -> NPC-B -> NPC-C) to prevent infinite world-wide avalanches.
-pub const DEFAULT_MAX_CASCADE_DEPTH: u8 = 2;
+/// Default maximum cascade depth (high safety fuse; anti-ping-pong prevents infinite loops).
+pub const DEFAULT_MAX_CASCADE_DEPTH: u8 = 30;
+
+/// Entity type for typed multi-agent Action Graph handoff (`journal#1048`).
+/// Currently `Npc` is the primary executable handoff target; extensible to `Item`, `Quest`, `Location`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffEntityType {
+    Npc,
+    Item,
+    Quest,
+    Location,
+}
+
+impl HandoffEntityType {
+    pub fn from_str_strict(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "npc" => Some(Self::Npc),
+            "item" => Some(Self::Item),
+            "quest" => Some(Self::Quest),
+            "location" => Some(Self::Location),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Npc => "npc",
+            Self::Item => "item",
+            Self::Quest => "quest",
+            Self::Location => "location",
+        }
+    }
+}
+
+/// Mandatory typed handoff target identifying which entity owns the next segment
+/// of a shared multi-agent Action Graph (`journal#1048`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffTarget {
+    pub entity_type: HandoffEntityType,
+    pub entity_id: String,
+}
+
+/// Compact summary of one previously executed segment in a multi-agent shared Action Graph,
+/// automatically propagated to the next responsible agent's prompt context (`journal#1048`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PriorGraphSegment {
+    pub plan_id: String,
+    pub actor_id: EntityId,
+    pub actor_name: String,
+    pub trigger_summary: String,
+    pub executed_steps: Vec<String>,
+    #[serde(default)]
+    pub spoken_summary: Option<String>,
+}
 
 /// Game-agnostic movement urgency / pace for physical NPC locomotion primitives.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -78,7 +131,81 @@ impl DialogueOutcomeTag {
     }
 }
 
+/// Direction for item or currency transfer nodes (`give` / `take` / `request`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferDirection {
+    #[default]
+    Give,
+    Take,
+    Request,
+}
+
+/// Composable logical predicate evaluated by `ActionKind::BranchCondition` against
+/// the pipeline's blackboard variables and most recent dialogue outcome (M59-1, journal#1034).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ConditionExpr {
+    /// True when `key` (with or without leading `$`) exists in the pipeline blackboard and is non-empty.
+    VarExists { key: String },
+    /// True when `key` equals `value` (case-insensitive trim comparison).
+    VarEquals { key: String, value: String },
+    /// True when `key`'s value contains `substring` (case-insensitive).
+    VarContains { key: String, substring: String },
+    /// True when the most recent `TalkToNpc` outcome matches `outcome`.
+    OutcomeIs { outcome: DialogueOutcomeTag },
+    /// Logical conjunction (all child conditions must hold).
+    And { conditions: Vec<ConditionExpr> },
+    /// Logical disjunction (at least one child condition must hold).
+    Or { conditions: Vec<ConditionExpr> },
+    /// Logical negation.
+    Not { condition: Box<ConditionExpr> },
+}
+
+impl ConditionExpr {
+    fn lookup_var<'a>(vars: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
+        let trimmed = key.trim();
+        let with_dollar = if trimmed.starts_with('$') {
+            trimmed.to_string()
+        } else {
+            format!("${trimmed}")
+        };
+        let without_dollar = trimmed.trim_start_matches('$');
+        vars.get(&with_dollar)
+            .or_else(|| vars.get(without_dollar))
+            .map(String::as_str)
+    }
+
+    /// Evaluates this logical expression against `vars` (pipeline blackboard) and `last_outcome`.
+    pub fn evaluate(
+        &self,
+        vars: &HashMap<String, String>,
+        last_outcome: Option<DialogueOutcomeTag>,
+    ) -> bool {
+        match self {
+            Self::VarExists { key } => Self::lookup_var(vars, key)
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false),
+            Self::VarEquals { key, value } => Self::lookup_var(vars, key)
+                .map(|v| v.trim().eq_ignore_ascii_case(value.trim()))
+                .unwrap_or(false),
+            Self::VarContains { key, substring } => Self::lookup_var(vars, key)
+                .map(|v| {
+                    v.to_lowercase()
+                        .contains(&substring.trim().to_lowercase())
+                })
+                .unwrap_or(false),
+            Self::OutcomeIs { outcome } => last_outcome == Some(*outcome),
+            Self::And { conditions } => conditions.iter().all(|c| c.evaluate(vars, last_outcome)),
+            Self::Or { conditions } => conditions.iter().any(|c| c.evaluate(vars, last_outcome)),
+            Self::Not { condition } => !condition.evaluate(vars, last_outcome),
+        }
+    }
+}
+
 /// Atomic, game-agnostic behavioral primitives that any game adapter can map to its native engine.
+/// Every physical/dialogue node uses built-in sequential completion semantics by default
+/// (blocks until physical arrival, full multi-turn conversation, or action ack completes).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ActionKind {
@@ -115,7 +242,9 @@ pub enum ActionKind {
     /// Report an incident or offender to a nearby authority figure (guard, commander, leader).
     ReportToAuthority {
         authority: String,
+        #[serde(default)]
         offender: String,
+        #[serde(default)]
         summary: String,
     },
     /// Retreat along navmesh away from a threat actor.
@@ -130,6 +259,14 @@ pub enum ActionKind {
     AttackTarget { target: String },
     /// Speak a short ambient line aloud in 3D space.
     SpeakAmbient { line: String },
+    /// Scan nearby loose ground/surface items (optional keyword filter) and bind
+    /// `$found_item_ref_id`, `$found_item_name`, and `$found_item_count` into the blackboard.
+    ScanNearbyItems {
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default = "default_scan_radius")]
+        radius_m: f32,
+    },
     /// Physically walk or run along navmesh to a loose ground/surface object (`item_ref_id`).
     ApproachObject {
         item_ref_id: String,
@@ -147,11 +284,47 @@ pub enum ActionKind {
         #[serde(default)]
         item_name: String,
     },
+    /// Drop an item from the actor's inventory onto the ground.
+    DropItem {
+        item_name: String,
+        #[serde(default = "default_item_count")]
+        count: u32,
+    },
+    /// Give or take an item with another actor (`player` or NPC).
+    TransferItem {
+        target: String,
+        item_name: String,
+        #[serde(default = "default_item_count")]
+        count: u32,
+        #[serde(default)]
+        direction: TransferDirection,
+    },
+    /// Give or request currency with another actor (`player` or NPC).
+    TransferCurrency {
+        target: String,
+        amount: u32,
+        #[serde(default)]
+        direction: TransferDirection,
+    },
+    /// Deterministic logical branching node evaluated against pipeline blackboard & `last_outcome`.
+    BranchCondition {
+        expr: ConditionExpr,
+        on_true: String,
+        on_false: String,
+    },
     /// Pause execution briefly (or defer if waiting for another event).
     WaitSeconds {
         #[serde(default = "default_wait_seconds")]
         seconds: u32,
     },
+}
+
+fn default_scan_radius() -> f32 {
+    15.0
+}
+
+fn default_item_count() -> u32 {
+    1
 }
 
 fn default_stop_distance() -> f32 {
@@ -163,7 +336,7 @@ fn default_flee_pace() -> MovementPace {
 }
 
 fn default_max_dialogue_turns() -> u8 {
-    3
+    2
 }
 
 fn default_tone() -> String {
@@ -194,16 +367,149 @@ pub struct ActionNode {
     pub outcome_branches: HashMap<DialogueOutcomeTag, String>,
 }
 
+/// Hard upper bound on serialized `ActionGraphPlan::metadata` JSON bytes (M62-1, journal#1116, #1119).
+pub const MAX_ACTION_GRAPH_METADATA_BYTES: usize = 4096;
+
 /// Complete declarative action pipeline composed by an NPC agent on the fly.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActionGraphPlan {
     pub plan_id: String,
+    /// Shared root pipeline ID linking all decentralized multi-agent handoff segments (`journal#1048`).
+    #[serde(default)]
+    pub root_plan_id: Option<String>,
     pub actor_id: EntityId,
     pub trigger_summary: String,
     #[serde(default)]
     pub cascade_depth: u8,
+    /// Typed next responsible entity for decentralized multi-agent graph continuation (`journal#1048`).
+    #[serde(default)]
+    pub next_responsible: Option<HandoffTarget>,
+    /// True when the agent explicitly marks the multi-agent chain as complete (no further handoff).
+    #[serde(default)]
+    pub chain_complete: bool,
+    /// Ordered summaries of all previous segments in this shared Action Graph (`journal#1048`).
+    #[serde(default)]
+    pub prior_graph_history: Vec<PriorGraphSegment>,
+    /// Free-form graph-scoped JSON metadata buffer (object, array of objects, or nested JSON)
+    /// readable and writable by initiating and downstream NPCs across handoffs (`journal#1114`, `#1119`).
+    #[serde(default)]
+    pub metadata: serde_json::Value,
     pub entry_node_id: String,
     pub nodes: Vec<ActionNode>,
+}
+
+/// Sanitizes an optional free-form JSON `metadata` payload and enforces `MAX_ACTION_GRAPH_METADATA_BYTES`
+/// gracefully (preserving as many object keys or array elements as fit within budget).
+pub fn sanitize_action_graph_metadata(raw: Option<&serde_json::Value>) -> serde_json::Value {
+    let Some(val) = raw else {
+        return serde_json::Value::Null;
+    };
+    if val.is_null() {
+        return serde_json::Value::Null;
+    }
+    if serde_json::to_string(val)
+        .map(|s| s.len() <= MAX_ACTION_GRAPH_METADATA_BYTES)
+        .unwrap_or(false)
+    {
+        return val.clone();
+    }
+    match val {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                out.insert(k.clone(), v.clone());
+                let cur_len = serde_json::to_string(&out).map(|s| s.len()).unwrap_or(usize::MAX);
+                if cur_len > MAX_ACTION_GRAPH_METADATA_BYTES {
+                    out.remove(k);
+                    break;
+                }
+            }
+            if out.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::Object(out)
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            let mut out = Vec::new();
+            for item in arr {
+                out.push(item.clone());
+                let cur_len = serde_json::to_string(&out).map(|s| s.len()).unwrap_or(usize::MAX);
+                if cur_len > MAX_ACTION_GRAPH_METADATA_BYTES {
+                    out.pop();
+                    break;
+                }
+            }
+            if out.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::Array(out)
+            }
+        }
+        serde_json::Value::String(s) => {
+            let truncated: String = s.chars().take(MAX_ACTION_GRAPH_METADATA_BYTES / 2).collect();
+            serde_json::Value::String(truncated)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Merges parent Action Graph `metadata` with child Action Graph `metadata` along a `next_responsible`
+/// handoff edge (M62-1, journal#1116, #1119):
+/// - `Null` on either side preserves the other side intact.
+/// - `Object + Object`: shallow key merge (child extends/overrides parent; explicit `null` value deletes a key).
+/// - `Array + Array`: appends unique elements from child.
+/// - Mixed `Object`/`Array`: preserves both under a unified object so neither NPC's context is lost.
+pub fn merge_action_graph_metadata(
+    parent: &serde_json::Value,
+    child: &serde_json::Value,
+) -> serde_json::Value {
+    if parent.is_null() {
+        return sanitize_action_graph_metadata(Some(child));
+    }
+    if child.is_null() {
+        return sanitize_action_graph_metadata(Some(parent));
+    }
+    let merged = match (parent, child) {
+        (serde_json::Value::Object(p), serde_json::Value::Object(c)) => {
+            let mut out = p.clone();
+            for (k, v) in c {
+                if v.is_null() {
+                    out.remove(k);
+                } else {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            serde_json::Value::Object(out)
+        }
+        (serde_json::Value::Array(p), serde_json::Value::Array(c)) => {
+            let mut out = p.clone();
+            for item in c {
+                if !out.contains(item) {
+                    out.push(item.clone());
+                }
+            }
+            serde_json::Value::Array(out)
+        }
+        (serde_json::Value::Object(p), serde_json::Value::Array(c)) => {
+            let mut out = p.clone();
+            let key = if out.contains_key("items") {
+                "added_items"
+            } else {
+                "items"
+            };
+            out.insert(key.to_string(), serde_json::Value::Array(c.clone()));
+            serde_json::Value::Object(out)
+        }
+        (serde_json::Value::Array(p), serde_json::Value::Object(c)) => {
+            let mut out = c.clone();
+            out.entry("prior_items".to_string())
+                .or_insert_with(|| serde_json::Value::Array(p.clone()));
+            serde_json::Value::Object(out)
+        }
+        (_, c) => c.clone(),
+    };
+    sanitize_action_graph_metadata(Some(&merged))
 }
 
 /// Guardrail limits protecting the world from infinite cascades, loops, or oversized graphs.
@@ -227,6 +533,12 @@ impl Default for ActionGraphGuardrails {
 pub enum ActionGraphValidationError {
     #[error("action graph has no nodes")]
     EmptyPlan,
+    #[error("step #{index} ('{kind}') is invalid: {detail}")]
+    InvalidStep {
+        index: usize,
+        kind: String,
+        detail: String,
+    },
     #[error("action graph exceeds max_nodes ({actual} > {limit})")]
     TooManyNodes { actual: usize, limit: usize },
     #[error("action graph exceeds max_cascade_depth ({actual} > {limit})")]
@@ -336,6 +648,17 @@ impl ActionNode {
                 out.push(target.as_str());
             }
         }
+        if let ActionKind::BranchCondition {
+            on_true, on_false, ..
+        } = &self.action
+        {
+            if !on_true.trim().is_empty() && seen.insert(on_true.as_str()) {
+                out.push(on_true.as_str());
+            }
+            if !on_false.trim().is_empty() && seen.insert(on_false.as_str()) {
+                out.push(on_false.as_str());
+            }
+        }
         out
     }
 }
@@ -350,11 +673,17 @@ pub fn lower_social_verification_to_plan(
     let mut talk_branches = HashMap::new();
     talk_branches.insert(DialogueOutcomeTag::Denied, "confront_player".to_string());
 
+    let plan_id = format!("plan_verify_{}", &Uuid::new_v4().simple().to_string()[..10]);
     ActionGraphPlan {
-        plan_id: format!("plan_verify_{}", &Uuid::new_v4().simple().to_string()[..10]),
+        root_plan_id: Some(plan_id.clone()),
+        plan_id,
         actor_id: actor_id.to_string(),
         trigger_summary: req.claim_summary.clone(),
         cascade_depth,
+        next_responsible: None,
+        chain_complete: true,
+        prior_graph_history: Vec::new(),
+        metadata: serde_json::Value::Null,
         entry_node_id: "approach_target".to_string(),
         nodes: vec![
             ActionNode {
@@ -436,6 +765,15 @@ pub fn parse_action_graph_plan(
 
         let mut action_val = item.get("action").unwrap_or(item).clone();
         if let Some(obj) = action_val.as_object_mut() {
+            // Skip read-only / meta-marker step kinds if an LLM accidentally places them inside `steps`
+            if obj.get("kind").and_then(|v| v.as_str()).is_some_and(|k| {
+                matches!(
+                    k.trim().to_ascii_lowercase().as_str(),
+                    "scan_nearby_actors" | "chain_complete" | "done" | "end" | "finish" | "handoff"
+                )
+            }) {
+                continue;
+            }
             let raw_kind = obj
                 .get("kind")
                 .and_then(|v| v.as_str())
@@ -491,6 +829,56 @@ pub fn parse_action_graph_plan(
                     );
                     "talk_to_npc".to_string()
                 }
+                "scan_items" | "scan_nearby" | "find_items" => {
+                    obj.insert(
+                        "kind".to_string(),
+                        serde_json::Value::String("scan_nearby_items".to_string()),
+                    );
+                    "scan_nearby_items".to_string()
+                }
+                "give_item" => {
+                    obj.insert(
+                        "kind".to_string(),
+                        serde_json::Value::String("transfer_item".to_string()),
+                    );
+                    obj.entry("direction".to_string())
+                        .or_insert_with(|| serde_json::Value::String("give".to_string()));
+                    "transfer_item".to_string()
+                }
+                "take_item" => {
+                    obj.insert(
+                        "kind".to_string(),
+                        serde_json::Value::String("transfer_item".to_string()),
+                    );
+                    obj.entry("direction".to_string())
+                        .or_insert_with(|| serde_json::Value::String("take".to_string()));
+                    "transfer_item".to_string()
+                }
+                "give_currency" | "pay_gold" | "give_gold" => {
+                    obj.insert(
+                        "kind".to_string(),
+                        serde_json::Value::String("transfer_currency".to_string()),
+                    );
+                    obj.entry("direction".to_string())
+                        .or_insert_with(|| serde_json::Value::String("give".to_string()));
+                    "transfer_currency".to_string()
+                }
+                "request_currency" | "request_gold" => {
+                    obj.insert(
+                        "kind".to_string(),
+                        serde_json::Value::String("transfer_currency".to_string()),
+                    );
+                    obj.entry("direction".to_string())
+                        .or_insert_with(|| serde_json::Value::String("request".to_string()));
+                    "transfer_currency".to_string()
+                }
+                "condition" | "if" | "branch" => {
+                    obj.insert(
+                        "kind".to_string(),
+                        serde_json::Value::String("branch_condition".to_string()),
+                    );
+                    "branch_condition".to_string()
+                }
                 _ => raw_kind,
             };
             let kind_str = normalized_kind;
@@ -502,6 +890,8 @@ pub fn parse_action_graph_plan(
                     | "call_actor_over"
                     | "flee_from"
                     | "attack_target"
+                    | "transfer_item"
+                    | "transfer_currency"
             );
             let missing_target = obj
                 .get("target")
@@ -567,6 +957,46 @@ pub fn parse_action_graph_plan(
                     );
                 }
             }
+            if kind_str == "speak_ambient" {
+                let missing_line = obj
+                    .get("line")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .is_none_or(|s| s.is_empty());
+                if missing_line {
+                    let fallback = ["summary", "text", "message"]
+                        .iter()
+                        .find_map(|k| {
+                            obj.get(*k)
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                        })
+                        .unwrap_or_else(|| trigger_summary.clone());
+                    obj.insert("line".to_string(), serde_json::Value::String(fallback));
+                }
+            }
+            if kind_str == "report_to_authority" {
+                let missing_auth = obj
+                    .get("authority")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .is_none_or(|s| s.is_empty());
+                if missing_auth
+                    && let Some(a) = ["target", "target_npc", "npc", "recipient"]
+                        .iter()
+                        .find_map(|k| {
+                            obj.get(*k)
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                        })
+                {
+                    obj.insert("authority".to_string(), serde_json::Value::String(a));
+                }
+            }
             if kind_str == "confront_player" {
                 let missing_topic = obj
                     .get("topic")
@@ -588,8 +1018,23 @@ pub fn parse_action_graph_plan(
                 }
             }
         }
-        let action: ActionKind = serde_json::from_value(action_val)
-            .map_err(|_| ActionGraphValidationError::EmptyPlan)?;
+        let step_kind_for_err = action_val
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let action: ActionKind = serde_json::from_value(action_val).map_err(|err| {
+            let hint = if step_kind_for_err == "branch_condition" {
+                " (branch_condition requires `expr` like {\"op\":\"var_exists\",\"key\":\"found_item_ref_id\"} plus explicit `on_true` and `on_false` node IDs; for a simple sequential plan, omit `branch_condition`)"
+            } else {
+                ""
+            };
+            ActionGraphValidationError::InvalidStep {
+                index: idx + 1,
+                kind: step_kind_for_err,
+                detail: format!("{err}{hint}"),
+            }
+        })?;
 
         let on_ok = item
             .get("on_ok")
@@ -625,16 +1070,167 @@ pub fn parse_action_graph_plan(
         });
     }
 
-    // Auto-chain sequential steps when an agent omits explicit `on_ok` & `outcome_branches`
-    let has_any_explicit_edge = nodes
-        .iter()
-        .any(|n| n.on_ok.is_some() || n.on_fail.is_some() || !n.outcome_branches.is_empty());
-    if !has_any_explicit_edge && nodes.len() > 1 {
-        for i in 0..(nodes.len() - 1) {
-            let next_id = nodes[i + 1].id.clone();
-            nodes[i].on_ok = Some(next_id);
+    // Auto-chain sequential fallthrough for non-branch nodes when the agent omitted explicit
+    // `on_ok` / `outcome_branches` on sequential steps.
+    // - If NO non-branch node has explicit edges, chain every sequential step `i -> i + 1`.
+    // - Even if SOME non-branch node has an explicit `on_ok` (e.g. `step_3 -> pickup_trash`),
+    //   still chain `nodes[i] -> nodes[i + 1]` whenever `nodes[i + 1]` has zero incoming explicit
+    //   edges (so orphaned sequential steps never silently terminate the graph after step 1,
+    //   while explicit `if/else` branch entry targets remain isolated).
+    let has_explicit_non_branch_edges = nodes.iter().any(|n| {
+        !matches!(n.action, ActionKind::BranchCondition { .. })
+            && (n.on_ok.is_some() || !n.outcome_branches.is_empty())
+    });
+    let mut referenced_targets: HashSet<String> = HashSet::new();
+    for n in &nodes {
+        if let Some(ref t) = n.on_ok {
+            referenced_targets.insert(t.clone());
+        }
+        if let Some(ref t) = n.on_fail {
+            referenced_targets.insert(t.clone());
+        }
+        for t in n.outcome_branches.values() {
+            referenced_targets.insert(t.clone());
+        }
+        if let ActionKind::BranchCondition {
+            on_true, on_false, ..
+        } = &n.action
+        {
+            if !on_true.trim().is_empty() {
+                referenced_targets.insert(on_true.clone());
+            }
+            if !on_false.trim().is_empty() {
+                referenced_targets.insert(on_false.clone());
+            }
         }
     }
+    if nodes.len() > 1 {
+        for i in 0..(nodes.len() - 1) {
+            if !matches!(nodes[i].action, ActionKind::BranchCondition { .. })
+                && nodes[i].on_ok.is_none()
+                && nodes[i].outcome_branches.is_empty()
+                && (!has_explicit_non_branch_edges || !referenced_targets.contains(&nodes[i + 1].id))
+            {
+                let next_id = nodes[i + 1].id.clone();
+                nodes[i].on_ok = Some(next_id);
+            }
+        }
+    }
+
+    // Sanitize accidental LLM back-edges or dangling terminal labels (e.g. `"done"` or
+    // `branch_condition.on_true` pointing backward to an earlier step) so valid DAG plans
+    // are not rejected as cycles. Explicit `ActionGraphGuardrails::validate_plan` still
+    // enforces strict acyclicity on any hand-constructed `ActionGraphPlan`.
+    let id_to_idx: HashMap<String, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.clone(), i))
+        .collect();
+    let is_forward_edge = |target: &str, cur_idx: usize| -> bool {
+        id_to_idx
+            .get(target)
+            .is_some_and(|&target_idx| target_idx > cur_idx)
+    };
+    for (i, node) in nodes.iter_mut().enumerate() {
+        if let Some(ref t) = node.on_ok
+            && !is_forward_edge(t, i)
+        {
+            node.on_ok = None;
+        }
+        if let Some(ref t) = node.on_fail
+            && !is_forward_edge(t, i)
+        {
+            node.on_fail = None;
+        }
+        node.outcome_branches
+            .retain(|_, target| is_forward_edge(target, i));
+        if let ActionKind::BranchCondition {
+            on_true, on_false, ..
+        } = &mut node.action
+        {
+            if !on_true.trim().is_empty() && !is_forward_edge(on_true, i) {
+                on_true.clear();
+            }
+            if !on_false.trim().is_empty() && !is_forward_edge(on_false, i) {
+                on_false.clear();
+            }
+        }
+    }
+
+    // Auto-insert `ApproachObject` immediately before any `PickupItem` that is not already
+    // preceded by `ApproachObject`, AND auto-insert `ApproachActor` immediately before any
+    // `TalkToNpc` that is not already preceded by `ApproachActor` or `CallActorOver`, rewiring
+    // incoming edges so the actor always walks within reach before speaking or picking up.
+    let mut entry_rewrite: HashMap<String, String> = HashMap::new();
+    let mut expanded_nodes: Vec<ActionNode> = Vec::with_capacity(nodes.len() + 4);
+    for node in nodes {
+        let needs_approach_obj = matches!(&node.action, ActionKind::PickupItem { .. })
+            && !expanded_nodes
+                .last()
+                .is_some_and(|prev| matches!(prev.action, ActionKind::ApproachObject { .. }))
+            && expanded_nodes.len() + 1 < DEFAULT_MAX_ACTION_GRAPH_NODES;
+        if needs_approach_obj
+            && let ActionKind::PickupItem {
+                ref item_ref_id,
+                ref item_name,
+            } = node.action
+        {
+            let mut app_id = format!("approach_before_{}", node.id);
+            if seen_ids.contains(&app_id) {
+                app_id = format!("approach_before_{}_{}", node.id, expanded_nodes.len());
+            }
+            seen_ids.insert(app_id.clone());
+            entry_rewrite.insert(node.id.clone(), app_id.clone());
+            expanded_nodes.push(ActionNode {
+                id: app_id,
+                action: ActionKind::ApproachObject {
+                    item_ref_id: item_ref_id.clone(),
+                    item_name: item_name.clone(),
+                    stop_distance_m: default_stop_distance(),
+                    pace: MovementPace::Walk,
+                },
+                on_ok: Some(node.id.clone()),
+                on_fail: node.on_fail.clone(),
+                outcome_branches: HashMap::new(),
+            });
+        }
+        expanded_nodes.push(node);
+    }
+    if !entry_rewrite.is_empty() {
+        for node in &mut expanded_nodes {
+            let is_inserted_approach = entry_rewrite.values().any(|v| v == &node.id);
+            if is_inserted_approach {
+                continue;
+            }
+            if let Some(ref mut t) = node.on_ok
+                && let Some(rewritten) = entry_rewrite.get(t)
+            {
+                *t = rewritten.clone();
+            }
+            if let Some(ref mut t) = node.on_fail
+                && let Some(rewritten) = entry_rewrite.get(t)
+            {
+                *t = rewritten.clone();
+            }
+            for target in node.outcome_branches.values_mut() {
+                if let Some(rewritten) = entry_rewrite.get(target) {
+                    *target = rewritten.clone();
+                }
+            }
+            if let ActionKind::BranchCondition {
+                on_true, on_false, ..
+            } = &mut node.action
+            {
+                if let Some(rewritten) = entry_rewrite.get(on_true.as_str()) {
+                    *on_true = rewritten.clone();
+                }
+                if let Some(rewritten) = entry_rewrite.get(on_false.as_str()) {
+                    *on_false = rewritten.clone();
+                }
+            }
+        }
+    }
+    let mut nodes = expanded_nodes;
 
     // Auto-append a `TalkToNpc` follow-up step when an agent emits a plan that ends with
     // `ApproachActor` toward another NPC (not the player/self) without any `TalkToNpc` step.
@@ -692,17 +1288,437 @@ pub fn parse_action_graph_plan(
         .or_else(|| nodes.first().map(|n| n.id.clone()))
         .ok_or(ActionGraphValidationError::EmptyPlan)?;
 
+    let next_responsible = validate_action_pipeline_handoff_contract(args).ok().flatten();
+    let chain_complete = next_responsible.is_none();
+    let metadata = sanitize_action_graph_metadata(args.get("metadata"));
+
+    let plan_id = format!("plan_{}", &Uuid::new_v4().simple().to_string()[..10]);
     let plan = ActionGraphPlan {
-        plan_id: format!("plan_{}", &Uuid::new_v4().simple().to_string()[..10]),
+        root_plan_id: Some(plan_id.clone()),
+        plan_id,
         actor_id: actor_id.to_string(),
         trigger_summary,
         cascade_depth,
+        next_responsible,
+        chain_complete,
+        prior_graph_history: Vec::new(),
+        metadata,
         entry_node_id,
         nodes,
     };
 
     ActionGraphGuardrails::default().validate_plan(&plan)?;
     Ok(plan)
+}
+
+/// Returns true if `id` is a pure machine/game entity ID (e.g. `0x000D0FF5`, `npc_guard_1`)
+/// rather than a human display name or prose (e.g. `"Whiterun Guard #7057"`, `"Герда"`).
+pub(crate) fn is_pure_game_entity_id(id: &str) -> bool {
+    let s = id.trim();
+    if s.is_empty() || s.contains(char::is_whitespace) || s.contains('#') {
+        return false;
+    }
+    // Accept hex FormIDs (`0x...`) or pure ASCII identifier tokens (`[A-Za-z0-9_:-]+`),
+    // rejecting zero/placeholder FormIDs like `0x00000000` or `0x0`.
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        return !hex.is_empty()
+            && hex.chars().all(|c| c.is_ascii_hexdigit())
+            && !hex.chars().all(|c| c == '0');
+    }
+    s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':'))
+        && (s.contains('_') || s.chars().any(|c| c.is_ascii_digit()))
+}
+
+fn is_valid_step_actor_target(target: &str) -> bool {
+    let s = target.trim();
+    if s.eq_ignore_ascii_case("player") || s.starts_with('$') {
+        return true;
+    }
+    is_pure_game_entity_id(s)
+}
+
+/// Strict PASM communication contract validator for `execute_action_pipeline` (`journal#1048`, `#1053`, `#1054`).
+///
+/// Rules:
+/// 1. Every NPC-targeting step (`approach_actor`, `call_actor_over`, `talk_to_npc`, `transfer_item`,
+///    `transfer_currency`, `attack_target`, `flee_from`) MUST use a pure game `entity_id` (e.g. `"0x000D0FF5"`),
+///    `"player"`, or a blackboard variable (`"$referred_npc"`) — NEVER `"0x00000000"` or a display name.
+/// 2. If `next_responsible` is provided and non-null, it MUST be a JSON object containing BOTH:
+///    - `entity_type`: currently `"npc"`
+///    - `entity_id`: a PURE game entity ID (e.g. `"0x000D0FF5"` — NEVER a display name or `"0x00000000"`).
+/// 3. If `next_responsible` is null or omitted, the behavioral Action Graph terminates automatically
+///    after this agent's segment completes (no `chain_complete` flag is exposed to agents).
+///
+/// Returns `Err(pasm_correction_instruction)` on violation so the orchestrator can return a
+/// PASM self-correction prompt to the LLM agent.
+/// M60-1 (journal#1069, #1070): Detects immediate `A -> B -> A` or repeated `(A -> B)` handoff
+/// ping-pong loops on a shared multi-agent Action Graph (`root_plan_id`).
+///
+/// Allows a legitimate return handoff ONLY when the current segment actually completed a
+/// mutating physical world action (`pickup_item`, `drop_item`, `transfer_item`,
+/// `transfer_currency`, `attack_target`, `flee_from`) before reporting back.
+pub fn is_handoff_ping_pong(
+    prior_history: &[PriorGraphSegment],
+    current_actor_id: &str,
+    executed_nodes: &[ExecutedNodeTrace],
+    proposed_next_actor_id: &str,
+) -> bool {
+    let cur = current_actor_id.trim();
+    let next = proposed_next_actor_id.trim();
+    if cur.is_empty() || next.is_empty() || cur.eq_ignore_ascii_case(next) {
+        return true;
+    }
+
+    let performed_physical_mutation = executed_nodes.iter().any(|n| {
+        n.ok && matches!(
+            n.action_kind.as_str(),
+            "pickup_item"
+                | "drop_item"
+                | "transfer_item"
+                | "transfer_currency"
+                | "attack_target"
+                | "flee_from"
+        )
+    });
+    if performed_physical_mutation {
+        return false;
+    }
+
+    if let Some(prev) = prior_history.last()
+        && prev.actor_id.trim().eq_ignore_ascii_case(next)
+    {
+        return true;
+    }
+
+    for win in prior_history.windows(2) {
+        if win[0].actor_id.trim().eq_ignore_ascii_case(cur)
+            && win[1].actor_id.trim().eq_ignore_ascii_case(next)
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+pub fn validate_action_pipeline_handoff_contract(
+    args: &serde_json::Value,
+) -> Result<Option<HandoffTarget>, String> {
+    let mut interacted_npc_ids: Vec<String> = Vec::new();
+    let mut called_over_targets: Vec<String> = Vec::new();
+    let mut talked_to_targets: Vec<String> = Vec::new();
+
+    if let Some(steps) = args.get("steps").and_then(|v| v.as_array()) {
+        for step in steps {
+            let kind = step
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let needs_actor_target = matches!(
+                kind.as_str(),
+                "approach_actor"
+                    | "call_actor_over"
+                    | "talk_to_npc"
+                    | "transfer_item"
+                    | "transfer_currency"
+                    | "attack_target"
+                    | "flee_from"
+            );
+            if needs_actor_target
+                && let Some(target) = step.get("target").and_then(|v| v.as_str())
+            {
+                if !is_valid_step_actor_target(target) {
+                    return Err(format!(
+                        "CONTRACT VIOLATION [PASM]: Step '{kind}' has invalid `target` '{target}'. NEVER use placeholder IDs like '0x00000000' or display names! Copy the exact hex `entity_id` (e.g. '0x000D0FF5') from `nearby_actors` and retry `execute_action_pipeline`."
+                    ));
+                }
+                let t = target.trim();
+                if is_pure_game_entity_id(t) {
+                    if !interacted_npc_ids.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                        interacted_npc_ids.push(t.to_string());
+                    }
+                    if kind == "call_actor_over" {
+                        called_over_targets.push(t.to_string());
+                    } else if kind == "talk_to_npc" {
+                        talked_to_targets.push(t.to_string());
+                    }
+                }
+            }
+            if kind == "report_to_authority"
+                && let Some(auth) = step.get("authority").and_then(|v| v.as_str())
+            {
+                let a = auth.trim();
+                if is_pure_game_entity_id(a)
+                    && !interacted_npc_ids.iter().any(|x| x.eq_ignore_ascii_case(a))
+                {
+                    interacted_npc_ids.push(a.to_string());
+                }
+            }
+        }
+    }
+
+    // `call_actor_over` only physically summons an NPC — it does NOT speak!
+    // Require a `talk_to_npc` step targeting the summoned NPC so the order/message is actually delivered.
+    for summoned in &called_over_targets {
+        if !talked_to_targets
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(summoned))
+        {
+            return Err(format!(
+                "CONTRACT VIOLATION [PASM]: Step `call_actor_over` for '{summoned}' only walks that NPC over — it does NOT speak to them! Add a `talk_to_npc` step targeting '{summoned}' right after `call_actor_over` (with `topic` and `question`) so you actually deliver your message/order aloud before handing off `next_responsible`. Retry `execute_action_pipeline` now."
+            ));
+        }
+    }
+
+    let Some(nr) = args.get("next_responsible") else {
+        return Err(
+            "CONTRACT VIOLATION [PASM]: Missing required field `next_responsible`. You MUST explicitly set `\"next_responsible\": {\"entity_type\": \"npc\", \"entity_id\": \"<pure hex ID like 0x000D0FF5>\"}` if another NPC must act/relay/verify next, OR `\"next_responsible\": null` if no further NPC needs to act (graph terminates automatically). Retry `execute_action_pipeline` now."
+                .to_string(),
+        );
+    };
+    if !nr.is_null() {
+            let Some(obj) = nr.as_object() else {
+                return Err(
+                    "CONTRACT VIOLATION [PASM]: `next_responsible` MUST be a JSON object with BOTH required fields: {\"entity_type\": \"npc\", \"entity_id\": \"<pure game ID like 0x000D0FF5>\"}, or null/omitted to end the graph automatically. Retry `execute_action_pipeline` following this exact contract."
+                        .to_string(),
+                );
+            };
+            let entity_type_raw = obj
+                .get("entity_type")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let entity_id_raw = obj
+                .get("entity_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let (Some(et_raw), Some(eid)) = (entity_type_raw, entity_id_raw) else {
+                return Err(
+                    "CONTRACT VIOLATION [PASM]: `next_responsible` is missing required field(s). You MUST provide BOTH `entity_type` (\"npc\") AND `entity_id` (pure game ID like \"0x000D0FF5\", NOT a display name). Retry `execute_action_pipeline` following this exact contract."
+                        .to_string(),
+                );
+            };
+            let Some(entity_type) = HandoffEntityType::from_str_strict(et_raw) else {
+                return Err(format!(
+                    "CONTRACT VIOLATION [PASM]: Unsupported `next_responsible.entity_type` '{}'. Currently supported handoff `entity_type` is \"npc\". Retry `execute_action_pipeline` with {{\"entity_type\": \"npc\", \"entity_id\": \"{}\"}}.",
+                    et_raw, eid
+                ));
+            };
+            if entity_type != HandoffEntityType::Npc {
+                return Err(format!(
+                    "CONTRACT VIOLATION [PASM]: `next_responsible.entity_type` '{}' is not yet executable as a handoff target; currently only \"npc\" is supported. Retry `execute_action_pipeline` with {{\"entity_type\": \"npc\", \"entity_id\": \"<pure game ID like 0x000D0FF5>\"}}.",
+                    entity_type.as_str()
+                ));
+            }
+            if !is_pure_game_entity_id(eid) {
+                return Err(format!(
+                    "CONTRACT VIOLATION [PASM]: `next_responsible.entity_id` '{}' looks like a display name, NOT a pure game entity ID! NEVER pass names (like 'Whiterun Guard' or 'Герда'). Copy the exact hex `entity_id` (e.g. \"0x000D0FF5\") from `nearby_actors` returned by `plan_action` and retry `execute_action_pipeline`.",
+                    eid
+                ));
+            }
+            // INV-1 Epistemic Causality Guard (M60, journal#1079):
+            // If this segment physically interacted with NPC(s) in `steps`, `next_responsible` MUST be
+            // one of those interacted NPCs — never an uninvolved bystander 40m away who never heard the order!
+            if !interacted_npc_ids.is_empty()
+                && !interacted_npc_ids
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case(eid))
+            {
+                let expected = interacted_npc_ids.join(", ");
+                return Err(format!(
+                    "CONTRACT VIOLATION [PASM]: Epistemic causality violation (INV-1)! Your `steps` interacted with [{expected}], NOT '{eid}'. You can ONLY hand off `next_responsible` to an NPC you actually interacted with in `steps` (e.g. \"{first}\"), who will then decide their own next segment. Retry `execute_action_pipeline` with `next_responsible.entity_id` set to the exact NPC you interacted with.",
+                    first = interacted_npc_ids[0]
+                ));
+            }
+            return Ok(Some(HandoffTarget {
+                entity_type,
+                entity_id: eid.to_string(),
+            }));
+    }
+
+    Ok(None)
+}
+
+fn is_hex_form_id(id: &str) -> bool {
+    let s = id.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        !hex.is_empty()
+            && hex.chars().all(|c| c.is_ascii_hexdigit())
+            && !hex.chars().all(|c| c == '0')
+    } else {
+        false
+    }
+}
+
+fn is_player_target_alias(id: &str) -> bool {
+    let s = id.trim();
+    s.eq_ignore_ascii_case("player")
+        || s.eq_ignore_ascii_case("protagonist")
+        || s.eq_ignore_ascii_case("игрок")
+}
+
+fn contains_id_ci(list: &[String], id: &str) -> bool {
+    let needle = id.trim();
+    list.iter().any(|k| k.trim().eq_ignore_ascii_case(needle))
+}
+
+fn validate_metadata_ref_ids_recursive(
+    val: &serde_json::Value,
+    known_item_ref_ids: &[String],
+) -> Result<(), String> {
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if (k == "ref_id" || k == "item_ref_id")
+                    && let Some(raw) = v.as_str()
+                {
+                    let rid = raw.trim();
+                    if !rid.is_empty() && !rid.starts_with('$') {
+                        if !is_hex_form_id(rid) {
+                            return Err(format!(
+                                "CONTRACT VIOLATION [PASM]: Invalid placeholder `{k}` '{rid}' inside `metadata`! NEVER invent text slugs like 'throne_hall_cabbage'. Use ONLY real hex `0x...` `ref_id`s copied verbatim from `nearby_items` (or omit `ref_id` if unknown) and retry `execute_action_pipeline`."
+                            ));
+                        }
+                        if !known_item_ref_ids.is_empty() && !contains_id_ci(known_item_ref_ids, rid) {
+                            let sample: Vec<&str> =
+                                known_item_ref_ids.iter().take(8).map(String::as_str).collect();
+                            return Err(format!(
+                                "CONTRACT VIOLATION [PASM]: Non-existent `{k}` '{rid}' inside `metadata` — no such item exists in the current scene! Valid nearby item `ref_id`s include: [{}]. Copy an exact `ref_id` from `nearby_items` and retry `execute_action_pipeline`.",
+                                sample.join(", ")
+                            ));
+                        }
+                    }
+                } else {
+                    validate_metadata_ref_ids_recursive(v, known_item_ref_ids)?;
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                validate_metadata_ref_ids_recursive(item, known_item_ref_ids)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// M64-1 (journal#1136, #1137): Strict PASM existence & format validator for all actor IDs,
+/// item `item_ref_id`s, and recursive `metadata` `ref_id`s referenced by `execute_action_pipeline`.
+///
+/// - Unconditionally rejects non-hex placeholder slugs (e.g. `"throne_hall_cabbage"`, `"0x00000000"`)
+///   in `approach_object`/`pickup_item` `item_ref_id` and in `metadata` `ref_id`/`item_ref_id`.
+/// - When `known_actor_ids` is non-empty (live perception available), rejects any unknown actor ID
+///   in `steps[*].target`, `report_to_authority.authority`, and `next_responsible.entity_id`.
+/// - When `known_item_ref_ids` is non-empty (live perception has items), rejects any unknown item
+///   `ref_id` in `steps[*].item_ref_id` and `metadata`.
+pub fn validate_action_pipeline_known_ids(
+    args: &serde_json::Value,
+    known_actor_ids: &[String],
+    known_item_ref_ids: &[String],
+) -> Result<(), String> {
+    if let Some(steps) = args.get("steps").and_then(|v| v.as_array()) {
+        for step in steps {
+            let kind = step
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+
+            let needs_actor_target = matches!(
+                kind.as_str(),
+                "approach_actor"
+                    | "call_actor_over"
+                    | "talk_to_npc"
+                    | "transfer_item"
+                    | "transfer_currency"
+                    | "attack_target"
+                    | "flee_from"
+            );
+            if needs_actor_target
+                && !known_actor_ids.is_empty()
+                && let Some(target) = step.get("target").and_then(|v| v.as_str())
+            {
+                let t = target.trim();
+                if !t.is_empty()
+                    && !t.starts_with('$')
+                    && !is_player_target_alias(t)
+                    && !contains_id_ci(known_actor_ids, t)
+                {
+                    let sample: Vec<&str> =
+                        known_actor_ids.iter().take(10).map(String::as_str).collect();
+                    return Err(format!(
+                        "CONTRACT VIOLATION [PASM]: Non-existent actor `target` '{t}' in step '{kind}'! No such NPC exists in your current perception. Valid actor IDs: [{}]. Copy an exact `entity_id` from `nearby_actors` and retry `execute_action_pipeline`.",
+                        sample.join(", ")
+                    ));
+                }
+            }
+
+            if kind == "report_to_authority"
+                && !known_actor_ids.is_empty()
+                && let Some(auth) = step.get("authority").and_then(|v| v.as_str())
+            {
+                let a = auth.trim();
+                if is_pure_game_entity_id(a) && !contains_id_ci(known_actor_ids, a) {
+                    let sample: Vec<&str> =
+                        known_actor_ids.iter().take(10).map(String::as_str).collect();
+                    return Err(format!(
+                        "CONTRACT VIOLATION [PASM]: Non-existent `authority` ID '{a}' in step 'report_to_authority'! Valid actor IDs: [{}]. Copy an exact `entity_id` from `nearby_actors` and retry `execute_action_pipeline`.",
+                        sample.join(", ")
+                    ));
+                }
+            }
+
+            if matches!(kind.as_str(), "approach_object" | "pickup_item")
+                && let Some(raw_ref) = step.get("item_ref_id").and_then(|v| v.as_str())
+            {
+                let rid = raw_ref.trim();
+                if !rid.is_empty() && !rid.starts_with('$') {
+                    if !is_hex_form_id(rid) {
+                        return Err(format!(
+                            "CONTRACT VIOLATION [PASM]: Invalid placeholder `item_ref_id` '{rid}' in step '{kind}'! NEVER invent text slugs like 'throne_hall_cabbage'. Copy a real hex `0x...` `ref_id` from `nearby_items`/`metadata` (or use `scan_nearby_items` + `$found_item_ref_id`) and retry `execute_action_pipeline`."
+                        ));
+                    }
+                    if !known_item_ref_ids.is_empty() && !contains_id_ci(known_item_ref_ids, rid) {
+                        let sample: Vec<&str> =
+                            known_item_ref_ids.iter().take(8).map(String::as_str).collect();
+                        return Err(format!(
+                            "CONTRACT VIOLATION [PASM]: Non-existent `item_ref_id` '{rid}' in step '{kind}'! No such ground item exists in your current perception (it may already be picked up or hallucinated). Valid nearby item `ref_id`s include: [{}]. Copy an exact `ref_id` from `nearby_items`/`metadata` (or use `scan_nearby_items` + `$found_item_ref_id`) and retry `execute_action_pipeline`.",
+                            sample.join(", ")
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if !known_actor_ids.is_empty()
+        && let Some(eid) = args
+            .get("next_responsible")
+            .and_then(|v| v.get("entity_id"))
+            .and_then(|v| v.as_str())
+    {
+        let e = eid.trim();
+        if !e.is_empty() && !contains_id_ci(known_actor_ids, e) {
+            let sample: Vec<&str> = known_actor_ids.iter().take(10).map(String::as_str).collect();
+            return Err(format!(
+                "CONTRACT VIOLATION [PASM]: Non-existent `next_responsible.entity_id` '{e}'! No such NPC exists in your current perception. Valid actor IDs: [{}]. Copy an exact `entity_id` from `nearby_actors` and retry `execute_action_pipeline`.",
+                sample.join(", ")
+            ));
+        }
+    }
+
+    if let Some(meta) = args.get("metadata")
+        && !meta.is_null()
+    {
+        validate_metadata_ref_ids_recursive(meta, known_item_ref_ids)?;
+    }
+
+    Ok(())
 }
 
 /// Reasons an active NPC action pipeline can be preempted or aborted mid-execution.
@@ -734,6 +1750,14 @@ pub enum ActionStepResult {
         referred_npc: Option<String>,
         detail: String,
     },
+    /// Extended success result carrying arbitrary key->value outputs to merge into the
+    /// pipeline blackboard (e.g. `$found_item_ref_id`, `$found_item_name`, `$last_reply`).
+    OkWithVars {
+        outcome: Option<DialogueOutcomeTag>,
+        referred_npc: Option<String>,
+        vars: HashMap<String, String>,
+        detail: String,
+    },
     Failed {
         reason: String,
     },
@@ -750,23 +1774,73 @@ pub struct ExecutedNodeTrace {
     pub detail: String,
 }
 
-/// Live or completed execution record of an `ActionGraphPlan` (exposed to dashboard / audit).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Live or completed execution record of an `ActionGraphPlan` (exposed to dashboard / audit / SQLite).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActionPlanExecutionRecord {
     pub plan_id: String,
+    #[serde(default)]
+    pub root_plan_id: Option<String>,
     pub actor_id: EntityId,
     pub trigger_summary: String,
     pub cascade_depth: u8,
+    #[serde(default)]
+    pub next_responsible: Option<HandoffTarget>,
+    #[serde(default)]
+    pub metadata: serde_json::Value,
     pub status: ActionPlanStatus,
     pub active_node_id: Option<String>,
     pub executed_nodes: Vec<ExecutedNodeTrace>,
+    /// Persistent blackboard variables (`$referred_npc`, `$found_item_ref_id`, `$found_item_name`, etc.).
     pub bound_variables: HashMap<String, String>,
+    /// Most recent `TalkToNpc` outcome (used by `ConditionExpr::OutcomeIs`).
+    #[serde(default)]
+    pub last_outcome: Option<DialogueOutcomeTag>,
     pub started_at_ms: u64,
     pub finished_at_ms: Option<u64>,
 }
 
+/// Durable persisted snapshot of a running, paused, completed, or aborted Action Graph pipeline
+/// (M59-2, journal#1033, #1038). Enables cross-restart recovery and live dashboard inspection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersistedActionPipeline {
+    pub plan_id: String,
+    pub actor_id: EntityId,
+    pub location_id: String,
+    pub commit_id: String,
+    pub status_kind: String,
+    pub plan: ActionGraphPlan,
+    pub record: ActionPlanExecutionRecord,
+    pub updated_at_ms: i64,
+}
+
+/// Game-agnostic durable persistence port for NPC Action Graph pipelines (P-1 Hexagonal Port).
+pub trait ActionPipelineStorePort: Send + Sync {
+    fn save_action_pipeline(
+        &self,
+        plan: &ActionGraphPlan,
+        record: &ActionPlanExecutionRecord,
+        location_id: &str,
+        commit_id: &str,
+    ) -> crate::error::DomainResult<()>;
+
+    fn load_action_pipeline(
+        &self,
+        plan_id: &str,
+    ) -> crate::error::DomainResult<Option<PersistedActionPipeline>>;
+
+    fn list_action_pipelines(
+        &self,
+        limit: usize,
+    ) -> crate::error::DomainResult<Vec<PersistedActionPipeline>>;
+
+    fn list_resumable_pipelines(&self) -> crate::error::DomainResult<Vec<PersistedActionPipeline>>;
+
+    fn prune_pipelines_for_commit(&self, active_commit_id: &str)
+    -> crate::error::DomainResult<usize>;
+}
+
 /// Game-agnostic port bridging `ActionGraphRunner` to any game runtime (RPG, immersive sim,
-/// future S.T.A.L.K.E.R. bridge, headless sim, or unit-test mock).
+/// headless sim, or unit-test mock).
 #[async_trait]
 pub trait ActionExecutionPort: Send + Sync {
     async fn check_interrupt(&self, actor_id: &str) -> Option<InterruptReason>;
@@ -777,6 +1851,25 @@ pub trait ActionExecutionPort: Send + Sync {
         action: &ActionKind,
         vars: &HashMap<String, String>,
     ) -> ActionStepResult;
+    /// Optional durable checkpoint hook invoked after every completed/failed node transition.
+    async fn on_step_checkpoint(&self, _record: &ActionPlanExecutionRecord) {}
+    /// Optional observability hook invoked whenever a `BranchCondition` node evaluates.
+    async fn on_branch_evaluated(
+        &self,
+        _plan_id: &str,
+        _node_id: &str,
+        _result: bool,
+        _next_node_id: &str,
+    ) {
+    }
+    /// Optional observability hook invoked whenever a node writes variables to the blackboard.
+    async fn on_blackboard_updated(
+        &self,
+        _plan_id: &str,
+        _node_id: &str,
+        _updated_vars: &HashMap<String, String>,
+    ) {
+    }
 }
 
 /// Deterministic, bounded DAG execution engine for NPC behavioral action pipelines.
@@ -859,6 +1952,10 @@ impl ActionGraphRunner {
                 target: subst(target),
             },
             ActionKind::SpeakAmbient { line } => ActionKind::SpeakAmbient { line: subst(line) },
+            ActionKind::ScanNearbyItems { query, radius_m } => ActionKind::ScanNearbyItems {
+                query: query.as_deref().map(subst),
+                radius_m: *radius_m,
+            },
             ActionKind::ApproachObject {
                 item_ref_id,
                 item_name,
@@ -877,16 +1974,60 @@ impl ActionGraphRunner {
                 item_ref_id: subst(item_ref_id),
                 item_name: subst(item_name),
             },
+            ActionKind::DropItem { item_name, count } => ActionKind::DropItem {
+                item_name: subst(item_name),
+                count: *count,
+            },
+            ActionKind::TransferItem {
+                target,
+                item_name,
+                count,
+                direction,
+            } => ActionKind::TransferItem {
+                target: subst(target),
+                item_name: subst(item_name),
+                count: *count,
+                direction: *direction,
+            },
+            ActionKind::TransferCurrency {
+                target,
+                amount,
+                direction,
+            } => ActionKind::TransferCurrency {
+                target: subst(target),
+                amount: *amount,
+                direction: *direction,
+            },
+            ActionKind::BranchCondition {
+                expr,
+                on_true,
+                on_false,
+            } => ActionKind::BranchCondition {
+                expr: expr.clone(),
+                on_true: on_true.clone(),
+                on_false: on_false.clone(),
+            },
             ActionKind::WaitSeconds { seconds } => ActionKind::WaitSeconds { seconds: *seconds },
         }
     }
 
     /// Validates and executes `plan` step-by-step via `port`, honoring interrupts,
-    /// outcome-driven branching, `$referred_npc` variable binding, and `on_fail` fallbacks.
+    /// outcome-driven & logical branching, blackboard variable binding, and `on_fail` fallbacks.
     pub async fn execute(
         &self,
         plan: &ActionGraphPlan,
         port: &dyn ActionExecutionPort,
+    ) -> Result<ActionPlanExecutionRecord, ActionGraphValidationError> {
+        self.execute_from_checkpoint(plan, port, None).await
+    }
+
+    /// Validates and executes (or resumes from a persisted `ActionPlanExecutionRecord`) `plan`
+    /// step-by-step via `port`, invoking `port.on_step_checkpoint` after every node transition.
+    pub async fn execute_from_checkpoint(
+        &self,
+        plan: &ActionGraphPlan,
+        port: &dyn ActionExecutionPort,
+        checkpoint: Option<ActionPlanExecutionRecord>,
     ) -> Result<ActionPlanExecutionRecord, ActionGraphValidationError> {
         self.guardrails.validate_plan(plan)?;
 
@@ -897,20 +2038,31 @@ impl ActionGraphRunner {
 
         let node_map: HashMap<&str, &ActionNode> =
             plan.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-        let mut record = ActionPlanExecutionRecord {
+        let mut record = checkpoint.unwrap_or_else(|| ActionPlanExecutionRecord {
             plan_id: plan.plan_id.clone(),
+            root_plan_id: plan
+                .root_plan_id
+                .clone()
+                .or_else(|| Some(plan.plan_id.clone())),
             actor_id: plan.actor_id.clone(),
             trigger_summary: plan.trigger_summary.clone(),
             cascade_depth: plan.cascade_depth,
+            next_responsible: plan.next_responsible.clone(),
+            metadata: plan.metadata.clone(),
             status: ActionPlanStatus::Running,
             active_node_id: Some(plan.entry_node_id.clone()),
             executed_nodes: Vec::new(),
             bound_variables: HashMap::new(),
+            last_outcome: None,
             started_at_ms,
             finished_at_ms: None,
-        };
+        });
+        record.status = ActionPlanStatus::Running;
 
-        let mut current_id = Some(plan.entry_node_id.clone());
+        let mut current_id = record
+            .active_node_id
+            .clone()
+            .or_else(|| Some(plan.entry_node_id.clone()));
         let mut steps_guard = 0usize;
 
         while let Some(nid) = current_id {
@@ -921,6 +2073,7 @@ impl ActionGraphRunner {
             if let Some(reason) = port.check_interrupt(&plan.actor_id).await {
                 record.status = ActionPlanStatus::Aborted { reason };
                 record.active_node_id = Some(nid);
+                port.on_step_checkpoint(&record).await;
                 break;
             }
             let Some(node) = node_map.get(nid.as_str()) else {
@@ -930,19 +2083,62 @@ impl ActionGraphRunner {
             let resolved_action = Self::resolve_action_vars(&node.action, &record.bound_variables);
             let kind_label = action_kind_label(&resolved_action).to_string();
 
-            match port
-                .execute_node(&plan.actor_id, &nid, &resolved_action, &record.bound_variables)
-                .await
+            // Logical branching nodes evaluate deterministically inside the runner
+            if let ActionKind::BranchCondition {
+                expr,
+                on_true,
+                on_false,
+            } = &resolved_action
             {
+                let passed = expr.evaluate(&record.bound_variables, record.last_outcome);
+                let next_target = if passed {
+                    on_true.clone()
+                } else {
+                    on_false.clone()
+                };
+                port.on_branch_evaluated(&plan.plan_id, &nid, passed, &next_target)
+                    .await;
+                record.executed_nodes.push(ExecutedNodeTrace {
+                    node_id: nid,
+                    action_kind: kind_label,
+                    ok: true,
+                    outcome: record.last_outcome,
+                    detail: format!("condition={passed} -> {next_target}"),
+                });
+                current_id = if next_target.trim().is_empty() {
+                    None
+                } else {
+                    Some(next_target)
+                };
+                record.active_node_id = current_id.clone();
+                port.on_step_checkpoint(&record).await;
+                continue;
+            }
+
+            let step_result = port
+                .execute_node(&plan.actor_id, &nid, &resolved_action, &record.bound_variables)
+                .await;
+
+            match step_result {
                 ActionStepResult::Ok {
                     outcome,
                     referred_npc,
                     detail,
                 } => {
+                    let mut updated = HashMap::new();
+                    if let Some(tag) = outcome {
+                        record.last_outcome = Some(tag);
+                        updated.insert("$last_outcome".to_string(), format!("{tag:?}").to_lowercase());
+                    }
                     if let Some(ref_name) = referred_npc.filter(|s| !s.trim().is_empty()) {
-                        record
-                            .bound_variables
-                            .insert("$referred_npc".to_string(), ref_name);
+                        updated.insert("$referred_npc".to_string(), ref_name);
+                    }
+                    if !updated.is_empty() {
+                        for (k, v) in &updated {
+                            record.bound_variables.insert(k.clone(), v.clone());
+                        }
+                        port.on_blackboard_updated(&plan.plan_id, &nid, &updated)
+                            .await;
                     }
                     record.executed_nodes.push(ExecutedNodeTrace {
                         node_id: nid,
@@ -954,6 +2150,50 @@ impl ActionGraphRunner {
                     current_id = outcome
                         .and_then(|tag| node.outcome_branches.get(&tag).cloned())
                         .or_else(|| node.on_ok.clone());
+                    record.active_node_id = current_id.clone();
+                    port.on_step_checkpoint(&record).await;
+                }
+                ActionStepResult::OkWithVars {
+                    outcome,
+                    referred_npc,
+                    vars,
+                    detail,
+                } => {
+                    let mut updated = HashMap::new();
+                    if let Some(tag) = outcome {
+                        record.last_outcome = Some(tag);
+                        updated.insert("$last_outcome".to_string(), format!("{tag:?}").to_lowercase());
+                    }
+                    if let Some(ref_name) = referred_npc.filter(|s| !s.trim().is_empty()) {
+                        updated.insert("$referred_npc".to_string(), ref_name);
+                    }
+                    for (k, v) in vars {
+                        let key = if k.starts_with('$') {
+                            k
+                        } else {
+                            format!("${k}")
+                        };
+                        updated.insert(key, v);
+                    }
+                    if !updated.is_empty() {
+                        for (k, v) in &updated {
+                            record.bound_variables.insert(k.clone(), v.clone());
+                        }
+                        port.on_blackboard_updated(&plan.plan_id, &nid, &updated)
+                            .await;
+                    }
+                    record.executed_nodes.push(ExecutedNodeTrace {
+                        node_id: nid,
+                        action_kind: kind_label,
+                        ok: true,
+                        outcome,
+                        detail,
+                    });
+                    current_id = outcome
+                        .and_then(|tag| node.outcome_branches.get(&tag).cloned())
+                        .or_else(|| node.on_ok.clone());
+                    record.active_node_id = current_id.clone();
+                    port.on_step_checkpoint(&record).await;
                 }
                 ActionStepResult::Failed { reason } => {
                     record.executed_nodes.push(ExecutedNodeTrace {
@@ -964,6 +2204,8 @@ impl ActionGraphRunner {
                         detail: reason,
                     });
                     current_id = node.on_fail.clone();
+                    record.active_node_id = current_id.clone();
+                    port.on_step_checkpoint(&record).await;
                 }
                 ActionStepResult::Interrupted(reason) => {
                     record.executed_nodes.push(ExecutedNodeTrace {
@@ -974,6 +2216,7 @@ impl ActionGraphRunner {
                         detail: format!("interrupted: {reason:?}"),
                     });
                     record.status = ActionPlanStatus::Aborted { reason };
+                    port.on_step_checkpoint(&record).await;
                     break;
                 }
             }
@@ -989,6 +2232,7 @@ impl ActionGraphRunner {
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(started_at_ms),
         );
+        port.on_step_checkpoint(&record).await;
         Ok(record)
     }
 }
@@ -1003,8 +2247,13 @@ fn action_kind_label(action: &ActionKind) -> &'static str {
         ActionKind::FleeFrom { .. } => "flee_from",
         ActionKind::AttackTarget { .. } => "attack_target",
         ActionKind::SpeakAmbient { .. } => "speak_ambient",
+        ActionKind::ScanNearbyItems { .. } => "scan_nearby_items",
         ActionKind::ApproachObject { .. } => "approach_object",
         ActionKind::PickupItem { .. } => "pickup_item",
+        ActionKind::DropItem { .. } => "drop_item",
+        ActionKind::TransferItem { .. } => "transfer_item",
+        ActionKind::TransferCurrency { .. } => "transfer_currency",
+        ActionKind::BranchCondition { .. } => "branch_condition",
         ActionKind::WaitSeconds { .. } => "wait_seconds",
     }
 }
@@ -1066,9 +2315,14 @@ mod tests {
         // 2. Reject cycles (A -> B -> A)
         let cyclic = ActionGraphPlan {
             plan_id: "cyc".into(),
+            root_plan_id: None,
             actor_id: "npc_1".into(),
             trigger_summary: "loop".into(),
             cascade_depth: 0,
+            next_responsible: None,
+            chain_complete: true,
+            prior_graph_history: Vec::new(),
+            metadata: serde_json::Value::Null,
             entry_node_id: "a".into(),
             nodes: vec![
                 ActionNode {
@@ -1092,14 +2346,20 @@ mod tests {
             Err(ActionGraphValidationError::CycleDetected(_))
         ));
 
-        // 3. Reject > max_nodes (6 > 5)
+        // 3. Reject > max_nodes (DEFAULT_MAX_ACTION_GRAPH_NODES + 1 > DEFAULT_MAX_ACTION_GRAPH_NODES)
+        let over_limit = DEFAULT_MAX_ACTION_GRAPH_NODES + 1;
         let too_big = ActionGraphPlan {
             plan_id: "big".into(),
+            root_plan_id: None,
             actor_id: "npc_1".into(),
             trigger_summary: "oversized".into(),
             cascade_depth: 0,
+            next_responsible: None,
+            chain_complete: true,
+            prior_graph_history: Vec::new(),
+            metadata: serde_json::Value::Null,
             entry_node_id: "n0".into(),
-            nodes: (0..6)
+            nodes: (0..over_limit)
                 .map(|i| ActionNode {
                     id: format!("n{i}"),
                     action: ActionKind::WaitSeconds { seconds: 1 },
@@ -1112,20 +2372,21 @@ mod tests {
         assert!(matches!(
             guard.validate_plan(&too_big),
             Err(ActionGraphValidationError::TooManyNodes {
-                actual: 6,
-                limit: 5
-            })
+                actual,
+                limit
+            }) if actual == over_limit && limit == DEFAULT_MAX_ACTION_GRAPH_NODES
         ));
 
-        // 4. Reject cascade_depth > max_cascade_depth (3 > 2)
+        // 4. Reject cascade_depth > max_cascade_depth (DEFAULT_MAX_CASCADE_DEPTH + 1)
         let mut deep = plan.clone();
-        deep.cascade_depth = 3;
+        let over_depth = DEFAULT_MAX_CASCADE_DEPTH + 1;
+        deep.cascade_depth = over_depth;
         assert!(matches!(
             guard.validate_plan(&deep),
             Err(ActionGraphValidationError::CascadeDepthExceeded {
-                actual: 3,
-                limit: 2
-            })
+                actual,
+                limit
+            }) if actual == over_depth && limit == DEFAULT_MAX_CASCADE_DEPTH
         ));
 
         // 5. Lowering verify_claim_with_npc -> valid 3-node ActionGraphPlan
@@ -1150,9 +2411,12 @@ mod tests {
         // 6. Strict game-agnostic portability check: zero "skyrim" references in module source/directives
         let directive_lower = crate::behavior_protocols::BEHAVIORAL_PIPELINE_PROTOCOL_DIRECTIVE
             .to_ascii_lowercase();
+        let manual_lower = crate::behavior_protocols::ACTION_GRAPH_PASM_MANUAL.to_ascii_lowercase();
         assert!(!directive_lower.contains("skyrim"));
+        assert!(!manual_lower.contains("skyrim"));
+        assert!(directive_lower.contains("plan_action"));
         assert!(directive_lower.contains("execute_action_pipeline"));
-        assert!(directive_lower.contains("examples"));
+        assert!(manual_lower.contains("next_responsible"));
 
         if let Ok(cb_url) = std::env::var("MULTITOOL_CALLBACK_URL")
             && !cb_url.trim().is_empty()
@@ -1215,8 +2479,24 @@ mod tests {
                 ActionKind::ReportToAuthority { authority, .. } => authority.clone(),
                 ActionKind::FleeFrom { threat, .. } => threat.clone(),
                 ActionKind::SpeakAmbient { line } => line.clone(),
+                ActionKind::ScanNearbyItems { query, .. } => {
+                    format!("scan:{}", query.as_deref().unwrap_or("*"))
+                }
                 ActionKind::ApproachObject { item_ref_id, .. } => format!("obj:{item_ref_id}"),
                 ActionKind::PickupItem { item_ref_id, .. } => format!("pickup:{item_ref_id}"),
+                ActionKind::DropItem { item_name, count } => format!("drop:{count}x{item_name}"),
+                ActionKind::TransferItem {
+                    target,
+                    item_name,
+                    count,
+                    direction,
+                } => format!("xfer_item:{direction:?}:{target}:{count}x{item_name}"),
+                ActionKind::TransferCurrency {
+                    target,
+                    amount,
+                    direction,
+                } => format!("xfer_gold:{direction:?}:{target}:{amount}"),
+                ActionKind::BranchCondition { .. } => "branch_condition".to_string(),
                 ActionKind::WaitSeconds { seconds } => format!("wait:{seconds}s"),
             };
             self.executed_targets.lock().unwrap().push(target_label);
@@ -1418,9 +2698,9 @@ mod tests {
             ActionKind::CallActorOver { pace: MovementPace::Sprint, .. }
         ));
 
-        let directive = crate::behavior_protocols::BEHAVIORAL_PIPELINE_PROTOCOL_DIRECTIVE;
-        assert!(directive.contains("pace"));
-        assert!(!directive.to_ascii_lowercase().contains("skyrim"));
+        let manual = crate::behavior_protocols::ACTION_GRAPH_PASM_MANUAL;
+        assert!(manual.contains("pace"));
+        assert!(!manual.to_ascii_lowercase().contains("skyrim"));
 
         if let Ok(cb_url) = std::env::var("MULTITOOL_CALLBACK_URL")
             && !cb_url.trim().is_empty()
@@ -1550,5 +2830,528 @@ mod tests {
             &plan.nodes[1].action,
             ActionKind::TalkToNpc { target, .. } if target == "Jarl Balgruuf the Greater"
         ));
+    }
+
+    #[tokio::test]
+    async fn m59_1_composable_multi_npc_branching_blackboard_and_atomic_nodes() {
+        struct ObservabilityMockPort {
+            steps: std::sync::Mutex<std::collections::VecDeque<ActionStepResult>>,
+            executed: std::sync::Mutex<Vec<String>>,
+            branches: std::sync::Mutex<Vec<(String, bool, String)>>,
+            blackboard_updates: std::sync::Mutex<Vec<(String, HashMap<String, String>)>>,
+            checkpoints: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait]
+        impl ActionExecutionPort for ObservabilityMockPort {
+            async fn check_interrupt(&self, _actor_id: &str) -> Option<InterruptReason> {
+                None
+            }
+            async fn execute_node(
+                &self,
+                _actor_id: &str,
+                _node_id: &str,
+                action: &ActionKind,
+                _vars: &HashMap<String, String>,
+            ) -> ActionStepResult {
+                let label = match action {
+                    ActionKind::ApproachActor { target, .. } => format!("approach:{target}"),
+                    ActionKind::TalkToNpc { target, .. } => format!("talk:{target}"),
+                    ActionKind::ScanNearbyItems { query, .. } => {
+                        format!("scan:{}", query.as_deref().unwrap_or("*"))
+                    }
+                    ActionKind::ApproachObject { item_ref_id, .. } => format!("obj:{item_ref_id}"),
+                    ActionKind::PickupItem { item_ref_id, .. } => format!("pickup:{item_ref_id}"),
+                    ActionKind::DropItem { item_name, count } => {
+                        format!("drop:{count}x{item_name}")
+                    }
+                    ActionKind::TransferItem {
+                        target,
+                        item_name,
+                        direction,
+                        ..
+                    } => format!("xfer_item:{direction:?}:{target}:{item_name}"),
+                    ActionKind::TransferCurrency {
+                        target,
+                        amount,
+                        direction,
+                    } => format!("xfer_gold:{direction:?}:{target}:{amount}"),
+                    ActionKind::SpeakAmbient { line } => format!("speak:{line}"),
+                    _ => action_kind_label(action).to_string(),
+                };
+                self.executed.lock().unwrap().push(label);
+                self.steps
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(ActionStepResult::Ok {
+                        outcome: None,
+                        referred_npc: None,
+                        detail: "ok".into(),
+                    })
+            }
+            async fn on_step_checkpoint(&self, _record: &ActionPlanExecutionRecord) {
+                self.checkpoints
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            async fn on_branch_evaluated(
+                &self,
+                _plan_id: &str,
+                node_id: &str,
+                result: bool,
+                next_node_id: &str,
+            ) {
+                self.branches.lock().unwrap().push((
+                    node_id.to_string(),
+                    result,
+                    next_node_id.to_string(),
+                ));
+            }
+            async fn on_blackboard_updated(
+                &self,
+                _plan_id: &str,
+                node_id: &str,
+                updated_vars: &HashMap<String, String>,
+            ) {
+                self.blackboard_updates
+                    .lock()
+                    .unwrap()
+                    .push((node_id.to_string(), updated_vars.clone()));
+            }
+        }
+
+        // 1. Multi-NPC itinerary + ScanNearbyItems -> BranchCondition(And(VarExists, Not(OutcomeIs(Hostile)))) -> ApproachObject -> PickupItem -> SpeakAmbient
+        let plan = parse_action_graph_plan(
+            "npc_housekeeper",
+            &json!({
+                "goal": "Ask multiple residents about mess, scan for trash, pick it up if found",
+                "steps": [
+                    { "id": "walk_1", "kind": "approach_actor", "target": "Steward", "on_ok": "ask_1" },
+                    { "id": "ask_1", "kind": "talk_to_npc", "target": "Steward", "topic": "Mess in hall", "question": "Have you seen any trash?", "on_ok": "walk_2" },
+                    { "id": "walk_2", "kind": "approach_actor", "target": "Court Wizard", "on_ok": "ask_2" },
+                    { "id": "ask_2", "kind": "talk_to_npc", "target": "Court Wizard", "topic": "Mess in hall", "question": "Any clutter near your table?", "on_ok": "scan_trash" },
+                    { "id": "scan_trash", "kind": "scan_nearby_items", "query": "bucket", "radius_m": 15.0, "on_ok": "check_found" },
+                    {
+                        "id": "check_found",
+                        "kind": "condition",
+                        "expr": {
+                            "op": "and",
+                            "conditions": [
+                                { "op": "var_exists", "key": "found_item_ref_id" },
+                                { "op": "not", "condition": { "op": "outcome_is", "outcome": "hostile" } }
+                            ]
+                        },
+                        "on_true": "walk_trash",
+                        "on_false": "nothing_found"
+                    },
+                    { "id": "walk_trash", "kind": "approach_object", "item_ref_id": "$found_item_ref_id", "item_name": "$found_item_name", "on_ok": "pick_trash" },
+                    { "id": "pick_trash", "kind": "pickup_item", "item_ref_id": "$found_item_ref_id", "item_name": "$found_item_name", "on_ok": "done_line" },
+                    { "id": "done_line", "kind": "speak_ambient", "line": "Picked up $found_item_name!" },
+                    { "id": "nothing_found", "kind": "speak_ambient", "line": "All clean here." }
+                ]
+            }),
+            0,
+        )
+        .expect("10-node multi-NPC conditional plan must parse & validate");
+        assert_eq!(plan.nodes.len(), 10);
+
+        let mut scan_vars = HashMap::new();
+        scan_vars.insert("found_item_ref_id".to_string(), "0xFF00ABCD".to_string());
+        scan_vars.insert("found_item_name".to_string(), "Wooden Bucket".to_string());
+        scan_vars.insert("found_item_count".to_string(), "1".to_string());
+
+        let port = ObservabilityMockPort {
+            steps: std::sync::Mutex::new(std::collections::VecDeque::from(vec![
+                ActionStepResult::Ok { outcome: None, referred_npc: None, detail: "arrived steward".into() },
+                ActionStepResult::Ok { outcome: Some(DialogueOutcomeTag::Neutral), referred_npc: None, detail: "asked steward".into() },
+                ActionStepResult::Ok { outcome: None, referred_npc: None, detail: "arrived wizard".into() },
+                ActionStepResult::Ok { outcome: Some(DialogueOutcomeTag::Confirmed), referred_npc: None, detail: "wizard saw bucket".into() },
+                ActionStepResult::OkWithVars { outcome: None, referred_npc: None, vars: scan_vars, detail: "found Wooden Bucket".into() },
+                ActionStepResult::Ok { outcome: None, referred_npc: None, detail: "approached bucket".into() },
+                ActionStepResult::Ok { outcome: None, referred_npc: None, detail: "picked up bucket".into() },
+                ActionStepResult::Ok { outcome: None, referred_npc: None, detail: "spoke completion".into() },
+            ])),
+            executed: std::sync::Mutex::new(Vec::new()),
+            branches: std::sync::Mutex::new(Vec::new()),
+            blackboard_updates: std::sync::Mutex::new(Vec::new()),
+            checkpoints: std::sync::atomic::AtomicUsize::new(0),
+        };
+
+        let runner = ActionGraphRunner::default();
+        let rec = runner.execute(&plan, &port).await.expect("plan must run");
+        assert_eq!(rec.status, ActionPlanStatus::Completed);
+        assert_eq!(rec.last_outcome, Some(DialogueOutcomeTag::Confirmed));
+        assert_eq!(
+            rec.bound_variables.get("$found_item_ref_id").map(String::as_str),
+            Some("0xFF00ABCD")
+        );
+        let executed = port.executed.lock().unwrap().clone();
+        assert_eq!(
+            executed,
+            vec![
+                "approach:Steward",
+                "talk:Steward",
+                "approach:Court Wizard",
+                "talk:Court Wizard",
+                "scan:bucket",
+                "obj:0xFF00ABCD",
+                "pickup:0xFF00ABCD",
+                "speak:Picked up Wooden Bucket!",
+            ]
+        );
+        let branches = port.branches.lock().unwrap().clone();
+        assert_eq!(
+            branches,
+            vec![("check_found".to_string(), true, "walk_trash".to_string())]
+        );
+        assert!(port.checkpoints.load(std::sync::atomic::Ordering::SeqCst) >= 9);
+
+        // 2. False branch routing when no item was found
+        let port_false = ObservabilityMockPort {
+            steps: std::sync::Mutex::new(std::collections::VecDeque::from(vec![
+                ActionStepResult::Ok { outcome: None, referred_npc: None, detail: "arrived".into() },
+                ActionStepResult::Ok { outcome: Some(DialogueOutcomeTag::Neutral), referred_npc: None, detail: "asked".into() },
+                ActionStepResult::Ok { outcome: None, referred_npc: None, detail: "arrived".into() },
+                ActionStepResult::Ok { outcome: Some(DialogueOutcomeTag::Neutral), referred_npc: None, detail: "asked".into() },
+                ActionStepResult::Ok { outcome: None, referred_npc: None, detail: "no items found".into() },
+                ActionStepResult::Ok { outcome: None, referred_npc: None, detail: "spoke clean".into() },
+            ])),
+            executed: std::sync::Mutex::new(Vec::new()),
+            branches: std::sync::Mutex::new(Vec::new()),
+            blackboard_updates: std::sync::Mutex::new(Vec::new()),
+            checkpoints: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let rec_false = runner
+            .execute(&plan, &port_false)
+            .await
+            .expect("false-branch plan must run");
+        assert_eq!(rec_false.status, ActionPlanStatus::Completed);
+        assert_eq!(
+            port_false.executed.lock().unwrap().last().map(String::as_str),
+            Some("speak:All clean here.")
+        );
+        assert_eq!(
+            port_false.branches.lock().unwrap().as_slice(),
+            &[("check_found".to_string(), false, "nothing_found".to_string())]
+        );
+
+        // 3. Cycle rejection through BranchCondition on_true/on_false edges
+        let cyclic_branch = ActionGraphPlan {
+            plan_id: "cyc_cond".into(),
+            root_plan_id: None,
+            actor_id: "npc_1".into(),
+            trigger_summary: "loop".into(),
+            cascade_depth: 0,
+            next_responsible: None,
+            chain_complete: true,
+            prior_graph_history: Vec::new(),
+            metadata: serde_json::Value::Null,
+            entry_node_id: "c1".into(),
+            nodes: vec![
+                ActionNode {
+                    id: "c1".into(),
+                    action: ActionKind::BranchCondition {
+                        expr: ConditionExpr::VarExists { key: "x".into() },
+                        on_true: "n2".into(),
+                        on_false: "n2".into(),
+                    },
+                    on_ok: None,
+                    on_fail: None,
+                    outcome_branches: HashMap::new(),
+                },
+                ActionNode {
+                    id: "n2".into(),
+                    action: ActionKind::WaitSeconds { seconds: 1 },
+                    on_ok: Some("c1".into()),
+                    on_fail: None,
+                    outcome_branches: HashMap::new(),
+                },
+            ],
+        };
+        assert!(matches!(
+            ActionGraphGuardrails::default().validate_plan(&cyclic_branch),
+            Err(ActionGraphValidationError::CycleDetected(_))
+        ));
+
+        // 4. DropItem, TransferItem, TransferCurrency alias normalization & execution
+        let economy_plan = parse_action_graph_plan(
+            "npc_merchant",
+            &json!({
+                "goal": "Drop broken bucket, hand over note, and pay helper 25 gold",
+                "steps": [
+                    { "id": "s1", "kind": "drop_item", "item_name": "Wooden Bucket", "count": 1 },
+                    { "id": "s2", "kind": "give_item", "target": "Steward", "item_name": "Receipt", "count": 1 },
+                    { "id": "s3", "kind": "pay_gold", "target": "Steward", "amount": 25 }
+                ]
+            }),
+            0,
+        )
+        .expect("economy/item plan must parse & validate");
+        let port_econ = ObservabilityMockPort {
+            steps: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            executed: std::sync::Mutex::new(Vec::new()),
+            branches: std::sync::Mutex::new(Vec::new()),
+            blackboard_updates: std::sync::Mutex::new(Vec::new()),
+            checkpoints: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let rec_econ = runner
+            .execute(&economy_plan, &port_econ)
+            .await
+            .expect("economy plan must execute");
+        assert_eq!(rec_econ.status, ActionPlanStatus::Completed);
+        assert_eq!(
+            *port_econ.executed.lock().unwrap(),
+            vec![
+                "drop:1xWooden Bucket",
+                "xfer_item:Give:Steward:Receipt",
+                "xfer_gold:Give:Steward:25",
+            ]
+        );
+
+        // Emit planned Debug Pipeline callbacks if MULTITOOL_CALLBACK_URL is set
+        if let Ok(cb_url) = std::env::var("MULTITOOL_CALLBACK_URL")
+            && !cb_url.trim().is_empty()
+        {
+            for (label, text) in [
+                (
+                    "action_graph:blackboard_updated",
+                    "M59-1 verified: ScanNearbyItems bound $found_item_ref_id=0xFF00ABCD and $found_item_name=Wooden Bucket into pipeline blackboard.",
+                ),
+                (
+                    "action_graph:branch_evaluated",
+                    "M59-1 verified: BranchCondition(And(VarExists, Not(OutcomeIs(Hostile)))) routed true->walk_trash and false->nothing_found; cycle through branch edges rejected.",
+                ),
+            ] {
+                let payload = json!({
+                    "uuid": Uuid::new_v4().to_string(),
+                    "type": "notification",
+                    "label": label,
+                    "text": text,
+                });
+                let _ = std::process::Command::new("curl")
+                    .args([
+                        "-sS",
+                        "-X",
+                        "POST",
+                        "-H",
+                        "Content-Type: application/json",
+                        "-d",
+                        &payload.to_string(),
+                        cb_url.trim(),
+                    ])
+                    .output();
+            }
+        }
+    }
+
+    #[test]
+    fn test_multi_agent_typed_handoff_contract_validation() {
+        // 1. Valid typed handoff passes and parses into ActionGraphPlan.next_responsible
+        let valid = json!({
+            "goal": "Tell steward to instruct cleaner",
+            "steps": [
+                { "kind": "approach_actor", "target": "0x0001A67D", "pace": "walk" },
+                { "kind": "talk_to_npc", "target": "0x0001A67D", "question": "Tell Gerda to clean up." }
+            ],
+            "next_responsible": {
+                "entity_type": "npc",
+                "entity_id": "0x0001A67D"
+            }
+        });
+        let target = validate_action_pipeline_handoff_contract(&valid)
+            .expect("valid typed handoff must pass")
+            .expect("must return Some(HandoffTarget)");
+        assert_eq!(target.entity_type, HandoffEntityType::Npc);
+        assert_eq!(target.entity_id, "0x0001A67D");
+
+        let plan = parse_action_graph_plan("0x0001A677", &valid, 0).expect("plan parses");
+        assert_eq!(plan.next_responsible, Some(target));
+        assert!(!plan.chain_complete);
+
+        // 2. Missing entity_type fails with PASM contract error
+        let missing_type = json!({
+            "goal": "Tell steward",
+            "steps": [{ "kind": "talk_to_npc", "target": "0x0001A67D", "question": "Clean." }],
+            "next_responsible": { "entity_id": "0x0001A67D" }
+        });
+        let err = validate_action_pipeline_handoff_contract(&missing_type).unwrap_err();
+        assert!(err.contains("CONTRACT VIOLATION [PASM]"));
+        assert!(err.contains("entity_type"));
+
+        // 3. Missing entity_id fails with PASM contract error
+        let missing_id = json!({
+            "goal": "Tell steward",
+            "steps": [{ "kind": "talk_to_npc", "target": "0x0001A67D", "question": "Clean." }],
+            "next_responsible": { "entity_type": "npc" }
+        });
+        let err = validate_action_pipeline_handoff_contract(&missing_id).unwrap_err();
+        assert!(err.contains("CONTRACT VIOLATION [PASM]"));
+        assert!(err.contains("entity_id"));
+
+        // 4. Display name instead of pure game entity ID fails with PASM contract error (journal#1053)
+        let display_name = json!({
+            "goal": "Tell guard",
+            "steps": [{ "kind": "talk_to_npc", "target": "0x000D0FF5", "question": "Clean." }],
+            "next_responsible": { "entity_type": "npc", "entity_id": "Whiterun Guard #7057" }
+        });
+        let err = validate_action_pipeline_handoff_contract(&display_name).unwrap_err();
+        assert!(err.contains("CONTRACT VIOLATION [PASM]"));
+        assert!(err.contains("pure game entity ID"));
+
+        // 5. Absent or null `next_responsible` passes and automatically terminates the graph (journal#1054)
+        let terminal = json!({
+            "goal": "Verify room clean and thank cleaner",
+            "steps": [
+                { "kind": "scan_nearby_items", "radius_m": 15 },
+                { "kind": "talk_to_npc", "target": "0x000D16E1", "question": "Good job." }
+            ],
+            "next_responsible": null
+        });
+        assert_eq!(
+            validate_action_pipeline_handoff_contract(&terminal).expect("terminal chain passes"),
+            None
+        );
+        let terminal_plan = parse_action_graph_plan("0x0001A677", &terminal, 0).expect("parses");
+        assert!(terminal_plan.chain_complete);
+        assert!(terminal_plan.next_responsible.is_none());
+    }
+
+    #[test]
+    fn m60_1_anti_ping_pong_and_invalid_step_diagnostics() {
+        let history = vec![
+            PriorGraphSegment {
+                plan_id: "p0".into(),
+                actor_id: "0x0001A677".into(),
+                actor_name: "Balgruuf".into(),
+                trigger_summary: "Order guard".into(),
+                executed_steps: vec!["talk_to_npc(ok)".into()],
+                spoken_summary: None,
+            },
+            PriorGraphSegment {
+                plan_id: "p1".into(),
+                actor_id: "0x00037057".into(),
+                actor_name: "Guard".into(),
+                trigger_summary: "Tell Gerda".into(),
+                executed_steps: vec!["talk_to_npc(ok)".into()],
+                spoken_summary: None,
+            },
+        ];
+        let talk_only = vec![ExecutedNodeTrace {
+            node_id: "s1".into(),
+            action_kind: "talk_to_npc".into(),
+            ok: true,
+            outcome: Some(DialogueOutcomeTag::Neutral),
+            detail: "reported".into(),
+        }];
+        // Gerda bouncing straight back to Guard with no physical mutation is ping-pong
+        assert!(is_handoff_ping_pong(
+            &history,
+            "0x000C247E",
+            &talk_only,
+            "0x00037057"
+        ));
+        // Gerda handing off to a new third NPC is allowed
+        assert!(!is_handoff_ping_pong(
+            &history,
+            "0x000C247E",
+            &talk_only,
+            "0x000D16DD"
+        ));
+        // Gerda returning to Guard AFTER actually picking up an item is allowed
+        let with_pickup = vec![
+            ExecutedNodeTrace {
+                node_id: "s1".into(),
+                action_kind: "pickup_item".into(),
+                ok: true,
+                outcome: None,
+                detail: "picked up basket".into(),
+            },
+            talk_only[0].clone(),
+        ];
+        assert!(!is_handoff_ping_pong(
+            &history,
+            "0x000C247E",
+            &with_pickup,
+            "0x00037057"
+        ));
+
+        // Invalid branch_condition reports InvalidStep with helpful hint instead of EmptyPlan
+        let bad_branch = json!({
+            "goal": "Clean hall",
+            "steps": [
+                { "kind": "scan_nearby_items", "radius_m": 15 },
+                { "kind": "branch_condition", "expr": { "op": "outcome_is", "outcome": "true" } }
+            ]
+        });
+        let err = parse_action_graph_plan("0x000C247E", &bad_branch, 1).unwrap_err();
+        assert!(matches!(err, ActionGraphValidationError::InvalidStep { index: 2, .. }));
+        assert!(err.to_string().contains("branch_condition"));
+
+        // M60 (journal#1079): Epistemic causality guard rejects handing off to uninvolved bystander
+        let bad_handoff = json!({
+            "goal": "Order guard to tell Gerda",
+            "steps": [
+                { "kind": "talk_to_npc", "target": "0x000D0FF5", "question": "Tell Gerda to clean." }
+            ],
+            "next_responsible": { "entity_type": "npc", "entity_id": "0x000D16DD" }
+        });
+        let err = validate_action_pipeline_handoff_contract(&bad_handoff).unwrap_err();
+        assert!(err.contains("INV-1"));
+        assert!(err.contains("0x000D0FF5"));
+
+        // M60 (journal#1079): call_actor_over without talk_to_npc is rejected
+        let call_without_talk = json!({
+            "goal": "Summon guard",
+            "steps": [
+                { "kind": "call_actor_over", "target": "0x000D0FF5", "pace": "walk" }
+            ],
+            "next_responsible": { "entity_type": "npc", "entity_id": "0x000D0FF5" }
+        });
+        let err = validate_action_pipeline_handoff_contract(&call_without_talk).unwrap_err();
+        assert!(err.contains("call_actor_over"));
+        assert!(err.contains("talk_to_npc"));
+
+        // M60: Sequential steps before/after `branch_condition` MUST still auto-chain `on_ok`
+        let mixed_branch_plan = json!({
+            "goal": "Clean hall items",
+            "steps": [
+                { "id": "s1", "kind": "scan_nearby_items", "radius_m": 15 },
+                {
+                    "id": "s2",
+                    "kind": "branch_condition",
+                    "expr": { "op": "var_exists", "key": "found_item_ref_id" },
+                    "on_true": "s3",
+                    "on_false": "s5"
+                },
+                { "id": "s3", "kind": "approach_object", "item_ref_id": "$found_item_ref_id", "item_name": "$found_item_name" },
+                { "id": "s4", "kind": "pickup_item", "item_ref_id": "$found_item_ref_id", "item_name": "$found_item_name" },
+                { "id": "s5", "kind": "talk_to_npc", "target": "0x000D0FF5", "question": "All clean." }
+            ]
+        });
+        let parsed = parse_action_graph_plan("0x000C247E", &mixed_branch_plan, 2).expect("parses");
+        assert_eq!(parsed.nodes[0].on_ok.as_deref(), Some("s2"));
+        assert_eq!(parsed.nodes[1].on_ok, None); // branch_condition uses on_true/on_false
+        assert_eq!(parsed.nodes[2].on_ok.as_deref(), Some("s4"));
+        assert_eq!(parsed.nodes[3].on_ok.as_deref(), Some("s5"));
+        assert_eq!(parsed.nodes[4].on_ok, None);
+
+        // Regression (Gerda plan_c8df5ea184): partial explicit `on_ok` on one step MUST NOT break
+        // sequential fallthrough for unreferenced neighbor steps (step_1 -> step_2 -> step_3 -> pickup_trash -> step_5).
+        let partial_explicit_plan = json!({
+            "goal": "Clean hall items with partial explicit on_ok",
+            "steps": [
+                { "id": "step_1", "kind": "approach_actor", "target": "0x000D0FF4" },
+                { "id": "step_2", "kind": "talk_to_npc", "target": "0x000D0FF4", "question": "Heading to hall." },
+                { "id": "step_3", "kind": "scan_nearby_items", "radius_m": 10, "on_ok": "pickup_trash" },
+                { "id": "pickup_trash", "kind": "approach_object", "item_ref_id": "$found_item_ref_id", "item_name": "$found_item_name" },
+                { "id": "step_5", "kind": "pickup_item", "item_ref_id": "$found_item_ref_id", "item_name": "$found_item_name" }
+            ]
+        });
+        let parsed2 = parse_action_graph_plan("0x000C247E", &partial_explicit_plan, 2).expect("parses");
+        assert_eq!(parsed2.nodes[0].on_ok.as_deref(), Some("step_2"));
+        assert_eq!(parsed2.nodes[1].on_ok.as_deref(), Some("step_3"));
+        assert_eq!(parsed2.nodes[2].on_ok.as_deref(), Some("pickup_trash"));
+        assert_eq!(parsed2.nodes[3].on_ok.as_deref(), Some("step_5"));
+        assert_eq!(parsed2.nodes[4].on_ok, None);
     }
 }

@@ -13,8 +13,6 @@ pub struct TokenBudgetPolicy {
     pub max_recent_turns_per_npc: usize,
     /// Maximum characters allowed for any single `role: "tool"` observation payload.
     pub max_tool_observation_chars: usize,
-    /// Hard cap on LLM steps within a single PASM Communication Iteration.
-    pub max_steps_per_turn: usize,
     /// Whether transient tool call/observation messages are pruned after the turn completes.
     pub prune_tool_observations_after_turn: bool,
     /// Optional session USD soft cap (emits `budget:soft_cap_reached` when crossed).
@@ -27,7 +25,6 @@ impl Default for TokenBudgetPolicy {
             max_context_chars: 8_000,
             max_recent_turns_per_npc: 12,
             max_tool_observation_chars: 600,
-            max_steps_per_turn: 4,
             prune_tool_observations_after_turn: true,
             session_usd_soft_cap: Some(1.00),
         }
@@ -55,7 +52,6 @@ impl TokenBudgetStore {
         policy.max_context_chars = policy.max_context_chars.max(256);
         policy.max_recent_turns_per_npc = policy.max_recent_turns_per_npc.max(1);
         policy.max_tool_observation_chars = policy.max_tool_observation_chars.max(64);
-        policy.max_steps_per_turn = policy.max_steps_per_turn.clamp(1, 8);
         *self.policy.write().unwrap() = policy.clone();
         policy
     }
@@ -97,7 +93,10 @@ fn message_char_len(msg: &LlmMessage) -> usize {
 }
 
 /// Compacts `turn_messages` so total character count stays within `max_context_chars`,
-/// dropping oldest messages first while always preserving the latest 2 messages (e.g. active tool result).
+/// dropping oldest messages first while preserving tool-call / tool-result pairing:
+/// an `Assistant` with non-empty `tool_calls` is always dropped together with its
+/// immediately following `Tool` response messages, so the returned slice NEVER starts
+/// with an orphaned `LlmMessage::Tool` (which OpenAI/Anthropic APIs reject with HTTP 400).
 /// Returns `(compacted_messages, dropped_message_count)`.
 pub fn compact_turn_messages(
     messages: &[LlmMessage],
@@ -114,7 +113,28 @@ pub fn compact_turn_messages(
 
     while current_chars > max_context_chars && out.len() > 2 {
         let removed = out.remove(0);
+        let removed_had_tool_calls = matches!(
+            &removed,
+            LlmMessage::Assistant { tool_calls, .. } if !tool_calls.is_empty()
+        );
         current_chars = current_chars.saturating_sub(message_char_len(&removed));
+        dropped += 1;
+
+        // If we dropped an Assistant message with tool_calls, also drop all immediately
+        // following Tool result messages so we never leave orphaned role:"tool" messages.
+        if removed_had_tool_calls {
+            while matches!(out.first(), Some(LlmMessage::Tool { .. })) {
+                let orphan = out.remove(0);
+                current_chars = current_chars.saturating_sub(message_char_len(&orphan));
+                dropped += 1;
+            }
+        }
+    }
+
+    // Final safety invariant: never return a slice starting with an orphaned Tool message.
+    while matches!(out.first(), Some(LlmMessage::Tool { .. })) {
+        let orphan = out.remove(0);
+        let _ = orphan;
         dropped += 1;
     }
 
@@ -192,7 +212,11 @@ mod tests {
             },
             LlmMessage::Assistant {
                 content: Some("Y".repeat(300)),
-                tool_calls: vec![],
+                tool_calls: vec![crate::ports::ToolCall {
+                    id: "t1".into(),
+                    name: "perceive_surroundings".into(),
+                    arguments: serde_json::json!({}),
+                }],
             },
             LlmMessage::Tool {
                 tool_call_id: "t1".into(),
@@ -205,8 +229,10 @@ mod tests {
             },
         ];
         let (compacted, dropped_msgs) = compact_turn_messages(&msgs, 300);
-        assert_eq!(dropped_msgs, 2);
-        assert_eq!(compacted.len(), 2);
+        // Dropping Assistant(tool_calls=[t1]) MUST also drop its paired Tool(t1) so no orphan Tool remains.
+        assert_eq!(dropped_msgs, 3);
+        assert_eq!(compacted.len(), 1);
+        assert!(!matches!(compacted.first(), Some(LlmMessage::Tool { .. })));
 
         let mut nodes = Vec::new();
         for i in 0..10 {

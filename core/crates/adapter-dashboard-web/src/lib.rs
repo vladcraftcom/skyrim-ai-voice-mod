@@ -19,6 +19,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
+const ACTIONS_GRAPH_HTML: &str = include_str!("../static/actions-graph.html");
 
 #[derive(Deserialize)]
 pub struct GraphQuery {
@@ -153,6 +154,7 @@ pub struct GossipMemoryResponse {
 pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
     Router::new()
         .route("/", get(index_handler))
+        .route("/actions-graph", get(actions_graph_handler))
         .route("/api/commits", get(commits_handler))
         .route("/api/graph", get(graph_handler))
         .route("/api/graph/activity", get(graph_activity_handler))
@@ -164,6 +166,8 @@ pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
         .route("/api/awareness", get(awareness_list_handler))
         .route("/api/awareness/{npc_id}", get(awareness_one_handler))
         .route("/api/behaviors/active", get(behaviors_active_handler))
+        .route("/api/action-pipelines", get(action_pipelines_handler))
+        .route("/api/dev/spawn-item", post(dev_spawn_item_handler))
         .route("/api/dev/status", get(dev_status_handler))
         .route("/api/llm/status", get(llm_status_handler))
         .route("/api/dev/command", post(dev_command_handler))
@@ -1431,6 +1435,10 @@ async fn sim_world_loop_status_handler(State(rt): State<Arc<SidecarRuntime>>) ->
     (StatusCode::OK, Json(rt.world_loop_status())).into_response()
 }
 
+async fn actions_graph_handler() -> Html<&'static str> {
+    Html(ACTIONS_GRAPH_HTML)
+}
+
 async fn index_handler() -> Html<&'static str> {
     Html(INDEX_HTML)
 }
@@ -1613,6 +1621,91 @@ async fn behaviors_active_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl
         Json(serde_json::json!({
             "count": pipelines.len(),
             "pipelines": pipelines,
+        })),
+    )
+        .into_response()
+}
+
+/// M59-2 (journal#1033, #1038, #1041): Returns durable + live NPC Action Graph pipelines
+/// (including full DAG nodes/edges, active step cursor, blackboard variables, and trace)
+/// for real-time Web Dashboard and Android Mobile App observability.
+async fn action_pipelines_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
+    let persisted = rt.list_persisted_action_pipelines(50);
+    let live = rt.list_behavior_pipelines();
+    let mut actor_names: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for obs in rt.orchestrator.live_perception().list_fresh() {
+        actor_names.insert(obs.npc_id.to_lowercase(), obs.npc_name.clone());
+        if let Some(bf) = obs.base_form_id {
+            actor_names.insert(bf.to_lowercase(), obs.npc_name.clone());
+        }
+    }
+    for npc in &rt.world_pack.npcs {
+        actor_names
+            .entry(npc.id.to_lowercase())
+            .or_insert_with(|| npc.name.clone());
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "count": if !persisted.is_empty() { persisted.len() } else { live.len() },
+            "persisted_count": persisted.len(),
+            "live_count": live.len(),
+            "actor_names": actor_names,
+            "persisted_pipelines": persisted,
+            "live_pipelines": live,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct DevSpawnItemRequest {
+    base_form_id: String,
+    #[serde(default)]
+    target_actor_id: Option<String>,
+    #[serde(default = "default_dev_near_actor")]
+    near_actor_id: String,
+    #[serde(default = "default_dev_spawn_count")]
+    count: u32,
+}
+
+fn default_dev_near_actor() -> String {
+    "player".to_string()
+}
+
+fn default_dev_spawn_count() -> u32 {
+    1
+}
+
+/// M59-2 / M59-4 (journal#1038, #1040): Spawns a loose ground item (or inventory item) in-game
+/// for controlled live Action Graph verification (e.g. Dragonsreach trash cleanup).
+async fn dev_spawn_item_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    Json(req): Json<DevSpawnItemRequest>,
+) -> impl IntoResponse {
+    let request_id = format!(
+        "req_dev_spawn_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    let receivers = rt
+        .push_game_command(domain::GameCommand::SpawnItem {
+            request_id: request_id.clone(),
+            base_form_id: req.base_form_id.clone(),
+            target_actor_id: req.target_actor_id.clone(),
+            near_actor_id: req.near_actor_id.clone(),
+            count: req.count.max(1),
+        })
+        .await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "request_id": request_id,
+            "base_form_id": req.base_form_id,
+            "near_actor_id": req.near_actor_id,
+            "count": req.count.max(1),
+            "ws_receivers": receivers,
         })),
     )
         .into_response()
@@ -4450,6 +4543,7 @@ mod tests {
                     can_hear_player: true,
                     detection_level: 80,
                     distance_to_player_meters: 4.5,
+                world_pos_meters: None,
                     player_is_sneaking: false,
                     player_weapon_drawn: false,
                     player_in_combat: false,
@@ -4476,6 +4570,7 @@ mod tests {
                     can_hear_player: true,
                     detection_level: 70,
                     distance_to_player_meters: 7.0,
+                world_pos_meters: None,
                     player_is_sneaking: false,
                     player_weapon_drawn: false,
                     player_in_combat: false,
@@ -4636,6 +4731,7 @@ mod tests {
                 can_hear_player: true,
                 detection_level: 80,
                 distance_to_player_meters: 4.5,
+                world_pos_meters: None,
                 player_is_sneaking: false,
                 player_weapon_drawn: false,
                 player_in_combat: false,
@@ -4813,6 +4909,7 @@ mod tests {
                 can_hear_player: true,
                 detection_level: 80,
                 distance_to_player_meters: 4.0,
+                world_pos_meters: None,
                 player_is_sneaking: false,
                 player_weapon_drawn: false,
                 player_in_combat: false,

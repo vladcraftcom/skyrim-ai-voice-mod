@@ -299,6 +299,7 @@ mod tests {
             can_hear_player: true,
             detection_level: 50,
             distance_to_player_meters: 5.0,
+                world_pos_meters: None,
             player_is_sneaking: false,
             player_weapon_drawn: false,
             player_in_combat: false,

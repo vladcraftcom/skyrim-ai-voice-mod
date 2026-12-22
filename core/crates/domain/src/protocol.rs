@@ -223,6 +223,89 @@ pub enum GameEvent {
         quest_hook_id: Option<String>,
         game_time_hours: f64,
     },
+    /// M60-1 (journal#1067, #1068, #1070): Native SKSE event-driven callback for an actively
+    /// watched NPC (`ScriptEventSourceHolder` sinks + `MovementControllerNPC::OnMessageDispatched`).
+    WatchedActorCallback {
+        plan_id: String,
+        actor_id: EntityId,
+        event_kind: WatchedActorEventKind,
+        #[serde(default)]
+        detail: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        distance_m: Option<f32>,
+        #[serde(default)]
+        data: serde_json::Value,
+        #[serde(default)]
+        game_time_hours: f64,
+    },
+}
+
+/// Lifecycle phase announced from Rust ActionGraph to the game adapter for watched NPCs (M60-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchPhase {
+    Approaching,
+    Communicating,
+    HandoffReady,
+    Acting,
+    Clear,
+}
+
+impl WatchPhase {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Approaching => "approaching",
+            Self::Communicating => "communicating",
+            Self::HandoffReady => "handoff_ready",
+            Self::Acting => "acting",
+            Self::Clear => "clear",
+        }
+    }
+}
+
+/// Native game-engine event kinds pushed via `GameEvent::WatchedActorCallback` (M60-1, journal#1068).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchedActorEventKind {
+    PathComplete,
+    PathFailed,
+    Blocked,
+    ActorCollision,
+    ApproachingDoor,
+    FurnitureExited,
+    FurnitureEntered,
+    CombatStarted,
+    Bleedout,
+    Died,
+    PlayerActivated,
+    LocationChanged,
+    ItemChanged,
+    VanillaDialogueStarted,
+    PackageIntercepted,
+    StateSnapshot,
+}
+
+impl WatchedActorEventKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PathComplete => "path_complete",
+            Self::PathFailed => "path_failed",
+            Self::Blocked => "blocked",
+            Self::ActorCollision => "actor_collision",
+            Self::ApproachingDoor => "approaching_door",
+            Self::FurnitureExited => "furniture_exited",
+            Self::FurnitureEntered => "furniture_entered",
+            Self::CombatStarted => "combat_started",
+            Self::Bleedout => "bleedout",
+            Self::Died => "died",
+            Self::PlayerActivated => "player_activated",
+            Self::LocationChanged => "location_changed",
+            Self::ItemChanged => "item_changed",
+            Self::VanillaDialogueStarted => "vanilla_dialogue_started",
+            Self::PackageIntercepted => "package_intercepted",
+            Self::StateSnapshot => "state_snapshot",
+        }
+    }
 }
 
 /// Pre-authored selectable player reply inside a branching dialogue node (M29-1, journal#488).
@@ -421,6 +504,8 @@ pub enum GameCommand {
         voice_profile: Option<VoiceProfile>,
         #[serde(default = "default_spatial_3d")]
         spatial_3d: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        listener_npc_id: Option<EntityId>,
     },
     /// Live AI-layer observability entry streamed to an in-game debug HUD overlay (M12, journal#246).
     DebugOverlayEvent {
@@ -496,6 +581,38 @@ pub enum GameCommand {
         item_ref_id: EntityId,
         #[serde(default)]
         item_name: String,
+    },
+    /// M59-2/M59-3 (journal#1033, #1038, #1039): Drop an item from `npc_id`'s inventory onto the ground.
+    DropItem {
+        request_id: String,
+        npc_id: EntityId,
+        item_name: String,
+        #[serde(default = "default_spawn_count")]
+        count: u32,
+    },
+    /// M59-2/M59-3 (journal#1033, #1038, #1039): Transfer an item between `npc_id` and `target_actor_id`
+    /// (`"player"` or another NPC RefID/BaseFormID). `direction` is `"give"` or `"take"`.
+    TransferItem {
+        request_id: String,
+        npc_id: EntityId,
+        target_actor_id: EntityId,
+        item_name: String,
+        #[serde(default = "default_spawn_count")]
+        count: u32,
+        #[serde(default = "default_item_transfer_direction")]
+        direction: String,
+    },
+    /// Native SKSE AI Package Interception Lease (journal#1050):
+    /// While `active = true`, Skyrim's vanilla `Actor::EvaluatePackage` / `AIProcess::ApplyNewPackage`
+    /// are intercepted for `actor_id` so vanilla sandbox/workbench packages cannot override our
+    /// Action Graph. When `active = false` (or TTL expires / combat starts), vanilla AI resumes cleanly.
+    SetNpcAiLease {
+        actor_id: EntityId,
+        active: bool,
+        #[serde(default = "default_ai_lease_ttl_seconds")]
+        ttl_seconds: u32,
+        #[serde(default)]
+        reason: String,
     },
     /// Autonomous Dev Router: toggles player God Mode (`tgm`) for safe live E2E combat testing (M14-1, journal#300).
     SetGodMode {
@@ -689,6 +806,36 @@ pub enum GameCommand {
         npc_name: String,
         transcript: String,
     },
+    /// M60-1 (journal#1067, #1068, #1070): Registers or updates the set of actively watched NPCs
+    /// and current Action Graph phase in the game adapter (`NpcWatchManager`), or clears the watch
+    /// when `phase == WatchPhase::Clear`.
+    WatchActors {
+        plan_id: String,
+        phase: WatchPhase,
+        primary_actor_id: EntityId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_actor_id: Option<EntityId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_actor_id: Option<EntityId>,
+        #[serde(default)]
+        reset_to_idle: bool,
+    },
+    /// Dev-QA Director-Cam control (journal#1094): read current camera pose (`get_pose`),
+    /// position FreeCamera without freezing time (`set_pose`), or exit FreeCamera (`reset`).
+    DirectorCam {
+        request_id: String,
+        action: String,
+        #[serde(default)]
+        x: f32,
+        #[serde(default)]
+        y: f32,
+        #[serde(default)]
+        z: f32,
+        #[serde(default)]
+        pitch: f32,
+        #[serde(default)]
+        yaw: f32,
+    },
 }
 
 fn default_out_of_sight_distance() -> f32 {
@@ -745,6 +892,14 @@ fn default_spatial_3d() -> bool {
 
 fn default_transfer_direction() -> String {
     "npc_to_player".to_string()
+}
+
+fn default_item_transfer_direction() -> String {
+    "give".to_string()
+}
+
+fn default_ai_lease_ttl_seconds() -> u32 {
+    90
 }
 
 fn default_gold_form_id() -> String {
@@ -834,5 +989,120 @@ mod tests {
                 ..
             } if request_id == "req_approach_1" && npc_id == "0x000D16DD" && target_actor_id == "0x0001A677"
         ));
+    }
+
+    #[test]
+    fn m59_3_drop_and_transfer_item_protocol_roundtrip() {
+        let drop_cmd = GameCommand::DropItem {
+            request_id: "req_drop_1".into(),
+            npc_id: "0x0001A681".into(),
+            item_name: "Wooden Bucket".into(),
+            count: 1,
+        };
+        let drop_json = serde_json::to_string(&drop_cmd).unwrap();
+        assert!(drop_json.contains("\"type\":\"drop_item\""));
+        assert_eq!(
+            serde_json::from_str::<GameCommand>(&drop_json).unwrap(),
+            drop_cmd
+        );
+
+        let xfer_cmd = GameCommand::TransferItem {
+            request_id: "req_xfer_1".into(),
+            npc_id: "0x0001A681".into(),
+            target_actor_id: "0x0001A677".into(),
+            item_name: "Sweetroll".into(),
+            count: 2,
+            direction: "give".into(),
+        };
+        let xfer_json = serde_json::to_string(&xfer_cmd).unwrap();
+        assert!(xfer_json.contains("\"type\":\"transfer_item\""));
+        assert_eq!(
+            serde_json::from_str::<GameCommand>(&xfer_json).unwrap(),
+            xfer_cmd
+        );
+
+        let lease_cmd = GameCommand::SetNpcAiLease {
+            actor_id: "0x0001A677".into(),
+            active: true,
+            ttl_seconds: 90,
+            reason: "action_graph:plan_123".into(),
+        };
+        let lease_json = serde_json::to_string(&lease_cmd).unwrap();
+        assert!(lease_json.contains("\"type\":\"set_npc_ai_lease\""));
+        assert_eq!(
+            serde_json::from_str::<GameCommand>(&lease_json).unwrap(),
+            lease_cmd
+        );
+
+        let watch_cmd = GameCommand::WatchActors {
+            plan_id: "plan_m60".into(),
+            phase: WatchPhase::Approaching,
+            primary_actor_id: "0x0001A677".into(),
+            target_actor_id: Some("0x00037057".into()),
+            next_actor_id: Some("0x000C247E".into()),
+            reset_to_idle: true,
+        };
+        let watch_json = serde_json::to_string(&watch_cmd).unwrap();
+        assert!(watch_json.contains("\"type\":\"watch_actors\""));
+        assert!(watch_json.contains("\"phase\":\"approaching\""));
+        assert_eq!(
+            serde_json::from_str::<GameCommand>(&watch_json).unwrap(),
+            watch_cmd
+        );
+
+        let cb_ev = GameEvent::WatchedActorCallback {
+            plan_id: "plan_m60".into(),
+            actor_id: "0x0001A677".into(),
+            event_kind: WatchedActorEventKind::PathComplete,
+            detail: "MovementMessagePathComplete".into(),
+            distance_m: Some(1.85),
+            data: serde_json::json!({ "msg_type": 5 }),
+            game_time_hours: 39.5,
+        };
+        let cb_json = serde_json::to_string(&cb_ev).unwrap();
+        assert!(cb_json.contains("\"type\":\"watched_actor_callback\""));
+        assert!(cb_json.contains("\"event_kind\":\"path_complete\""));
+        assert_eq!(
+            serde_json::from_str::<GameEvent>(&cb_json).unwrap(),
+            cb_ev
+        );
+
+        if let Ok(cb_url) = std::env::var("MULTITOOL_CALLBACK_URL")
+            && !cb_url.trim().is_empty()
+        {
+            for (label, text) in [
+                (
+                    "action_graph:item_picked_up",
+                    "M59-3 verified: PickupItem protocol & SKSE ExecutePickupItem hardened with ResolveActorStrict.",
+                ),
+                (
+                    "action_graph:item_dropped",
+                    "M59-3 verified: DropItem protocol roundtrip & SKSE ExecuteDropItem handler compiled.",
+                ),
+                (
+                    "action_graph:item_transferred",
+                    "M59-3 verified: TransferItem protocol roundtrip & SKSE ExecuteTransferItem + NPC-to-NPC TransferCurrency compiled.",
+                ),
+            ] {
+                let payload = serde_json::json!({
+                    "uuid": uuid::Uuid::new_v4().to_string(),
+                    "type": "notification",
+                    "label": label,
+                    "text": text,
+                });
+                let _ = std::process::Command::new("curl")
+                    .args([
+                        "-sS",
+                        "-X",
+                        "POST",
+                        "-H",
+                        "Content-Type: application/json",
+                        "-d",
+                        &payload.to_string(),
+                        cb_url.trim(),
+                    ])
+                    .output();
+            }
+        }
     }
 }

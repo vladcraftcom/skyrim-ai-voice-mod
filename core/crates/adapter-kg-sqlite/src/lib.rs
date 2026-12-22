@@ -126,6 +126,20 @@ impl SqliteKnowledgeGraph {
                 label,
                 summary
             );
+
+            CREATE TABLE IF NOT EXISTS action_pipelines (
+                plan_id TEXT PRIMARY KEY,
+                actor_id TEXT NOT NULL,
+                location_id TEXT NOT NULL,
+                commit_id TEXT NOT NULL,
+                status_kind TEXT NOT NULL,
+                plan_json TEXT NOT NULL,
+                record_json TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_action_pipelines_status
+                ON action_pipelines(status_kind, updated_at_ms DESC);
             "#,
         )
         .map_err(|e| DomainError::GraphError(e.to_string()))?;
@@ -1235,6 +1249,228 @@ impl KnowledgeGraphPort for SqliteKnowledgeGraph {
     }
 }
 
+fn action_plan_status_kind(status: &domain::ActionPlanStatus) -> &'static str {
+    match status {
+        domain::ActionPlanStatus::Running => "running",
+        domain::ActionPlanStatus::Completed => "completed",
+        domain::ActionPlanStatus::Paused => "paused",
+        domain::ActionPlanStatus::Aborted { .. } => "aborted",
+    }
+}
+
+impl domain::ActionPipelineStorePort for SqliteKnowledgeGraph {
+    fn save_action_pipeline(
+        &self,
+        plan: &domain::ActionGraphPlan,
+        record: &domain::ActionPlanExecutionRecord,
+        location_id: &str,
+        commit_id: &str,
+    ) -> DomainResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let plan_json =
+            serde_json::to_string(plan).map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let record_json =
+            serde_json::to_string(record).map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let status_kind = action_plan_status_kind(&record.status);
+        let updated_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        conn.execute(
+            r#"
+            INSERT INTO action_pipelines (
+                plan_id, actor_id, location_id, commit_id, status_kind,
+                plan_json, record_json, updated_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(plan_id) DO UPDATE SET
+                actor_id = excluded.actor_id,
+                location_id = excluded.location_id,
+                commit_id = excluded.commit_id,
+                status_kind = excluded.status_kind,
+                plan_json = excluded.plan_json,
+                record_json = excluded.record_json,
+                updated_at_ms = excluded.updated_at_ms
+            "#,
+            params![
+                plan.plan_id,
+                plan.actor_id,
+                location_id,
+                commit_id,
+                status_kind,
+                plan_json,
+                record_json,
+                updated_at_ms
+            ],
+        )
+        .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        Ok(())
+    }
+
+    fn load_action_pipeline(
+        &self,
+        plan_id: &str,
+    ) -> DomainResult<Option<domain::PersistedActionPipeline>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT plan_id, actor_id, location_id, commit_id, status_kind, plan_json, record_json, updated_at_ms
+                 FROM action_pipelines WHERE plan_id = ?1",
+            )
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let row = stmt
+            .query_row(params![plan_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
+                ))
+            })
+            .optional()
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let Some((pid, actor_id, location_id, commit_id, status_kind, plan_json, record_json, updated_at_ms)) = row else {
+            return Ok(None);
+        };
+        let plan: domain::ActionGraphPlan =
+            serde_json::from_str(&plan_json).map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let record: domain::ActionPlanExecutionRecord =
+            serde_json::from_str(&record_json).map_err(|e| DomainError::GraphError(e.to_string()))?;
+        Ok(Some(domain::PersistedActionPipeline {
+            plan_id: pid,
+            actor_id,
+            location_id,
+            commit_id,
+            status_kind,
+            plan,
+            record,
+            updated_at_ms,
+        }))
+    }
+
+    fn list_action_pipelines(
+        &self,
+        limit: usize,
+    ) -> DomainResult<Vec<domain::PersistedActionPipeline>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT plan_id, actor_id, location_id, commit_id, status_kind, plan_json, record_json, updated_at_ms
+                 FROM action_pipelines ORDER BY updated_at_ms DESC LIMIT ?1",
+            )
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![limit.max(1) as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
+                ))
+            })
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let mut out = Vec::new();
+        for item in rows {
+            let (pid, actor_id, location_id, commit_id, status_kind, plan_json, record_json, updated_at_ms) =
+                item.map_err(|e| DomainError::GraphError(e.to_string()))?;
+            let plan: domain::ActionGraphPlan = serde_json::from_str(&plan_json)
+                .map_err(|e| DomainError::GraphError(e.to_string()))?;
+            let record: domain::ActionPlanExecutionRecord = serde_json::from_str(&record_json)
+                .map_err(|e| DomainError::GraphError(e.to_string()))?;
+            out.push(domain::PersistedActionPipeline {
+                plan_id: pid,
+                actor_id,
+                location_id,
+                commit_id,
+                status_kind,
+                plan,
+                record,
+                updated_at_ms,
+            });
+        }
+        Ok(out)
+    }
+
+    fn list_resumable_pipelines(&self) -> DomainResult<Vec<domain::PersistedActionPipeline>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT plan_id, actor_id, location_id, commit_id, status_kind, plan_json, record_json, updated_at_ms
+                 FROM action_pipelines WHERE status_kind IN ('running', 'paused')
+                 ORDER BY updated_at_ms ASC",
+            )
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
+                ))
+            })
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let mut out = Vec::new();
+        for item in rows {
+            let (pid, actor_id, location_id, commit_id, status_kind, plan_json, record_json, updated_at_ms) =
+                item.map_err(|e| DomainError::GraphError(e.to_string()))?;
+            let plan: domain::ActionGraphPlan = serde_json::from_str(&plan_json)
+                .map_err(|e| DomainError::GraphError(e.to_string()))?;
+            let record: domain::ActionPlanExecutionRecord = serde_json::from_str(&record_json)
+                .map_err(|e| DomainError::GraphError(e.to_string()))?;
+            out.push(domain::PersistedActionPipeline {
+                plan_id: pid,
+                actor_id,
+                location_id,
+                commit_id,
+                status_kind,
+                plan,
+                record,
+                updated_at_ms,
+            });
+        }
+        Ok(out)
+    }
+
+    fn prune_pipelines_for_commit(&self, active_commit_id: &str) -> DomainResult<usize> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let affected = conn
+            .execute(
+                "UPDATE action_pipelines SET status_kind = 'aborted'
+                 WHERE status_kind IN ('running', 'paused') AND commit_id != ?1",
+                params![active_commit_id],
+            )
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        Ok(affected)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2307,5 +2543,80 @@ mod tests {
                 from_location: None,
             })
         );
+    }
+
+    #[test]
+    fn m59_2_durable_action_pipeline_store_persists_resumes_and_prunes() {
+        use domain::ActionPipelineStorePort;
+        let kg = SqliteKnowledgeGraph::in_memory().expect("in-memory sqlite");
+        let plan = domain::parse_action_graph_plan(
+            "0x0001A681",
+            &serde_json::json!({
+                "goal": "Gerda scans Dragonsreach for trash and picks it up",
+                "steps": [
+                    { "id": "scan", "kind": "scan_nearby_items", "query": "bucket", "on_ok": "pick" },
+                    { "id": "pick", "kind": "pickup_item", "item_ref_id": "$found_item_ref_id", "item_name": "$found_item_name" }
+                ]
+            }),
+            0,
+        )
+        .expect("valid plan");
+
+        let mut vars = HashMap::new();
+        vars.insert("$found_item_ref_id".into(), "0xFF005566".into());
+        vars.insert("$found_item_name".into(), "Wooden Bucket".into());
+
+        let running_rec = domain::ActionPlanExecutionRecord {
+            plan_id: plan.plan_id.clone(),
+            root_plan_id: plan.root_plan_id.clone(),
+            actor_id: plan.actor_id.clone(),
+            trigger_summary: plan.trigger_summary.clone(),
+            cascade_depth: 0,
+            next_responsible: plan.next_responsible.clone(),
+            metadata: plan.metadata.clone(),
+            status: domain::ActionPlanStatus::Running,
+            active_node_id: Some("pick".into()),
+            executed_nodes: vec![domain::ExecutedNodeTrace {
+                node_id: "scan".into(),
+                action_kind: "scan_nearby_items".into(),
+                ok: true,
+                outcome: None,
+                detail: "found Wooden Bucket".into(),
+            }],
+            bound_variables: vars,
+            last_outcome: None,
+            started_at_ms: 1000,
+            finished_at_ms: None,
+        };
+
+        kg.save_action_pipeline(&plan, &running_rec, "whiterun", "commit_a")
+            .expect("save running pipeline");
+
+        let loaded = kg
+            .load_action_pipeline(&plan.plan_id)
+            .expect("load")
+            .expect("persisted row");
+        assert_eq!(loaded.status_kind, "running");
+        assert_eq!(loaded.record.active_node_id.as_deref(), Some("pick"));
+        assert_eq!(
+            loaded
+                .record
+                .bound_variables
+                .get("$found_item_ref_id")
+                .map(String::as_str),
+            Some("0xFF005566")
+        );
+
+        let resumable = kg.list_resumable_pipelines().expect("resumable");
+        assert_eq!(resumable.len(), 1);
+        assert_eq!(resumable[0].plan_id, plan.plan_id);
+
+        // Pruning for a different save commit marks stale running pipelines aborted
+        let pruned = kg
+            .prune_pipelines_for_commit("commit_b")
+            .expect("prune");
+        assert_eq!(pruned, 1);
+        assert!(kg.list_resumable_pipelines().unwrap().is_empty());
+        assert_eq!(kg.list_action_pipelines(10).unwrap().len(), 1);
     }
 }

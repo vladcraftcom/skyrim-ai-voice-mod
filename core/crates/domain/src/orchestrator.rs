@@ -295,6 +295,16 @@ impl AgentOrchestrator {
         Arc::clone(&self.llm)
     }
 
+    /// Strips stage directions/meta-IDs AND applies deterministic Tamriel localization glossary
+    /// normalization (e.g. `Драгонсрич` / `Драгонсреач` / `Драгосрич` -> `Драконий Предел`)
+    /// so every spoken line in player dialogue, NPC-to-NPC dialogue, banter, and callbacks uses
+    /// canonical localized lore names before TTS synthesis and subtitles.
+    fn sanitize_and_normalize_spoken(&self, raw: &str) -> String {
+        let stripped = crate::strip_stage_directions(raw);
+        let lang_code = self.language_tracker.effective().effective_code;
+        crate::glossary::normalize_localized_text(&stripped, &lang_code).text
+    }
+
     /// Configures a dedicated fast/Realtime LLM adapter for interactive live dialogues and
     /// public crowd replies (`LlmLane::Live`), while keeping `self.llm` for background cognition
     /// (`LlmLane::Background`), sharing the exact same per-NPC `NpcConversationStore` history (M37-2).
@@ -653,6 +663,7 @@ impl AgentOrchestrator {
                         duration_ms: tts_res.duration_ms,
                         voice_profile: Some(tts_res.voice_profile),
                         spatial_3d: true,
+                        listener_npc_id: None,
                     });
                 }
             }
@@ -1658,7 +1669,7 @@ impl AgentOrchestrator {
                 &npc_a.id,
             )
             .await?;
-        let line_a = crate::strip_stage_directions(&resp_a.reply_text);
+        let line_a = self.sanitize_and_normalize_spoken(&resp_a.reply_text);
 
         // Turn 2: NPC B replies to NPC A
         let resp_b = self
@@ -1785,7 +1796,7 @@ impl AgentOrchestrator {
             )
             .await;
 
-        let line_b = crate::strip_stage_directions(&resp_b.reply_text);
+        let line_b = self.sanitize_and_normalize_spoken(&resp_b.reply_text);
         let prof_a = self.resolve_live_voice_profile(&npc_a);
         let prof_b = self.resolve_live_voice_profile(&npc_b);
         let tts_a = self.tts.synthesize(&line_a, &prof_a).await?;
@@ -1902,6 +1913,36 @@ impl AgentOrchestrator {
         witnesses: &[EntityId],
         current_game_time: f64,
     ) -> DomainResult<crate::behavior_protocols::SocialVerificationOutcome> {
+        self.handle_npc_verification_dialogue_with_turns(
+            commit_id,
+            asker_id,
+            target_id,
+            request,
+            location_id,
+            witnesses,
+            current_game_time,
+            3,
+        )
+        .await
+    }
+
+    /// Cinematic, single-language NPC-to-NPC dialogue engine (M61-2, journal#1104):
+    /// respects `max_turns` (`2` = crisp order/report + reply, `3` = adds brief closing reaction),
+    /// enforces anti-echo subtext replies, uses localized spoken names (`spoken_npc_name_for_lang`),
+    /// and emits `dialogue:cinematic_scene_generated`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_npc_verification_dialogue_with_turns(
+        &self,
+        commit_id: &CommitId,
+        asker_id: &EntityId,
+        target_id: &EntityId,
+        request: &crate::behavior_protocols::SocialVerificationRequest,
+        location_id: &EntityId,
+        witnesses: &[EntityId],
+        current_game_time: f64,
+        max_turns: u8,
+    ) -> DomainResult<crate::behavior_protocols::SocialVerificationOutcome> {
+        let clamped_turns = max_turns.clamp(2, 3);
         let asker = self
             .kg
             .get_npc(commit_id, asker_id)
@@ -1938,38 +1979,67 @@ impl AgentOrchestrator {
             location_id: location_id.clone(),
             weather: None,
             game_time_hours: current_game_time,
-            player_activity: Some("watching two NPCs verify a claim".into()),
-            npc_activity: Some("social_claim_verification".into()),
+            player_activity: Some("watching two NPCs speak".into()),
+            npc_activity: Some("npc_to_npc_scene".into()),
             nearby_npcs: physical_witnesses.clone(),
             nearby_items: vec![],
         };
 
+        let active_lang = self.language_tracker.effective().effective_code;
+        let is_ru = active_lang.eq_ignore_ascii_case("ru");
         let lang_directive = self.language_tracker.prompt_directive();
         let protagonist_name = self.protagonist_display_name();
+        let spoken_asker = crate::spoken_npc_name_for_lang(&asker.name, &active_lang);
+        let spoken_target = crate::spoken_npc_name_for_lang(&target.name, &active_lang);
 
-        // Turn 1: Asker approaches Target and asks the claim question aloud in-character.
-        let asker_dir = format!(
-            "You just walked over to {} to verify a claim {} made: '{}'. Ask them directly in 1-2 natural spoken sentences. Stay 100% in-character, refer to {} by name (NEVER say 'player' or 'игрок'), and NEVER mention tools, mechanics, or *stage directions*.\n{}",
-            target.name, protagonist_name, request.claim_summary, protagonist_name, lang_directive
-        );
-        let asker_prompt = self.prompt_engine.compose_with_protagonist(
+        // Turn 1: Asker approaches Target and delivers the exact concrete message/order in-character.
+        let asker_dir = if is_ru {
+            format!(
+                "КИНЕМАТОГРАФИЧНАЯ СЦЕНА (1-я реплика из {clamped_turns} — ПЕРЕДАЧА СУТИ БЕЗ «ИКСПОРЧЕННОГО ТЕЛЕФОНА»):\n\
+                 Ты только что подошёл вплотную к собеседнику: {spoken_target} (повод: «{}»). \
+                 Ты говоришь НАПРЯМУЮ с ним/ней (НЕ с {protagonist_name} — никогда не зови собеседника именем «{protagonist_name}»!).\n\
+                 - ТОЧНОСТЬ ПЕРЕДАЧИ (СТРОГО): {spoken_target} НЕ слышал(а) твоего предыдущего разговора! Передай исходную мысль, конкретное действие, предметы и место ПРЯМО И ПОНЯТНО, без приукрашиваний, загадок и туманных метафор (никаких «прихвати порядок» — назови конкретно, ЧТО убрать/сделать и ГДЕ).\n\
+                 - Говори живо и по-человечески в 1–2 коротких фразах, со своим характером и статусом.\n\
+                 - Обращайся естественно («Герда», «стражник», «ярл», «милорд») — НИКАКИХ «Вайтран Guard», «игрок», «Ваше Милостивое Величество» и ремарок в *звёздочках*.",
+                request.claim_summary
+            )
+        } else {
+            format!(
+                "CINEMATIC SCENE (Turn 1 of {clamped_turns} — FAITHFUL RELAY, ZERO BROKEN TELEPHONE):\n\
+                 You just walked right up to {spoken_target} regarding: '{}'. You are speaking DIRECTLY to {spoken_target} (NOT to {protagonist_name}).\n\
+                 - STRICT RELAY FIDELITY: {spoken_target} was NOT part of your earlier conversation! Convey the exact core intent, concrete action, specific items/targets, and place PLAINLY without embellishment or vague metaphors.\n\
+                 - Deliver your line in 1-2 natural spoken sentences true to your status and temperament.\n\
+                 - Address {spoken_target} naturally — NEVER call them '{protagonist_name}', never say 'player', and NEVER narrate tools or *stage directions*.\n{lang_directive}",
+                request.claim_summary
+            )
+        };
+        let asker_prompt = self.prompt_engine.compose_with_protagonist_and_lang(
             &asker,
             &view_asker,
             &scene,
             &asker_dir,
             None,
             Some(&protagonist_name),
+            Some(&active_lang),
         );
+        let asker_user_msg = if is_ru {
+            format!(
+                "Скажи {spoken_target} своими словами (живо, без канцелярита): {}",
+                request.question_to_ask
+            )
+        } else {
+            format!(
+                "Say to {spoken_target} in your own natural voice: {}",
+                request.question_to_ask
+            )
+        };
         let resp_asker_q = self
             .llm
             .generate(LlmRequest {
                 npc: asker.clone(),
                 knowledge: view_asker.clone(),
                 scene: scene.clone(),
-                user_message: format!(
-                    "Ask {} directly: {}",
-                    target.name, request.question_to_ask
-                ),
+                user_message: asker_user_msg,
                 system_directives: asker_dir,
                 available_tools: vec![],
                 vision_context: None,
@@ -1980,16 +2050,17 @@ impl AgentOrchestrator {
                 conversation_id: None,
             })
             .await?;
-        let asker_question_line = crate::strip_stage_directions(&if resp_asker_q.reply_text.trim().is_empty() {
-            request.question_to_ask.clone()
-        } else {
-            resp_asker_q.reply_text.trim().to_string()
-        });
+        let asker_question_line = self.sanitize_and_normalize_spoken(&strip_speaker_prefix(
+            &if resp_asker_q.reply_text.trim().is_empty() {
+                request.question_to_ask.clone()
+            } else {
+                resp_asker_q.reply_text.trim().to_string()
+            },
+            &spoken_asker,
+        ));
 
-        // Turn 2: Target consults their own fresh per-NPC KG + persona, replies aloud,
+        // Turn 2: Target consults their own fresh per-NPC KG + persona, replies aloud without echoing,
         // and may execute real follow-up MCP tools (e.g., adjust_relationship / report_crime).
-        // Exclude read-only Query tools (full KG + relationship is already in prompt) so models
-        // like gpt-5.4-nano never spend Turn 2 on a silent tool_call with empty reply_text!
         let target_tools: Vec<ToolDefinition> = self
             .mcp
             .eligible_tools(&target, &scene)
@@ -1997,30 +2068,52 @@ impl AgentOrchestrator {
             .filter(|t| {
                 t.kind != crate::ports::ToolKind::Query
                     && t.name != crate::behavior_protocols::TOOL_VERIFY_CLAIM_WITH_NPC
+                    && t.name != crate::behavior_protocols::TOOL_EXECUTE_ACTION_PIPELINE
             })
             .collect();
-        let target_dir = format!(
-            "{} just walked up to you to verify a claim attributed to you by {}: '{}'. \
-             Check your own memory/knowledge above and answer {} honestly in 1-3 punchy spoken sentences. \
-             Refer to {} by name (NEVER say 'player' or 'игрок' aloud). \
-             If {} lied about you or caused trouble, silently call `adjust_relationship` (negative delta on target=\"player\") or `report_crime` if severe — NEVER narrate tool calls aloud.\n{}",
-            asker.name, protagonist_name, request.claim_summary, asker.name, protagonist_name, protagonist_name, lang_directive
-        );
-        let target_prompt = self.prompt_engine.compose_with_protagonist(
+        let target_dir = if is_ru {
+            format!(
+                "КИНЕМАТОГРАФИЧНАЯ СЦЕНА (ответ, реплика 2 из {clamped_turns}):\n\
+                 К тебе вплотную подошёл {spoken_asker} (повод: «{}»). \
+                 Ты отвечаешь НАПРЯМУЮ ему/ей (НЕ {protagonist_name} — никогда не зови {spoken_asker} именем «{protagonist_name}»!).\n\
+                 - ГЛАВНОЕ ПРАВИЛО КИНО (АНТИ-ЭХО): НИКОГДА не повторяй дословно фразы и список предметов, которые только что назвал {spoken_asker}! Отвечай на смысл, эмоцию или действие (например: «Понял, ярл, уже иду» / «Опять за ними убирать… сейчас приберу» / «Наконец-то, хоть дышать стало легче»).\n\
+                 - УТОЧНЯЮЩИЕ ВОПРОСЫ (ЕСЛИ НЕЯСНО): если в словах {spoken_asker} не хватает важных деталей (непонятно, какие именно предметы, где именно, кому передать или что конкретно сделать), НЕ гадай и НЕ кивай молча — задай 1 короткий прямой уточняющий вопрос со знаком «?» (например: «А что именно там убрать и где?»). Если всё уже понятно — просто ответь по делу без лишних вопросов.\n\
+                 - Ответь живо в 1–2 коротких фразах (8–22 слова). Без «Вашего Милостивого Величества», без «Вайтран Guard», без канцелярита.\n\
+                 - Упоминай {protagonist_name} только если речь реально о нём. Если {protagonist_name} соврал или навредил — молча вызови `adjust_relationship` или `report_crime`.",
+                request.claim_summary
+            )
+        } else {
+            format!(
+                "CINEMATIC SCENE (Reply, Turn 2 of {clamped_turns}):\n\
+                 {spoken_asker} just walked right up to you regarding: '{}'. \
+                 You are speaking DIRECTLY to {spoken_asker} (NOT to {protagonist_name}!).\n\
+                 - STRICT ANTI-ECHO RULE: NEVER parrot back {spoken_asker}'s wording or list of items verbatim! React to the intent, emotion, or consequence in 1-2 crisp spoken sentences (8-22 words).\n\
+                 - CLARIFYING QUESTIONS (WHEN UNCLEAR/INCOMPLETE): if {spoken_asker}'s words are vague, ambiguous, or missing key details (which exact items, where, who, or what to do), DO NOT guess or passively nod — ask 1 short, direct clarifying question ending in '?' (e.g. 'Which exact items, and where in the hall?'). If everything is already clear, reply directly without filler questions.\n\
+                 - Only mention {protagonist_name} if the topic actually involves them (never say 'player'). If they lied or caused harm, silently call `adjust_relationship` or `report_crime`.\n{lang_directive}",
+                request.claim_summary
+            )
+        };
+        let target_prompt = self.prompt_engine.compose_with_protagonist_and_lang(
             &target,
             &view_target,
             &scene,
             &target_dir,
             None,
             Some(&protagonist_name),
+            Some(&active_lang),
         );
+        let target_user_msg = if is_ru {
+            format!("{spoken_asker} говорит тебе: «{asker_question_line}»")
+        } else {
+            format!("{spoken_asker} says to you: \"{asker_question_line}\"")
+        };
         let mut resp_target = self
             .llm
             .generate(LlmRequest {
                 npc: target.clone(),
                 knowledge: view_target.clone(),
                 scene: scene.clone(),
-                user_message: format!("{} asks you: \"{}\"", asker.name, asker_question_line),
+                user_message: target_user_msg,
                 system_directives: target_dir.clone(),
                 available_tools: target_tools,
                 vision_context: None,
@@ -2032,17 +2125,20 @@ impl AgentOrchestrator {
             })
             .await?;
         if resp_target.reply_text.trim().is_empty() {
-            // Safety net: if the model emitted only tool_calls with empty speech, force a spoken answer.
+            let follow_up_msg = if is_ru {
+                format!("{spoken_asker} ждёт твоего ответа вслух на: «{asker_question_line}»")
+            } else {
+                format!(
+                    "{spoken_asker} is waiting right in front of you for your spoken answer to: \"{asker_question_line}\""
+                )
+            };
             let follow_up = self
                 .llm
                 .generate(LlmRequest {
                     npc: target.clone(),
                     knowledge: view_target.clone(),
                     scene: scene.clone(),
-                    user_message: format!(
-                        "{} is waiting right in front of you for your spoken answer to: \"{}\"",
-                        asker.name, asker_question_line
-                    ),
+                    user_message: follow_up_msg,
                     system_directives: target_dir,
                     available_tools: vec![],
                     vision_context: None,
@@ -2056,7 +2152,10 @@ impl AgentOrchestrator {
             resp_target.reply_text = follow_up.reply_text;
         }
         let raw_target_reply = resp_target.reply_text.trim().to_string();
-        let target_reply_line = crate::strip_stage_directions(&strip_speaker_prefix(&raw_target_reply, &target.name));
+        let target_reply_line = self.sanitize_and_normalize_spoken(&strip_speaker_prefix(
+            &strip_speaker_prefix(&raw_target_reply, &target.name),
+            &spoken_target,
+        ));
 
         // Execute any follow-up MCP tools chosen by Target (e.g., adjust_relationship on player)
         let mut extra_deltas: Vec<GraphDelta> = Vec::new();
@@ -2069,45 +2168,99 @@ impl AgentOrchestrator {
                 if let Some(d) = maybe_delta {
                     extra_deltas.push(d);
                 }
+            } else if call.name == crate::behavior_protocols::TOOL_EXECUTE_ACTION_PIPELINE {
+                continue;
             } else if let Ok(cmd) = self.mcp.validate_and_translate(&target, &scene, call).await {
                 target_commands.push(cmd);
             }
         }
 
-        // Turn 3: Brief natural closing reaction from Asker (1 short sentence), grounded right in front of Target.
-        let closing_dir = format!(
-            "You are standing RIGHT IN FRONT of {} and they just answered you. React directly to {} in 1 short spoken sentence (relief, anger at {} for lying, or shock). Refer to {} by name (NEVER say 'player' or 'игрок'). Do NOT say you will 'go talk to {}' since you are already talking to them. Never prefix your reply with your own name.\n{}",
-            target.name, target.name, protagonist_name, protagonist_name, target.name, lang_directive
-        );
-        let closing_prompt = self.prompt_engine.compose_with_protagonist(
-            &asker,
-            &view_asker,
-            &scene,
-            &closing_dir,
-            None,
-            Some(&protagonist_name),
-        );
-        let resp_closing = self
-            .llm
-            .generate(LlmRequest {
-                npc: asker.clone(),
-                knowledge: view_asker,
-                scene: scene.clone(),
-                user_message: format!("{} replied: \"{}\"", target.name, target_reply_line),
-                system_directives: closing_dir,
-                available_tools: vec![],
-                vision_context: None,
-                history_messages: vec![],
-                turn_messages: vec![],
-                state_augmentation: String::new(),
-                rendered_system_prompt: Some(closing_prompt.full_text),
-                conversation_id: None,
-            })
-            .await?;
-        let asker_closing_line = crate::strip_stage_directions(&strip_speaker_prefix(
-            resp_closing.reply_text.trim(),
-            &asker.name,
-        ));
+        // Turn 3: Run when `max_turns >= 3` OR dynamically when `max_turns == 2` and Target asked
+        // a direct clarifying question (`?`) in Turn 2 (M62-2, journal#1112, #1117).
+        // For clear routine orders/reports (`max_turns == 2` with no `?`), skip Turn 3 to avoid filler!
+        let needs_clarification = clamped_turns == 2 && target_reply_line.contains('?');
+        let asker_closing_line = if clamped_turns >= 3 || needs_clarification {
+            let closing_dir = if needs_clarification {
+                if is_ru {
+                    format!(
+                        "КИНЕМАТОГРАФИЧНАЯ СЦЕНА (ответ на уточняющий вопрос, реплика 3 из 3):\n\
+                         Ты стоишь ПРЯМО ПЕРЕД {spoken_target}, и он(а) только что задал(а) тебе прямой уточняющий вопрос по твоим словам.\n\
+                         Ответь ПРЯМО, КОНКРЕТНО и коротко (1–2 фразы, 8–24 слова): дай недостающие детали (какие именно предметы, где именно, от кого приказ или что конкретно сделать).\n\
+                         - НЕ уходи от ответа и НЕ выдумывай факты, которых ты не знаешь."
+                    )
+                } else {
+                    format!(
+                        "CINEMATIC SCENE (Clarification Answer, Turn 3 of 3):\n\
+                         You are standing RIGHT IN FRONT of {spoken_target} and they just asked you a direct clarifying question.\n\
+                         Answer DIRECTLY, CONCRETELY, and briefly (1-2 sentences, 8-24 words): supply the exact missing details (which items, where, who ordered it, or what to do) without filler or invented facts.\n{lang_directive}"
+                    )
+                }
+            } else if is_ru {
+                format!(
+                    "КИНЕМАТОГРАФИЧНАЯ СЦЕНА (финальная короткая реплика 3 из 3):\n\
+                     Ты стоишь ПРЯМО ПЕРЕД {spoken_target}, и тебе только что ответили. \
+                     Отреагируй в 1 очень короткой живой фразе (5–14 слов) — кивок, ворчание, облегчение или сухое одобрение.\n\
+                     - НЕ повторяй слова {spoken_target} и НЕ выдумывай новые поручения, записки или посторонних людей."
+                )
+            } else {
+                format!(
+                    "CINEMATIC SCENE (Final Turn 3 of 3):\n\
+                     You are standing RIGHT IN FRONT of {spoken_target} and they just answered you. \
+                     React naturally in 1 very short spoken sentence (5-14 words) — no echo, no invented details or side-orders.\n{lang_directive}"
+                )
+            };
+            let closing_prompt = self.prompt_engine.compose_with_protagonist_and_lang(
+                &asker,
+                &view_asker,
+                &scene,
+                &closing_dir,
+                None,
+                Some(&protagonist_name),
+                Some(&active_lang),
+            );
+            let closing_user_msg = if is_ru {
+                format!("{spoken_target} отвечает: «{target_reply_line}»")
+            } else {
+                format!("{spoken_target} replied: \"{target_reply_line}\"")
+            };
+            let resp_closing = self
+                .llm
+                .generate(LlmRequest {
+                    npc: asker.clone(),
+                    knowledge: view_asker,
+                    scene: scene.clone(),
+                    user_message: closing_user_msg,
+                    system_directives: closing_dir,
+                    available_tools: vec![],
+                    vision_context: None,
+                    history_messages: vec![],
+                    turn_messages: vec![],
+                    state_augmentation: String::new(),
+                    rendered_system_prompt: Some(closing_prompt.full_text),
+                    conversation_id: None,
+                })
+                .await?;
+            let line = self.sanitize_and_normalize_spoken(&strip_speaker_prefix(
+                &strip_speaker_prefix(resp_closing.reply_text.trim(), &asker.name),
+                &spoken_asker,
+            ));
+            if needs_clarification {
+                self.debug_cb
+                    .emit(
+                        "dialogue:clarification_turn_triggered",
+                        serde_json::json!({
+                            "asker_id": asker.id,
+                            "target_id": target.id,
+                            "question_preview": target_reply_line.chars().take(120).collect::<String>(),
+                            "answer_preview": line.chars().take(120).collect::<String>(),
+                        }),
+                    )
+                    .await;
+            }
+            line
+        } else {
+            String::new()
+        };
 
         // Commit verified [FACT] node scoped strictly to physical witnesses (INV-1 preserved).
         let fact_node_id = format!("fact_verify_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
@@ -2153,10 +2306,10 @@ impl AgentOrchestrator {
         let asker_prof = self.resolve_live_voice_profile(&asker);
         let target_prof = self.resolve_live_voice_profile(&target);
         let mut spoken_commands = Vec::new();
-        for (speaker, prof, line) in [
-            (&asker, &asker_prof, asker_question_line.as_str()),
-            (&target, &target_prof, target_reply_line.as_str()),
-            (&asker, &asker_prof, asker_closing_line.as_str()),
+        for (speaker, listener, prof, line) in [
+            (&asker, &target, &asker_prof, asker_question_line.as_str()),
+            (&target, &asker, &target_prof, target_reply_line.as_str()),
+            (&asker, &target, &asker_prof, asker_closing_line.as_str()),
         ] {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -2180,8 +2333,25 @@ impl AgentOrchestrator {
                 audio_path,
                 duration_ms,
                 spatial_3d: true,
+                listener_npc_id: Some(listener.id.clone()),
             });
         }
+
+        self.debug_cb
+            .emit(
+                "dialogue:cinematic_scene_generated",
+                serde_json::json!({
+                    "lang": active_lang,
+                    "max_turns": clamped_turns,
+                    "actual_turns": spoken_commands.len(),
+                    "asker_id": asker.id,
+                    "target_id": target.id,
+                    "total_chars": asker_question_line.chars().count()
+                        + target_reply_line.chars().count()
+                        + asker_closing_line.chars().count(),
+                }),
+            )
+            .await;
 
         self.debug_cb
             .emit(
@@ -2217,6 +2387,622 @@ impl AgentOrchestrator {
         })
     }
 
+    /// M64-1 (journal#1136, #1137): Collects live known actor IDs (`npc_id` + `base_form_id`, plus
+    /// `prior_history` actors when live perception is active) and live ground item `ref_id`s
+    /// (prioritizing dynamic `0xFF*` spawns and caller-relative items) for strict PASM ID validation.
+    fn collect_known_perception_ids(
+        &self,
+        caller_npc_id: &str,
+        prior_history: &[crate::action_graph::PriorGraphSegment],
+    ) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let fresh = self.live_perception.list_fresh();
+        if fresh.is_empty() {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
+        let mut known_actors: Vec<String> = Vec::new();
+        let mut push_actor = |id: &str| {
+            let t = id.trim();
+            if !t.is_empty() && !known_actors.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                known_actors.push(t.to_string());
+            }
+        };
+        for obs in &fresh {
+            push_actor(&obs.npc_id);
+            if let Some(ref base) = obs.base_form_id {
+                push_actor(base);
+            }
+        }
+        for seg in prior_history {
+            push_actor(&seg.actor_id);
+        }
+
+        // Prioritize the caller's own observation first so item distances are caller-relative.
+        let mut ordered_obs = fresh;
+        ordered_obs.sort_by_key(|o| {
+            if o.npc_id.eq_ignore_ascii_case(caller_npc_id) {
+                0u8
+            } else {
+                1u8
+            }
+        });
+        let mut all_items: Vec<crate::perception::NearbyGroundItem> = Vec::new();
+        let mut seen_refs = std::collections::HashSet::new();
+        for obs in ordered_obs {
+            for it in obs.nearby_items {
+                if seen_refs.insert(it.ref_id.to_ascii_lowercase()) {
+                    all_items.push(it);
+                }
+            }
+        }
+        all_items.sort_by(|a, b| {
+            let a_dyn = a.ref_id.to_ascii_lowercase().starts_with("0xff");
+            let b_dyn = b.ref_id.to_ascii_lowercase().starts_with("0xff");
+            b_dyn.cmp(&a_dyn).then_with(|| {
+                a.distance_meters
+                    .partial_cmp(&b.distance_meters)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        });
+        let known_items: Vec<String> = all_items.iter().map(|it| it.ref_id.clone()).collect();
+        let item_hints: Vec<String> = all_items
+            .iter()
+            .take(16)
+            .map(|it| format!("{} (ref_id: {}, {:.1}m)", it.name, it.ref_id, it.distance_meters))
+            .collect();
+        (known_actors, known_items, item_hints)
+    }
+
+    /// M59-4 (journal#1048): Decentralized multi-agent Action Graph handoff continuation.
+    ///
+    /// Invokes the `next_responsible` NPC's own LLM agent with:
+    /// 1. Its own persona, Knowledge Graph view, and live scene (`nearby_npcs`, `nearby_items`).
+    /// 2. The COMPLETE preceding Action Graph history (`prior_history`) so the agent sees every
+    ///    previous agent's steps and outcomes.
+    /// 3. The mandatory typed communication contract (`next_responsible: { entity_type: "npc", entity_id: "..." }`
+    ///    OR `chain_complete: true, next_responsible: null`) enforced via PASM self-correction retries.
+    pub async fn plan_handoff_continuation(
+        &self,
+        commit_id: &CommitId,
+        next_npc_id: &EntityId,
+        scene: &SceneContext,
+        root_plan_id: &str,
+        cascade_depth: u8,
+        prior_history: &[crate::action_graph::PriorGraphSegment],
+        handoff_dialogue_summary: &str,
+        incoming_metadata: &serde_json::Value,
+    ) -> DomainResult<Option<crate::action_graph::ActionGraphPlan>> {
+        if cascade_depth > crate::action_graph::DEFAULT_MAX_CASCADE_DEPTH {
+            return Ok(None);
+        }
+        let Some(npc) = self.kg.get_npc(commit_id, next_npc_id).await? else {
+            return Ok(None);
+        };
+        if self
+            .guard_alive_for_ai(commit_id, &npc, "handoff_continuation")
+            .await
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let view = self
+            .kg
+            .query_for_npc(commit_id, &npc.id, scene.game_time_hours)
+            .await?;
+        let protagonist_name = self.protagonist_display_name();
+        let active_lang = self.language_tracker.effective().effective_code;
+        let is_ru = active_lang.eq_ignore_ascii_case("ru");
+        let lang_directive = self.language_tracker.prompt_directive();
+        let spoken_self = crate::spoken_npc_name_for_lang(&npc.name, &active_lang);
+
+        // Epistemic neighbor-only isolation (journal#1048 refinement, INV-1):
+        // Each NPC only knows its immediate predecessor neighbor PLUS — if this NPC already
+        // received an order earlier in the same chain — the issuer who personally gave THEM
+        // that order (chain-of-command memory, M61-2, journal#1104).
+        let prev_seg = prior_history.last();
+        let history_block = if let Some(prev) = prev_seg {
+            let prev_spoken = crate::spoken_npc_name_for_lang(&prev.actor_name, &active_lang);
+            let spoken = prev
+                .spoken_summary
+                .as_deref()
+                .map(|s| {
+                    if is_ru {
+                        format!(" | Что он(а) тебе сказал(а): {s}")
+                    } else {
+                        format!(" | What they told you: {s}")
+                    }
+                })
+                .unwrap_or_default();
+            if is_ru {
+                format!(
+                    "Непосредственный собеседник: {prev_spoken} ({}) | Его/её задача: «{}»{}",
+                    prev.actor_id, prev.trigger_summary, spoken
+                )
+            } else {
+                format!(
+                    "Immediate predecessor: {prev_spoken} ({}) | Their task: '{}'{}",
+                    prev.actor_id, prev.trigger_summary, spoken
+                )
+            }
+        } else if is_ru {
+            "(нет предшественника)".to_string()
+        } else {
+            "(no immediate predecessor)".to_string()
+        };
+
+        // Recover original issuer ONLY if this NPC personally acted in an earlier segment of `prior_history`
+        // (i.e. `prior_history[idx - 1]` handed off directly to `npc.id` — 100% INV-1 compliant!).
+        let original_issuer: Option<(String, String)> = prior_history
+            .iter()
+            .enumerate()
+            .find(|(idx, seg)| *idx > 0 && seg.actor_id.eq_ignore_ascii_case(&npc.id))
+            .map(|(idx, _)| {
+                let issuer = &prior_history[idx - 1];
+                (
+                    issuer.actor_id.clone(),
+                    crate::spoken_npc_name_for_lang(&issuer.actor_name, &active_lang),
+                )
+            })
+            .filter(|(issuer_id, _)| {
+                !prev_seg.is_some_and(|p| p.actor_id.eq_ignore_ascii_case(issuer_id))
+            });
+
+        let summary_lower = handoff_dialogue_summary.to_ascii_lowercase();
+        let prev_did_pickup = prev_seg.is_some_and(|p| {
+            p.executed_steps
+                .iter()
+                .any(|s| s.starts_with("pickup_item(ok)"))
+        });
+        let is_completion_report = prev_did_pickup
+            || [
+                "убрала",
+                "убрал",
+                "убрано",
+                "прибрала",
+                "прибрал",
+                "прибран",
+                "пол чист",
+                "зал чист",
+                "снова в порядке",
+                "выполнено",
+                "готово",
+                "cleaned up",
+                "all clean",
+                "picked up",
+                "task done",
+            ]
+            .iter()
+            .any(|kw| summary_lower.contains(kw));
+
+        self.debug_cb
+            .emit(
+                "action_graph:chain_of_command_hint",
+                serde_json::json!({
+                    "root_plan_id": root_plan_id,
+                    "npc_id": npc.id,
+                    "original_issuer_id": original_issuer.as_ref().map(|(id, _)| id.as_str()),
+                    "is_completion_report": is_completion_report,
+                }),
+            )
+            .await;
+
+        let chain_of_command_block = if is_completion_report {
+            if let Some((ref issuer_id, ref issuer_name)) = original_issuer {
+                if is_ru {
+                    format!(
+                        "\nЦЕПОЧКА КОМАНДОВАНИЯ (ОТЧЁТ О ВЫПОЛНЕНИИ — СТРОГО):\n\
+                         - Задача УЖЕ ВЫПОЛНЕНА. Ты лично помнишь, что изначально приказ тебе дал(а): {issuer_name} ({issuer_id}).\n\
+                         - Подойди (`approach_actor`) и коротко доложи ОДИН РАЗ напрямую {issuer_name} (`talk_to_npc` с `target: \"{issuer_id}\"`, `max_turns: 2`), что всё сделано, и ОБЯЗАТЕЛЬНО поставь `next_responsible: null` (чтобы цепочка красиво завершилась!).\n\
+                         - НИКОГДА не передавай отчёт о завершённой уборке другим стражникам или случайным коллегам!"
+                    )
+                } else {
+                    format!(
+                        "\nCHAIN OF COMMAND (COMPLETION REPORT — STRICT):\n\
+                         - The task is ALREADY COMPLETED. You personally remember that {issuer_name} ({issuer_id}) originally gave you this order.\n\
+                         - Walk over (`approach_actor`) and report completion ONCE directly to {issuer_name} (`talk_to_npc` with `target: \"{issuer_id}\"`, `max_turns: 2`), and MUST set `next_responsible: null` so the graph ends cleanly.\n\
+                         - NEVER relay a finished-chore report sideways to random coworkers or other guards!"
+                    )
+                }
+            } else if is_ru {
+                "\nЦЕПОЧКА КОМАНДОВАНИЯ (ОТЧЁТ О ВЫПОЛНЕНИИ — СТРОГО):\n\
+                 - Задача УЖЕ ВЫПОЛНЕНА. НИКОГДА не перекладывай этот отчёт на других стражников/коллег — просто заверши цепочку (`next_responsible: null`)!"
+                    .to_string()
+            } else {
+                "\nCHAIN OF COMMAND (COMPLETION REPORT — STRICT):\n\
+                 - The task is ALREADY COMPLETED. NEVER relay this report sideways to other guards/coworkers — terminate the chain cleanly (`next_responsible: null`)!"
+                    .to_string()
+            }
+        } else {
+            String::new()
+        };
+
+        let available_npcs_block = if scene.nearby_npcs.is_empty() {
+            if is_ru {
+                "(рядом никого не обнаружено)".to_string()
+            } else {
+                "(none detected)".to_string()
+            }
+        } else {
+            scene
+                .nearby_npcs
+                .iter()
+                .map(|s| format!("  - {s}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let available_items_block = if scene.nearby_items.is_empty() {
+            if is_ru {
+                "(предметов поблизости не обнаружено)".to_string()
+            } else {
+                "(no loose items detected)".to_string()
+            }
+        } else {
+            scene
+                .nearby_items
+                .iter()
+                .map(|s| format!("  - {s}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let metadata_block = if !incoming_metadata.is_null() {
+            let meta_json = serde_json::to_string(incoming_metadata).unwrap_or_default();
+            if is_ru {
+                format!(
+                    "\nОБЩИЙ JSON-БУФЕР `metadata` ОТ ПРЕДЫДУЩЕГО АГЕНТА (ТОЛЬКО ОБЪЕКТЫ И ОПИСАНИЯ, НЕ СУБЪЕКТЫ):\n\
+                     ```json\n{meta_json}\n```\n\
+                     - В `metadata` лежат точные игровые `ref_id`, названия, описания и назначение предметов/объектов для этой задачи (у NPC нет визуального зрения на сырые RefID, поэтому доверяй этим описаниям!).\n\
+                     - ВАЖНО: в `approach_object` / `pickup_item` и в `metadata` используй ТОЛЬКО настоящие hex `0x...` ID из `metadata` или списка `ДОСТУПНЫЕ ПРЕДМЕТЫ` ниже — НИКОГДА не выдумывай текстовые заглушки вроде `throne_hall_cabbage`! Если точного `0x...` `ref_id` нет, используй `scan_nearby_items` + `$found_item_ref_id`.\n\
+                     - Если в `metadata` перечислено НЕСКОЛЬКО конкретных предметов для уборки/взаимодействия (с их настоящими `0x...` `ref_id` и `name`), обработай КАЖДЫЙ из них последовательными парами `approach_object` + `pickup_item` с их точными `item_ref_id` и `item_name` (не ограничивайся одним предметом!).\n\
+                     - Ты также можешь дополнить поле `metadata` описательными данными об объектах/предметах, но НИКОГДА не записывай в `metadata` субъектов/исполнителей или поля маршрутизации (`target_cleaner`, `messenger`, `next_actor`) — для передачи хода существует ТОЛЬКО `next_responsible`."
+                )
+            } else {
+                format!(
+                    "\nSHARED ACTION-GRAPH `metadata` JSON BUFFER FROM PREDECESSOR (OBJECTS & DESCRIPTIONS ONLY, NEVER SUBJECTS):\n\
+                     ```json\n{meta_json}\n```\n\
+                     - `metadata` holds concrete object `ref_id`s, names, descriptions, and purposes for this task (NPCs lack visual sight of raw RefIDs, so rely on these descriptions!).\n\
+                     - IMPORTANT: in `approach_object` / `pickup_item` and `metadata`, ONLY use real hex `0x...` IDs copied verbatim from `metadata` or `AVAILABLE ITEMS` below — NEVER invent placeholder slugs like `throne_hall_cabbage`! If no real `0x...` `ref_id` is available, use `scan_nearby_items` + `$found_item_ref_id`.\n\
+                     - If `metadata` lists MULTIPLE concrete items to clean up or interact with (with real `0x...` `ref_id` and `name`), handle EVERY listed item using sequential `approach_object` + `pickup_item` steps with their exact `item_ref_id` and `item_name` (do not stop after just one item!).\n\
+                     - You may extend `metadata` with additional descriptive object/item notes, but NEVER store subjects/NPCs or delegation-routing keys (`target_cleaner`, `messenger`, `next_actor`) in `metadata` — `next_responsible` is the sole routing field."
+                )
+            }
+        } else if is_ru {
+            "\nОБЩИЙ JSON-БУФЕР `metadata`: ты можешь опционально передать в `execute_action_pipeline.metadata` описательные данные ТОЛЬКО об объектах/предметах (ТОЛЬКО реальные `0x...` `ref_id` из `ДОСТУПНЫЕ ПРЕДМЕТЫ` ниже — никогда не выдумывай текстовые ID! Плюс название, описание, назначение). НИКОГДА не записывай туда субъектов/исполнителей или маршрутизацию — для этого есть `next_responsible`."
+                .to_string()
+        } else {
+            "\nSHARED `metadata` JSON BUFFER: you may optionally pass descriptive OBJECT/ITEM metadata only (ONLY real `0x...` `ref_id`s copied from `AVAILABLE ITEMS` below — never invent placeholder slugs! Plus name, description, purpose) in `execute_action_pipeline.metadata`. NEVER store subjects/actors or routing fields in `metadata` — use `next_responsible` for delegation."
+                .to_string()
+        };
+
+        let sys_dir = if is_ru {
+            format!(
+                "ПЕРЕДАЧА ЭСТАФЕТЫ ДЕЙСТВИЙ (root_plan_id={root_plan_id}, depth={cascade_depth}):\n\
+                 Ты — {spoken_self} ({npc_id}). Собеседник только что передал тебе поручение или отчёт.\n\
+                 КОНТЕКСТ ОТ СОБЕСЕДНИКА:\n{history_block}{chain_of_command_block}{metadata_block}\n\n\
+                 ДОСТУПНЫЕ ПЕРСОНАЖИ В ЛОКАЦИИ (отсортированы от ближайших к тебе; копируй точный `entity_id`, НИКОГДА не выдумывай `0x00000000` и не выбирай себя `{npc_id}`):\n{available_npcs_block}\n\n\
+                 ДОСТУПНЫЕ ПРЕДМЕТЫ В ЛОКАЦИИ (копируй точный hex `0x...` `ref_id`, НИКОГДА не выдумывай текстовые ID):\n{available_items_block}\n\n\
+                 ПРАВИЛА ПЛАНА (`execute_action_pipeline`):\n\
+                 - Составь ТОЛЬКО СВОЙ участок шагов в пределах своей роли.\n\
+                 - ВСЕГДА используй ЧИСТЫЕ hex ID (например `0x000D16E1` из списка выше — никогда не пиши имена и никогда `{npc_id}`) в `steps[*].target` и `next_responsible.entity_id`.\n\
+                 - Если нужно подойти и поговорить с кем-то — ставь `approach_actor` + `talk_to_npc` (`max_turns: 2` для приказов и отчётов).\n\
+                 - ПЕРЕДАЧА СМЫСЛА В `talk_to_npc.question` (БЕЗ «ИКСПОРЧЕННОГО ТЕЛЕФОНА»): если ты обращаешься к персонажу, который НЕ участвовал в предыдущем разговоре, формулируй `question` максимально чётко, прямо и без приукрашиваний — обязательно передай изначальную суть поручения (от кого приказ, ЧТО именно сделать, КАКИЕ предметы/цели и ГДЕ), чтобы собеседник сразу понял задачу и смог её выполнить!\n\
+                 - Если следующий персонаж должен что-то ДЕЛАТЬ (передать приказ, убрать, проверить), укажи `next_responsible`: `{{\"entity_type\": \"npc\", \"entity_id\": \"0x...\"}}`.\n\
+                 - Если задача завершена или ты просто докладываешь о выполнении — ставь `next_responsible: null` (граф завершится автоматически). НИКОГДА не устраивай пинг-понг и не передавай рутинные отчёты случайным коллегам/стражникам!\n\
+                 - Для уборки предметов: если точные `0x...` `ref_id` уже известны из `metadata` или `ДОСТУПНЫЕ ПРЕДМЕТЫ`, ставь напрямую пары `approach_object` + `pickup_item` с точными `0x...` `item_ref_id` для КАЖДОГО предмета (НЕ смешивай `$found_item_ref_id` с конкретными `0x...` ID, иначе они совпадут на одном предмете!). Если ID неизвестны — используй `scan_nearby_items` → `approach_object` (`$found_item_ref_id`) → `pickup_item`. НИКОГДА не вызывай `drop_item` после уборки! Затем подойди и доложи.\n\
+                 - НИКОГДА не используй `report_to_authority` для бытовых отчётов (только для реальных преступлений).\n\
+                 - К {protagonist_name} обращайся по имени (никогда не говори «игрок»).",
+                npc_id = npc.id,
+            )
+        } else {
+            format!(
+                "MULTI-AGENT ACTION GRAPH HANDOFF (root_plan_id={root_plan_id}, depth={cascade_depth}):\n\
+                 You are {spoken_self} ({npc_id}). Your immediate neighbor just approached you and handed off a task/order/report to you.\n\
+                 IMMEDIATE PREDECESSOR CONTEXT (you only know what this person directly told you):\n{history_block}{chain_of_command_block}{metadata_block}\n\n\
+                 AVAILABLE NPCS IN THIS LOCATION (sorted nearest-first from you; copy exact `entity_id`, NEVER invent `0x00000000` or target yourself `{npc_id}`):\n{available_npcs_block}\n\n\
+                 AVAILABLE ITEMS IN THIS LOCATION (copy exact hex `0x...` `ref_id`, NEVER invent placeholder slugs):\n{available_items_block}\n\n\
+                 MANDATORY COMMUNICATION CONTRACT (PASM-ENFORCED):\n\
+                 - Build ONLY YOUR OWN segment of steps up to the boundary of your competence using `execute_action_pipeline`.\n\
+                 - ALWAYS use PURE game entity IDs (e.g. `0x000D16E1` copied verbatim from AVAILABLE NPCS above — NEVER human display names and NEVER `{npc_id}`!) for both `steps[*].target` and `next_responsible.entity_id`.\n\
+                 - When approaching & talking to another NPC, include BOTH `approach_actor` and `talk_to_npc` (`max_turns: 2` for orders/reports) with their exact `entity_id`.\n\
+                 - FAITHFUL RELAY IN `talk_to_npc.question` (ZERO BROKEN TELEPHONE): when addressing a new NPC who was NOT in the previous conversation, write `question` plainly without embellishment — include WHO gave the order, WHAT exact action is required, WHICH specific items/targets, and WHERE so they can act immediately without confusion!\n\
+                 - If you delegate or relay an order requiring another NPC to act next, include `next_responsible`: `{{\"entity_type\": \"npc\", \"entity_id\": \"<exact hex ID>\"}}`.\n\
+                 - If YOU are the final actor or reporting completion of a finished task, set `next_responsible: null` — the graph terminates automatically. NEVER ping-pong or relay finished-chore reports sideways to random coworkers/guards!\n\
+                 - If you need to clean up loose items: when exact `0x...` `ref_id`s are already listed in `metadata` or `AVAILABLE ITEMS`, emit direct `approach_object` + `pickup_item` pairs using each item's exact `0x...` `item_ref_id` (NEVER mix `$found_item_ref_id` with hardcoded `0x...` IDs in the same plan, or both steps may target the same item!). Only use `scan_nearby_items` + `$found_item_ref_id` when exact IDs are unknown. NEVER call `drop_item` after `pickup_item` when cleaning, then `approach_actor` and `talk_to_npc` to report back!\n\
+                 - NEVER use `report_to_authority` for non-crime updates; use `talk_to_npc`.\n\
+                 - Refer to {protagonist_name} by name (never 'player').\n\
+                 {lang_directive}",
+                npc_id = npc.id,
+            )
+        };
+        let composed = self.prompt_engine.compose_with_protagonist_and_lang(
+            &npc,
+            &view,
+            scene,
+            &sys_dir,
+            None,
+            Some(&protagonist_name),
+            Some(&active_lang),
+        );
+        let tools = vec![crate::behavior_protocols::execute_action_pipeline_tool_definition()];
+        let user_msg = if is_ru {
+            format!(
+                "Получено сообщение:\n{}\n\nВызови `execute_action_pipeline` со своим участком действий. Используй ЧИСТЫЕ hex ID (например `0x000D0FF5`) для `target` и `next_responsible.entity_id` (или `next_responsible: null`, если на тебе всё заканчивается).",
+                handoff_dialogue_summary
+            )
+        } else {
+            format!(
+                "Handoff received:\n{}\n\nCall `execute_action_pipeline` now with YOUR segment of the Action Graph. Use PURE game entity IDs (e.g. `0x000D0FF5`) for `target` and `next_responsible.entity_id` (or omit/null `next_responsible` if no further NPC needs to act).",
+                handoff_dialogue_summary
+            )
+        };
+
+        let mut turn_messages: Vec<LlmMessage> = Vec::new();
+        let mut confirmed_null_handoff = is_completion_report;
+        for attempt in 1..=4u8 {
+            let resp = self
+                .llm
+                .generate(LlmRequest {
+                    npc: npc.clone(),
+                    knowledge: view.clone(),
+                    scene: scene.clone(),
+                    user_message: user_msg.clone(),
+                    system_directives: sys_dir.clone(),
+                    available_tools: tools.clone(),
+                    vision_context: None,
+                    history_messages: vec![],
+                    turn_messages: turn_messages.clone(),
+                    state_augmentation: if attempt == 1 {
+                        "PASM HANDOFF CONTRACT: Call `execute_action_pipeline` with valid `steps` AND either `next_responsible: {\"entity_type\": \"npc\", \"entity_id\": \"0x...\"}` (pure hex game ID) or omit/null `next_responsible` to end automatically.".to_string()
+                    } else if confirmed_null_handoff {
+                        format!(
+                            "PASM NULL-HANDOFF CONFIRMATION (attempt {attempt}/4): You previously omitted/nulled `next_responsible`, which terminates the entire multi-agent action graph. Either specify `next_responsible: {{\"entity_type\": \"npc\", \"entity_id\": \"0x...\"}}` if another NPC should act next, OR call `execute_action_pipeline` again with `next_responsible: null` to confirm permanent graph termination."
+                        )
+                    } else {
+                        format!(
+                            "PASM CONTRACT CORRECTION (attempt {attempt}/4): Your previous response violated the handoff contract. Call `execute_action_pipeline` with BOTH `next_responsible.entity_type` (\"npc\") and pure game `next_responsible.entity_id` (e.g. \"0x000D0FF5\", NOT a display name), OR omit/null `next_responsible` if the graph ends with you."
+                        )
+                    },
+                    rendered_system_prompt: Some(composed.full_text.clone()),
+                    conversation_id: None,
+                })
+                .await?;
+
+            if let Some(call) = resp
+                .tool_calls
+                .iter()
+                .find(|c| c.name == crate::behavior_protocols::TOOL_EXECUTE_ACTION_PIPELINE)
+            {
+                let self_target_err = call
+                    .arguments
+                    .get("next_responsible")
+                    .and_then(|v| v.get("entity_id"))
+                    .and_then(|v| v.as_str())
+                    .filter(|eid| eid.trim().eq_ignore_ascii_case(&npc.id))
+                    .map(|eid| {
+                        format!(
+                            "CONTRACT VIOLATION [PASM]: You cannot hand off to YOURSELF ({eid}). Pick another NPC's pure game `entity_id` from the scene list (or omit `next_responsible` if the chain ends with you) and retry `execute_action_pipeline`."
+                        )
+                    })
+                    .or_else(|| {
+                        call.arguments
+                            .get("steps")
+                            .and_then(|v| v.as_array())
+                            .and_then(|steps| {
+                                steps.iter().find_map(|s| {
+                                    let tgt = s.get("target").and_then(|v| v.as_str())?.trim();
+                                    if tgt.eq_ignore_ascii_case(&npc.id) {
+                                        Some(format!(
+                                            "CONTRACT VIOLATION [PASM]: A step targets YOURSELF ({tgt}). Pick another NPC's pure game `entity_id` from the scene list and retry `execute_action_pipeline`."
+                                        ))
+                                    } else {
+                                        None
+                                    }
+                                })
+                            })
+                    });
+                let (known_actors, known_items, item_hints) =
+                    self.collect_known_perception_ids(&npc.id, prior_history);
+                let mut unknown_id_violation = false;
+                let contract_check = if let Some(err) = self_target_err {
+                    Err(err)
+                } else {
+                    match crate::action_graph::validate_action_pipeline_handoff_contract(
+                        &call.arguments,
+                    ) {
+                        Ok(nr) => match crate::action_graph::validate_action_pipeline_known_ids(
+                            &call.arguments,
+                            &known_actors,
+                            &known_items,
+                        ) {
+                            Ok(()) => Ok(nr),
+                            Err(id_err) => {
+                                unknown_id_violation = true;
+                                Err(id_err)
+                            }
+                        },
+                        Err(e) => Err(e),
+                    }
+                };
+                match contract_check
+                {
+                    Ok(_) => {
+                        match crate::action_graph::parse_action_graph_plan(
+                            &npc.id,
+                            &call.arguments,
+                            cascade_depth,
+                        ) {
+                            Ok(mut plan) => {
+                                if plan.next_responsible.is_none()
+                                    && !confirmed_null_handoff
+                                    && attempt < 4
+                                {
+                                    confirmed_null_handoff = true;
+                                    self.debug_cb
+                                        .emit(
+                                            "action_graph:null_handoff_confirm_requested",
+                                            serde_json::json!({
+                                                "root_plan_id": root_plan_id,
+                                                "npc_id": npc.id,
+                                                "actor_name": npc.name,
+                                                "cascade_depth": cascade_depth,
+                                                "nodes_count": plan.nodes.len(),
+                                                "attempt": attempt,
+                                            }),
+                                        )
+                                        .await;
+                                    turn_messages.push(LlmMessage::Assistant {
+                                        content: None,
+                                        tool_calls: vec![call.clone()],
+                                    });
+                                    turn_messages.push(LlmMessage::Tool {
+                                        tool_call_id: call.id.clone(),
+                                        name: call.name.clone(),
+                                        content: serde_json::json!({
+                                            "ok": false,
+                                            "confirmation_required": true,
+                                            "instruction": "PASM EXIT SELF-CHECK: You submitted `execute_action_pipeline` with `next_responsible: null`, which will CLOSE AND TERMINATE this Action Graph after your steps finish. Before closing, verify: (1) Have you included every step/item you intended to handle yourself? (2) Can this Action Graph logically close here, or should you ask someone a clarifying question, report back, or delegate a follow-up step to another NPC (strictly within your own social role & authority — e.g. a servant does not order a Jarl)? If another NPC should act next, call `execute_action_pipeline` again NOW with `next_responsible: {\"entity_type\": \"npc\", \"entity_id\": \"0x...\"}` using their exact hex ID from AVAILABLE NPCS. (3) If everything is complete or you intentionally choose to stop/refuse here, call `execute_action_pipeline` again with `next_responsible: null` to confirm clean termination."
+                                        })
+                                        .to_string(),
+                                    });
+                                    continue;
+                                }
+                                if plan.next_responsible.is_none() && confirmed_null_handoff {
+                                    self.debug_cb
+                                        .emit(
+                                            "action_graph:null_handoff_confirmed",
+                                            serde_json::json!({
+                                                "root_plan_id": root_plan_id,
+                                                "plan_id": plan.plan_id,
+                                                "npc_id": npc.id,
+                                                "cascade_depth": cascade_depth,
+                                                "attempt": attempt,
+                                            }),
+                                        )
+                                        .await;
+                                }
+                                plan.root_plan_id = Some(root_plan_id.to_string());
+                                plan.prior_graph_history = prior_history.to_vec();
+                                self.debug_cb
+                                    .emit(
+                                        "action_graph:handoff_planned",
+                                        serde_json::json!({
+                                            "root_plan_id": root_plan_id,
+                                            "plan_id": plan.plan_id,
+                                            "actor_id": npc.id,
+                                            "actor_name": npc.name,
+                                            "cascade_depth": cascade_depth,
+                                            "nodes_count": plan.nodes.len(),
+                                            "next_responsible": plan.next_responsible,
+                                            "chain_complete": plan.chain_complete,
+                                            "attempt": attempt,
+                                        }),
+                                    )
+                                    .await;
+                                return Ok(Some(plan));
+                            }
+                            Err(parse_err) => {
+                                let err_msg = format!(
+                                    "CONTRACT VIOLATION [PASM]: Action graph validation failed: {parse_err}. Retry `execute_action_pipeline` with valid acyclic steps and valid `next_responsible` contract."
+                                );
+                                self.debug_cb
+                                    .emit(
+                                        "action_graph:contract_violation",
+                                        serde_json::json!({
+                                            "npc_id": npc.id,
+                                            "attempt": attempt,
+                                            "error": err_msg,
+                                            "pasm_retry": true,
+                                        }),
+                                    )
+                                    .await;
+                                turn_messages.push(LlmMessage::Assistant {
+                                    content: None,
+                                    tool_calls: vec![call.clone()],
+                                });
+                                turn_messages.push(LlmMessage::Tool {
+                                    tool_call_id: call.id.clone(),
+                                    name: call.name.clone(),
+                                    content: serde_json::json!({
+                                        "ok": false,
+                                        "contract_violation": true,
+                                        "instruction": err_msg
+                                    })
+                                    .to_string(),
+                                });
+                            }
+                        }
+                    }
+                    Err(contract_err) => {
+                        if unknown_id_violation {
+                            self.debug_cb
+                                .emit(
+                                    "action_graph:unknown_id_rejected",
+                                    serde_json::json!({
+                                        "npc_id": npc.id,
+                                        "phase": "handoff_continuation",
+                                        "attempt": attempt,
+                                        "reason": contract_err,
+                                    }),
+                                )
+                                .await;
+                        }
+                        self.debug_cb
+                            .emit(
+                                "action_graph:contract_violation",
+                                serde_json::json!({
+                                    "npc_id": npc.id,
+                                    "attempt": attempt,
+                                    "error": contract_err,
+                                    "pasm_retry": true,
+                                }),
+                            )
+                            .await;
+                        turn_messages.push(LlmMessage::Assistant {
+                            content: None,
+                            tool_calls: vec![call.clone()],
+                        });
+                        turn_messages.push(LlmMessage::Tool {
+                            tool_call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            content: serde_json::json!({
+                                "ok": false,
+                                "contract_violation": true,
+                                "instruction": contract_err,
+                                "available_nearby_items": item_hints,
+                            })
+                            .to_string(),
+                        });
+                    }
+                }
+            } else {
+                // Agent replied in plain text without calling `execute_action_pipeline` — push PASM correction
+                let err_msg = "CONTRACT VIOLATION [PASM]: You did not call `execute_action_pipeline`. You MUST call `execute_action_pipeline` with your steps AND either `next_responsible: {\"entity_type\": \"npc\", \"entity_id\": \"0x...\"}` (pure game ID) or omit/null `next_responsible` if no further NPC needs to act.";
+                self.debug_cb
+                    .emit(
+                        "action_graph:contract_violation",
+                        serde_json::json!({
+                            "npc_id": npc.id,
+                            "attempt": attempt,
+                            "error": err_msg,
+                            "pasm_retry": true,
+                        }),
+                    )
+                    .await;
+                if !resp.reply_text.trim().is_empty() {
+                    turn_messages.push(LlmMessage::Assistant {
+                        content: Some(resp.reply_text.trim().to_string()),
+                        tool_calls: vec![],
+                    });
+                }
+                turn_messages.push(LlmMessage::User {
+                    content: err_msg.to_string(),
+                });
+            }
+        }
+
+        Ok(None)
+    }
+
     /// M51-2 (journal#908): Generalized NPC-to-NPC dialogue node for `ActionGraphRunner`,
     /// returning a structured `DialogueOutcomeTag` (`Confirmed`, `Denied`, `ReferredTo`,
     /// `Refused`, `Hostile`, `Neutral`) alongside the full `SocialVerificationOutcome`.
@@ -2236,13 +3022,46 @@ impl AgentOrchestrator {
         crate::action_graph::DialogueOutcomeTag,
         Option<String>,
     )> {
+        self.run_npc_to_npc_dialogue_node_with_turns(
+            commit_id,
+            asker_id,
+            target_id,
+            topic,
+            question,
+            location_id,
+            witnesses,
+            current_game_time,
+            2,
+        )
+        .await
+    }
+
+    /// Runs a `TalkToNpc` Action Graph node with explicit `max_turns` (`2` default for orders/reports,
+    /// `3` when a closing reaction is requested; M61-2, journal#1104).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_npc_to_npc_dialogue_node_with_turns(
+        &self,
+        commit_id: &CommitId,
+        asker_id: &EntityId,
+        target_id: &EntityId,
+        topic: &str,
+        question: &str,
+        location_id: &EntityId,
+        witnesses: &[EntityId],
+        current_game_time: f64,
+        max_turns: u8,
+    ) -> DomainResult<(
+        crate::behavior_protocols::SocialVerificationOutcome,
+        crate::action_graph::DialogueOutcomeTag,
+        Option<String>,
+    )> {
         let req = crate::behavior_protocols::SocialVerificationRequest {
             target_npc: target_id.clone(),
             claim_summary: topic.to_string(),
             question_to_ask: question.to_string(),
         };
         let outcome = self
-            .handle_npc_verification_dialogue(
+            .handle_npc_verification_dialogue_with_turns(
                 commit_id,
                 asker_id,
                 target_id,
@@ -2250,6 +3069,7 @@ impl AgentOrchestrator {
                 location_id,
                 witnesses,
                 current_game_time,
+                max_turns,
             )
             .await?;
         let (tag, referred) = classify_dialogue_outcome(&outcome.target_reply_line);
@@ -2275,27 +3095,114 @@ impl AgentOrchestrator {
                 })
                 .to_string(),
             },
+            crate::behavior_protocols::TOOL_PLAN_ACTION => {
+                let intent = call
+                    .arguments
+                    .get("intent")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("perform world action");
+                // M63-1 (journal#1122): Compute exact caller-relative distances sorted nearest-first
+                // from THIS calling NPC (using `world_pos_meters` when present).
+                let fresh_actors = self.live_perception.list_fresh_relative_to(&npc.id);
+                let nearest_actor_id = fresh_actors.first().map(|(o, _)| o.npc_id.clone());
+                let nearest_actor_dist_m = fresh_actors
+                    .first()
+                    .map(|(_, d)| (*d * 10.0).round() / 10.0);
+                let actors: Vec<serde_json::Value> = fresh_actors
+                    .into_iter()
+                    .map(|(obs, dist_m)| {
+                        let rounded = (dist_m * 10.0).round() / 10.0;
+                        serde_json::json!({
+                            "entity_type": "npc",
+                            "entity_id": obs.npc_id,
+                            "name": obs.npc_name,
+                            "distance_meters": rounded,
+                        })
+                    })
+                    .collect();
+                let (items, total_items_in_scope): (Vec<serde_json::Value>, usize) = self
+                    .live_perception
+                    .list_fresh()
+                    .into_iter()
+                    .find(|obs| obs.npc_id.eq_ignore_ascii_case(&npc.id))
+                    .map(|obs| {
+                        let is_int = obs.is_interior;
+                        let mut filtered: Vec<_> = obs
+                            .nearby_items
+                            .into_iter()
+                            .filter(|it| is_int || it.distance_meters <= 15.0)
+                            .collect();
+                        filtered.sort_by(|a, b| {
+                            let a_dyn = a.ref_id.to_ascii_lowercase().starts_with("0xff");
+                            let b_dyn = b.ref_id.to_ascii_lowercase().starts_with("0xff");
+                            b_dyn.cmp(&a_dyn).then_with(|| {
+                                a.distance_meters
+                                    .partial_cmp(&b.distance_meters)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                        });
+                        let total = filtered.len();
+                        // Keep plan_action JSON compact & valid (<= 24 prioritized items; dynamic 0xFF* spawns
+                        // are sorted first, then nearest-first from this NPC). Full cell scan via `scan_nearby_items`.
+                        let preview = filtered
+                            .into_iter()
+                            .take(24)
+                            .map(|it| {
+                                let rounded = (it.distance_meters * 10.0).round() / 10.0;
+                                serde_json::json!({
+                                    "ref_id": it.ref_id,
+                                    "name": it.name,
+                                    "item_kind": it.item_kind,
+                                    "distance_meters": rounded,
+                                })
+                            })
+                            .collect();
+                        (preview, total)
+                    })
+                    .unwrap_or_default();
+                self.debug_cb
+                    .emit(
+                        "perception:caller_relative_distances_computed",
+                        serde_json::json!({
+                            "caller_id": npc.id,
+                            "tool": "plan_action",
+                            "nearest_actor_id": nearest_actor_id,
+                            "nearest_actor_dist_m": nearest_actor_dist_m,
+                            "actors_count": actors.len(),
+                            "items_count": items.len(),
+                        }),
+                    )
+                    .await;
+                serde_json::json!({
+                    "ok": true,
+                    "intent": intent,
+                    "your_own_id_do_not_target_self": npc.id,
+                    "pasm_action_graph_manual": crate::behavior_protocols::ACTION_GRAPH_PASM_MANUAL,
+                    "nearby_actors": actors,
+                    "nearby_items": items,
+                    "nearby_items_total_in_cell": total_items_in_scope,
+                    "next_step": "Now call `execute_action_pipeline` following the exact schema and mandatory `next_responsible` contract above. `nearby_actors` and `nearby_items` are sorted NEAREST-FIRST from YOU (`distance_meters` = distance from YOUR position) — prefer the closest suitable guard/NPC instead of walking across the hall. IMPORTANT: Populate optional `metadata` ONLY with descriptive WORLD OBJECTS/ITEMS (`ref_id`, `name`, `description`, `purpose`) — NEVER put subjects/NPCs or routing fields (`target_cleaner`, `messenger`, `assignee`, `next_actor`) in `metadata`."
+                })
+                .to_string()
+            }
             crate::behavior_protocols::TOOL_SCAN_NEARBY_ACTORS => {
                 let radius = call
                     .arguments
                     .get("radius_meters")
                     .and_then(|v| v.as_f64())
                     .unwrap_or(25.0) as f32;
-                let actors: Vec<serde_json::Value> = self
-                    .live_perception
-                    .list_fresh()
+                let fresh_actors = self.live_perception.list_fresh_relative_to(&npc.id);
+                let actors: Vec<serde_json::Value> = fresh_actors
                     .into_iter()
-                    .filter(|obs| {
-                        !obs.npc_id.eq_ignore_ascii_case(&npc.id)
-                            && obs.distance_to_player_meters <= radius
-                    })
-                    .map(|obs| {
+                    .filter(|(_, dist_m)| *dist_m <= radius)
+                    .map(|(obs, dist_m)| {
+                        let rounded = (dist_m * 10.0).round() / 10.0;
                         serde_json::json!({
                             "id": obs.npc_id,
                             "name": obs.npc_name,
                             "location_id": obs.location_id,
-                            "distance_meters": obs.distance_to_player_meters,
-                            "within_conversation_range": obs.distance_to_player_meters <= 2.5,
+                            "distance_meters": rounded,
+                            "within_conversation_range": dist_m <= 2.5,
                             "in_combat": obs.npc_in_combat,
                         })
                     })
@@ -2311,14 +3218,14 @@ impl AgentOrchestrator {
                     .arguments
                     .get("radius_meters")
                     .and_then(|v| v.as_f64())
-                    .unwrap_or(10.0) as f32;
-                let mut items: Vec<serde_json::Value> = self
-                    .live_perception
-                    .get_fresh(&npc.id)
+                    .unwrap_or(15.0) as f32;
+                let actor_obs = self.live_perception.get_fresh(&npc.id);
+                let is_int = actor_obs.as_ref().is_some_and(|o| o.is_interior);
+                let mut items: Vec<serde_json::Value> = actor_obs
                     .map(|obs| obs.nearby_items)
                     .unwrap_or_default()
                     .into_iter()
-                    .filter(|item| item.distance_meters <= radius)
+                    .filter(|item| is_int || item.distance_meters <= radius)
                     .map(|item| {
                         serde_json::json!({
                             "ref_id": item.ref_id,
@@ -2341,10 +3248,11 @@ impl AgentOrchestrator {
                         if obs.location_id.eq_ignore_ascii_case(&my_loc)
                             && !obs.nearby_items.is_empty()
                         {
+                            let obs_int = obs.is_interior;
                             items = obs
                                 .nearby_items
                                 .into_iter()
-                                .filter(|item| item.distance_meters <= radius)
+                                .filter(|item| obs_int || item.distance_meters <= radius)
                                 .map(|item| {
                                     serde_json::json!({
                                         "ref_id": item.ref_id,
@@ -2362,6 +3270,7 @@ impl AgentOrchestrator {
                 serde_json::json!({
                     "nearby_items": items,
                     "count": items.len(),
+                    "scope": if is_int { "full_interior_cell" } else { "exterior_15m" },
                 })
                 .to_string()
             }
@@ -2786,15 +3695,20 @@ impl AgentOrchestrator {
             .await;
 
         let protagonist_name = self.protagonist_display_name();
-        let proactive_directives =
-            "Initiate a brief, natural in-character remark based on your scheduled reminder.";
-        let rendered_prompt = self.prompt_engine.compose_with_protagonist(
+        let active_lang = self.language_tracker.effective().effective_code;
+        let proactive_directives = if active_lang.eq_ignore_ascii_case("ru") {
+            "Произнеси короткую естественную реплику в образе по своему напоминанию."
+        } else {
+            "Initiate a brief, natural in-character remark based on your scheduled reminder."
+        };
+        let rendered_prompt = self.prompt_engine.compose_with_protagonist_and_lang(
             &npc,
             &knowledge,
             &scene,
             proactive_directives,
             anomaly_tag.as_deref(),
             Some(&protagonist_name),
+            Some(&active_lang),
         );
         self.debug_cb
             .emit(
@@ -2845,7 +3759,7 @@ impl AgentOrchestrator {
         let reply_text = if llm_resp.reply_text.trim().is_empty() {
             "...".to_string()
         } else {
-            llm_resp.reply_text.trim().to_string()
+            self.sanitize_and_normalize_spoken(llm_resp.reply_text.trim())
         };
         self.dialogue_fsm.complete_turn(&cb.npc_id);
 
@@ -3090,13 +4004,15 @@ impl AgentOrchestrator {
         }
 
         let protagonist_name = self.protagonist_display_name();
-        let rendered_prompt = self.prompt_engine.compose_with_protagonist(
+        let active_lang = self.language_tracker.effective().effective_code;
+        let rendered_prompt = self.prompt_engine.compose_with_protagonist_and_lang(
             &npc,
             &knowledge,
             scene,
             &system_directives,
             anomaly_tag.as_deref(),
             Some(&protagonist_name),
+            Some(&active_lang),
         );
         self.debug_cb
             .emit(
@@ -3110,7 +4026,9 @@ impl AgentOrchestrator {
             )
             .await;
 
-        let max_iteration_steps = budget.max_steps_per_turn.max(1);
+        // Internal runaway-loop safety fuse (user directive: no artificial 4-6 step throttle on PASM tool loops).
+        const SAFETY_MAX_ITERATION_STEPS: usize = 30;
+        let max_iteration_steps = SAFETY_MAX_ITERATION_STEPS;
         let (mut current_phase, mut state_augmentation) =
             self.dialogue_fsm
                 .begin_turn(npc_id, anomaly_tag.as_deref(), None);
@@ -3159,6 +4077,7 @@ impl AgentOrchestrator {
         let mut spoken_reply: Option<String> = None;
         let mut native_audio: Option<(String, u64)> = None;
         let mut executed_tool_keys: HashSet<String> = HashSet::new();
+        let mut confirmed_null_handoff: bool = false;
         let mut executed_side_effect_tools: usize = 0;
         let mut relationship_delta: Option<f32> = None;
         let mut new_trait: Option<String> = None;
@@ -3171,8 +4090,16 @@ impl AgentOrchestrator {
             knowledge.nodes.iter().map(|n| n.id.clone()).collect();
 
         for step in 1..=max_iteration_steps {
+            let has_plan_action_obs = turn_messages.iter().any(|m| {
+                matches!(m, LlmMessage::Tool { name, .. } if name == crate::behavior_protocols::TOOL_PLAN_ACTION)
+            });
+            let effective_turn_budget = if has_plan_action_obs {
+                budget.max_context_chars.max(16_000)
+            } else {
+                budget.max_context_chars
+            };
             let (compacted_msgs, dropped_msgs) =
-                compact_turn_messages(&turn_messages, budget.max_context_chars);
+                compact_turn_messages(&turn_messages, effective_turn_budget);
             if dropped_msgs > 0 {
                 turn_messages = compacted_msgs;
                 self.debug_cb
@@ -3289,9 +4216,165 @@ impl AgentOrchestrator {
             // Post-speech PASM ActionDecision phase: we already have the NPC's spoken reply.
             // Execute any side-effecting `ToolKind::Action` call(s) the model chose, or finish cleanly on NONE.
             if current_phase == DialoguePhase::ActionDecision {
+                let mut contract_retry_msgs: Vec<LlmMessage> = Vec::new();
                 for call in &llm_resp.tool_calls {
                     if is_query_tool(&call.name) {
                         continue;
+                    }
+                    if call.name == crate::behavior_protocols::TOOL_EXECUTE_ACTION_PIPELINE {
+                        let (known_actors, known_items, item_hints) =
+                            self.collect_known_perception_ids(&npc.id, &[]);
+                        let mut unknown_id_violation = false;
+                        let validation_err =
+                            crate::action_graph::validate_action_pipeline_handoff_contract(
+                                &call.arguments,
+                            )
+                            .err()
+                            .or_else(|| {
+                                match crate::action_graph::validate_action_pipeline_known_ids(
+                                    &call.arguments,
+                                    &known_actors,
+                                    &known_items,
+                                ) {
+                                    Ok(()) => None,
+                                    Err(e) => {
+                                        unknown_id_violation = true;
+                                        Some(e)
+                                    }
+                                }
+                            })
+                            .or_else(|| {
+                                crate::action_graph::parse_action_graph_plan(
+                                    &npc.id,
+                                    &call.arguments,
+                                    0,
+                                )
+                                .err()
+                                .map(|e| {
+                                    format!(
+                                        "CONTRACT VIOLATION [PASM]: Invalid `execute_action_pipeline` steps ({e}). Retry with valid `ActionKind` steps and `next_responsible`."
+                                    )
+                                })
+                            });
+                        if let Some(contract_err) = validation_err {
+                            if unknown_id_violation {
+                                self.debug_cb
+                                    .emit(
+                                        "action_graph:unknown_id_rejected",
+                                        serde_json::json!({
+                                            "npc_id": npc.id,
+                                            "phase": "action_decision",
+                                            "reason": contract_err,
+                                        }),
+                                    )
+                                    .await;
+                            }
+                            let actor_hint: Vec<String> = self
+                                .live_perception
+                                .list_fresh_relative_to(&npc.id)
+                                .into_iter()
+                                .take(16)
+                                .map(|(o, dist_m)| {
+                                    format!(
+                                        "{} (entity_id: {}, {:.1}m)",
+                                        o.npc_name, o.npc_id, dist_m
+                                    )
+                                })
+                                .collect();
+                            self.debug_cb
+                                .emit(
+                                    "action_graph:contract_violation",
+                                    serde_json::json!({
+                                        "npc_id": npc.id,
+                                        "phase": "action_decision",
+                                        "error": contract_err,
+                                        "pasm_retry": true,
+                                    }),
+                                )
+                                .await;
+                            contract_retry_msgs.push(LlmMessage::Tool {
+                                tool_call_id: call.id.clone(),
+                                name: call.name.clone(),
+                                content: serde_json::json!({
+                                    "ok": false,
+                                    "contract_violation": true,
+                                    "instruction": contract_err,
+                                    "pasm_action_graph_manual": crate::behavior_protocols::ACTION_GRAPH_PASM_MANUAL,
+                                    "available_nearby_actors": actor_hint,
+                                    "available_nearby_items": item_hints,
+                                    "action_required": "Call `execute_action_pipeline` again NOW using exact `entity_id` values from `available_nearby_actors`, exact `ref_id` values from `available_nearby_items`, AND set `next_responsible: {\"entity_type\": \"npc\", \"entity_id\": \"0x...\"}` if another NPC must act next (do NOT reply with plain text)."
+                                })
+                                .to_string(),
+                            });
+                            continue;
+                        }
+                        if matches!(
+                            call.arguments.get("next_responsible"),
+                            None | Some(serde_json::Value::Null)
+                        ) && !confirmed_null_handoff
+                            && step < max_iteration_steps
+                        {
+                            confirmed_null_handoff = true;
+                            let actor_hint: Vec<String> = self
+                                .live_perception
+                                .list_fresh_relative_to(&npc.id)
+                                .into_iter()
+                                .take(16)
+                                .map(|(o, dist_m)| {
+                                    format!(
+                                        "{} (entity_id: {}, {:.1}m)",
+                                        o.npc_name, o.npc_id, dist_m
+                                    )
+                                })
+                                .collect();
+                            self.debug_cb
+                                .emit(
+                                    "action_graph:null_handoff_confirm_requested",
+                                    serde_json::json!({
+                                        "npc_id": npc.id,
+                                        "phase": "action_decision",
+                                        "step": step,
+                                    }),
+                                )
+                                .await;
+                            let talked_target_hint = call
+                                .arguments
+                                .get("steps")
+                                .and_then(|s| s.as_array())
+                                .and_then(|arr| {
+                                    arr.iter().rev().find_map(|st| {
+                                        let k = st.get("kind").and_then(|v| v.as_str())?;
+                                        if k.eq_ignore_ascii_case("talk_to_npc") {
+                                            st.get("target")
+                                                .and_then(|v| v.as_str())
+                                                .filter(|t| crate::action_graph::is_pure_game_entity_id(t))
+                                                .map(ToString::to_string)
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                });
+                            let target_example = talked_target_hint
+                                .as_deref()
+                                .map(|id| format!(
+                                    " Your `talk_to_npc` step targets `{id}` — if they must carry out your order/relay next, pass `next_responsible: {{\"entity_type\": \"npc\", \"entity_id\": \"{id}\"}}`!"
+                                ))
+                                .unwrap_or_default();
+                            contract_retry_msgs.push(LlmMessage::Tool {
+                                tool_call_id: call.id.clone(),
+                                name: call.name.clone(),
+                                content: serde_json::json!({
+                                    "ok": false,
+                                    "confirmation_required": true,
+                                    "instruction": format!(
+                                        "PASM DOUBLE-CHECK: You submitted `execute_action_pipeline` with `next_responsible: null`, which will AUTOMATICALLY CLOSE AND TERMINATE the entire multi-agent action graph after your steps finish.{target_example} Please verify: (1) If another NPC must act next (e.g. someone you are ordering, talking to, or delegating to), call `execute_action_pipeline` again NOW with `next_responsible: {{\"entity_type\": \"npc\", \"entity_id\": \"0x...\"}}` using an exact `entity_id` from `available_nearby_actors`. (2) If NO further NPC should act and you truly intend to END the graph permanently, call `execute_action_pipeline` again with `next_responsible: null` to confirm."
+                                    ),
+                                    "available_nearby_actors": actor_hint
+                                })
+                                .to_string(),
+                            });
+                            continue;
+                        }
                     }
                     let dedup_key = format!("{}:{}", call.name, call.arguments);
                     if !executed_tool_keys.insert(dedup_key) {
@@ -3393,6 +4476,14 @@ impl AgentOrchestrator {
                         }
                     }
                 }
+                if !contract_retry_msgs.is_empty() && step < max_iteration_steps {
+                    turn_messages.push(LlmMessage::Assistant {
+                        content: None,
+                        tool_calls: llm_resp.tool_calls.clone(),
+                    });
+                    turn_messages.extend(contract_retry_msgs);
+                    continue;
+                }
                 break;
             }
 
@@ -3412,8 +4503,16 @@ impl AgentOrchestrator {
                     if is_query_tool(&call.name) {
                         called_read_only = true;
                         let obs_json = self.execute_query_tool(commit_id, &npc, call).await;
+                        // `plan_action` returns the full Action Graph PASM manual (`next_responsible` contract)
+                        // plus all cell-scoped `nearby_actors` and `nearby_items` (~3.5–8 KB). Truncating it to
+                        // 600 chars chops off the entire contract and entity list, causing `next_responsible: null`.
+                        let effective_max_chars = if call.name == "plan_action" {
+                            budget.max_tool_observation_chars.max(12_000)
+                        } else {
+                            budget.max_tool_observation_chars
+                        };
                         let (bounded_obs, dropped_chars) =
-                            prune_tool_observation(&obs_json, budget.max_tool_observation_chars);
+                            prune_tool_observation(&obs_json, effective_max_chars);
                         if dropped_chars > 0 {
                             self.debug_cb
                                 .emit(
@@ -3423,7 +4522,7 @@ impl AgentOrchestrator {
                                         "tool": call.name,
                                         "original_chars": obs_json.chars().count(),
                                         "dropped_chars": dropped_chars,
-                                        "max_tool_observation_chars": budget.max_tool_observation_chars,
+                                        "max_tool_observation_chars": effective_max_chars,
                                     }),
                                 )
                                 .await;
@@ -3544,6 +4643,123 @@ impl AgentOrchestrator {
                         continue;
                     }
 
+                    if call.name == crate::behavior_protocols::TOOL_EXECUTE_ACTION_PIPELINE {
+                        let (known_actors, known_items, item_hints) =
+                            self.collect_known_perception_ids(&npc.id, &[]);
+                        let mut unknown_id_violation = false;
+                        let contract_err_opt =
+                            crate::action_graph::validate_action_pipeline_handoff_contract(
+                                &call.arguments,
+                            )
+                            .err()
+                            .or_else(|| {
+                                match crate::action_graph::validate_action_pipeline_known_ids(
+                                    &call.arguments,
+                                    &known_actors,
+                                    &known_items,
+                                ) {
+                                    Ok(()) => None,
+                                    Err(e) => {
+                                        unknown_id_violation = true;
+                                        Some(e)
+                                    }
+                                }
+                            });
+                        if let Some(contract_err) = contract_err_opt {
+                            if unknown_id_violation {
+                                self.debug_cb
+                                    .emit(
+                                        "action_graph:unknown_id_rejected",
+                                        serde_json::json!({
+                                            "npc_id": npc.id,
+                                            "phase": current_phase.as_str(),
+                                            "reason": contract_err,
+                                        }),
+                                    )
+                                    .await;
+                            }
+                            self.debug_cb
+                                .emit(
+                                    "action_graph:contract_violation",
+                                    serde_json::json!({
+                                        "npc_id": npc.id,
+                                        "phase": current_phase.as_str(),
+                                        "error": contract_err,
+                                        "pasm_retry": true,
+                                    }),
+                                )
+                                .await;
+                            called_read_only = true;
+                            tool_results.push(LlmMessage::Tool {
+                                tool_call_id: call.id.clone(),
+                                name: call.name.clone(),
+                                content: serde_json::json!({
+                                    "ok": false,
+                                    "contract_violation": true,
+                                    "instruction": contract_err,
+                                    "available_nearby_items": item_hints,
+                                })
+                                .to_string(),
+                            });
+                            continue;
+                        }
+                        if matches!(
+                            call.arguments.get("next_responsible"),
+                            None | Some(serde_json::Value::Null)
+                        ) && !confirmed_null_handoff
+                            && step < max_iteration_steps
+                        {
+                            confirmed_null_handoff = true;
+                            self.debug_cb
+                                .emit(
+                                    "action_graph:null_handoff_confirm_requested",
+                                    serde_json::json!({
+                                        "npc_id": npc.id,
+                                        "phase": current_phase.as_str(),
+                                        "step": step,
+                                    }),
+                                )
+                                .await;
+                            let talked_target_hint = call
+                                .arguments
+                                .get("steps")
+                                .and_then(|s| s.as_array())
+                                .and_then(|arr| {
+                                    arr.iter().rev().find_map(|st| {
+                                        let k = st.get("kind").and_then(|v| v.as_str())?;
+                                        if k.eq_ignore_ascii_case("talk_to_npc") {
+                                            st.get("target")
+                                                .and_then(|v| v.as_str())
+                                                .filter(|t| crate::action_graph::is_pure_game_entity_id(t))
+                                                .map(ToString::to_string)
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                });
+                            let target_example = talked_target_hint
+                                .as_deref()
+                                .map(|id| format!(
+                                    " Your `talk_to_npc` step targets `{id}` — if they must carry out your order/relay next, pass `next_responsible: {{\"entity_type\": \"npc\", \"entity_id\": \"{id}\"}}`!"
+                                ))
+                                .unwrap_or_default();
+                            called_read_only = true;
+                            tool_results.push(LlmMessage::Tool {
+                                tool_call_id: call.id.clone(),
+                                name: call.name.clone(),
+                                content: serde_json::json!({
+                                    "ok": false,
+                                    "confirmation_required": true,
+                                    "instruction": format!(
+                                        "PASM EXIT SELF-CHECK: You submitted `execute_action_pipeline` with `next_responsible: null`, which will CLOSE AND TERMINATE this Action Graph after your steps finish.{target_example} Before closing, verify: (1) Have you included every step/item you intended to handle yourself? (2) Can this Action Graph logically close here, or should you ask someone a clarifying question, report back, or delegate a follow-up step to another NPC (strictly within your own social role & authority)? If another NPC must act next, call `execute_action_pipeline` again NOW with `next_responsible: {{\"entity_type\": \"npc\", \"entity_id\": \"0x...\"}}` using their exact hex ID. (3) If everything is complete or you intentionally choose to stop/refuse here, call `execute_action_pipeline` again with `next_responsible: null` to confirm clean termination."
+                                    )
+                                })
+                                .to_string(),
+                            });
+                            continue;
+                        }
+                    }
+
                     match self.mcp.validate_and_translate(&npc, scene, call).await {
                         Ok(cmd) => {
                             self.debug_cb
@@ -3559,14 +4775,33 @@ impl AgentOrchestrator {
                             commands.push(cmd);
                             called_side_effect = true;
                             executed_side_effect_tools += 1;
-                            tool_results.push(LlmMessage::Tool {
-                                tool_call_id: call.id.clone(),
-                                name: call.name.clone(),
-                                content: serde_json::json!({
+                            let obs_json = if call.name
+                                == crate::behavior_protocols::TOOL_EXECUTE_ACTION_PIPELINE
+                            {
+                                let is_ru = self
+                                    .language_tracker
+                                    .effective()
+                                    .effective_code
+                                    .eq_ignore_ascii_case("ru");
+                                serde_json::json!({
+                                    "ok": true,
+                                    "status": "queued_after_your_reply",
+                                    "chronology_note": if is_ru {
+                                        "План действий ПОСТАВЛЕН В ОЧЕРЕДЬ и начнётся только ПОСЛЕ твоих слов! Ты ЕЩЁ НЕ подошёл и ЕЩЁ НЕ отдал приказ — говори в будущем/настоящем времени («Сейчас позову стражника», «Сию минуту разберёмся»), НИКОГДА не говори в прошедшем («я уже приказал»)."
+                                    } else {
+                                        "Your action pipeline is QUEUED and will begin ONLY AFTER you finish speaking! You have NOT walked over or given the order yet — speak in future/present intent ('I'll call a guard right now'), NEVER in past tense ('I already ordered them')."
+                                    }
+                                })
+                            } else {
+                                serde_json::json!({
                                     "ok": true,
                                     "status": "dispatched"
                                 })
-                                .to_string(),
+                            };
+                            tool_results.push(LlmMessage::Tool {
+                                tool_call_id: call.id.clone(),
+                                name: call.name.clone(),
+                                content: obs_json.to_string(),
                             });
                         }
                         Err(err) => {
@@ -3643,7 +4878,7 @@ impl AgentOrchestrator {
         }
 
         self.dialogue_fsm.complete_turn(npc_id);
-        let final_reply_text = crate::strip_stage_directions(
+        let final_reply_text = self.sanitize_and_normalize_spoken(
             &spoken_reply.unwrap_or_else(|| "...".to_string()),
         );
 
@@ -3949,13 +5184,15 @@ impl AgentOrchestrator {
             .and_then(|live_obs| format_anomaly_tag(&live_obs));
 
         let protagonist_name = self.protagonist_display_name();
-        let rendered_prompt = self.prompt_engine.compose_with_protagonist(
+        let active_lang = self.language_tracker.effective().effective_code;
+        let rendered_prompt = self.prompt_engine.compose_with_protagonist_and_lang(
             &npc,
             &knowledge,
             scene,
             &system_directives,
             anomaly_tag.as_deref(),
             Some(&protagonist_name),
+            Some(&active_lang),
         );
         let (npc_thread, _) = self.npc_sessions.get_or_create_thread(
             npc_id,

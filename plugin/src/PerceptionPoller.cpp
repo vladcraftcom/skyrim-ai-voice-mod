@@ -187,12 +187,18 @@ void PerceptionPoller::PollOnMainThread() {
         }
     }
 
-    constexpr float kMaxScanMeters = 35.0f;
+    // 3-tier scope-based NPC visibility (journal#1057):
+    // 1. Interior cell (e.g. Dragonsreach): entire interior cell (no distance cap, strictly same cell).
+    // 2. Exterior inside a city/settlement: full city/hold scope (150m).
+    // 3. Exterior wilderness outside any city: 20m radius.
+    const bool isCityExterior = !isInterior && !locationId.empty()
+        && locationId != "skyrim" && locationId != "wilderness";
+    const float effectiveMaxScanMeters = isInterior ? 1000.0f : (isCityExterior ? 150.0f : 20.0f);
     constexpr float kSightMeters = 30.0f;
     constexpr float kHearClearMeters = 18.0f;
     constexpr float kHearWallMeters = kHearClearMeters * WitnessResolver::kWallHearingAttenuation;
     constexpr float kCorpseSightMeters = 15.0f;
-    constexpr size_t kMaxLivingNpcs = 16;
+    const size_t kMaxLivingNpcs = (isInterior || isCityExterior) ? 32 : 16;
 
     std::vector<ActorCandidate> living;
     std::vector<ActorCandidate> corpses;
@@ -219,7 +225,7 @@ void PerceptionPoller::PollOnMainThread() {
         const float dy = pos.y - playerPos.y;
         const float dz = pos.z - playerPos.z;
         const float distMeters = std::sqrt(dx * dx + dy * dy + dz * dz) / WitnessResolver::kUnitsPerMeter;
-        if (distMeters > kMaxScanMeters) {
+        if (distMeters > effectiveMaxScanMeters) {
             continue;
         }
 
@@ -243,59 +249,68 @@ void PerceptionPoller::PollOnMainThread() {
         living.resize(kMaxLivingNpcs);
     }
 
-    // M54-3 (journal#934, #946): Scan loose pickupable ground references once per tick (within 15m of player)
-    // so each living NPC receives up to 12 closest loose items within 10m of that NPC.
+    // M54-3 & M60 (journal#934, #1057): Scope-based loose item visibility:
+    // - Interior cell (`isInterior == true`): scan the ENTIRE interior cell (`playerCell->ForEachReference`)
+    //   so every NPC inside the room/hall sees the RefIDs of all loose pickupable items in the cell.
+    // - Exterior (`isInterior == false`): scan within 35m of player so each nearby NPC receives
+    //   all loose items within 15.0m of that NPC.
     struct GroundItemCandidate {
         std::string refId;
         std::string name;
         std::string kind;
         RE::NiPoint3 pos;
+        bool isDynamicSpawn;
     };
     std::vector<GroundItemCandidate> groundItems;
-    if (auto* tes = RE::TES::GetSingleton()) {
-        constexpr float kItemScanRadiusUnits = 15.0f * WitnessResolver::kUnitsPerMeter;
-        tes->ForEachReferenceInRange(player, kItemScanRadiusUnits, [&](RE::TESObjectREFR* ref) {
-            if (!ref || ref->IsDisabled() || ref->IsDeleted()) {
-                return RE::BSContainer::ForEachResult::kContinue;
-            }
-            if (isInterior && ref->GetParentCell() != playerCell) {
-                return RE::BSContainer::ForEachResult::kContinue;
-            }
-            auto* base = ref->GetBaseObject();
-            if (!base) {
-                return RE::BSContainer::ForEachResult::kContinue;
-            }
-            const char* kindStr = nullptr;
-            switch (base->GetFormType()) {
-                case RE::FormType::Weapon: kindStr = "weapon"; break;
-                case RE::FormType::Armor: kindStr = "armor"; break;
-                case RE::FormType::Misc: kindStr = "misc"; break;
-                case RE::FormType::AlchemyItem: kindStr = "potion"; break;
-                case RE::FormType::Book: kindStr = "book"; break;
-                case RE::FormType::KeyMaster: kindStr = "key"; break;
-                case RE::FormType::Ingredient: kindStr = "ingredient"; break;
-                case RE::FormType::Ammo: kindStr = "ammo"; break;
-                case RE::FormType::SoulGem: kindStr = "soulgem"; break;
-                default: break;
-            }
-            if (!kindStr) {
-                return RE::BSContainer::ForEachResult::kContinue;
-            }
-            const char* itemNameRaw = ref->GetName();
-            if (!itemNameRaw || itemNameRaw[0] == '\0') {
-                return RE::BSContainer::ForEachResult::kContinue;
-            }
-            groundItems.push_back({
-                WitnessResolver::FormatFormId(ref->GetFormID()),
-                std::string(itemNameRaw),
-                std::string(kindStr),
-                ref->GetPosition()
-            });
-            if (groundItems.size() >= 48) {
-                return RE::BSContainer::ForEachResult::kStop;
-            }
+    auto collectItemRef = [&](RE::TESObjectREFR* ref) -> RE::BSContainer::ForEachResult {
+        if (!ref || ref->IsDisabled() || ref->IsDeleted()) {
             return RE::BSContainer::ForEachResult::kContinue;
+        }
+        if (isInterior && ref->GetParentCell() != playerCell) {
+            return RE::BSContainer::ForEachResult::kContinue;
+        }
+        auto* base = ref->GetBaseObject();
+        if (!base) {
+            return RE::BSContainer::ForEachResult::kContinue;
+        }
+        const char* kindStr = nullptr;
+        switch (base->GetFormType()) {
+            case RE::FormType::Weapon: kindStr = "weapon"; break;
+            case RE::FormType::Armor: kindStr = "armor"; break;
+            case RE::FormType::Misc: kindStr = "misc"; break;
+            case RE::FormType::AlchemyItem: kindStr = "potion"; break;
+            case RE::FormType::Book: kindStr = "book"; break;
+            case RE::FormType::KeyMaster: kindStr = "key"; break;
+            case RE::FormType::Ingredient: kindStr = "ingredient"; break;
+            case RE::FormType::Ammo: kindStr = "ammo"; break;
+            case RE::FormType::SoulGem: kindStr = "soulgem"; break;
+            default: break;
+        }
+        if (!kindStr) {
+            return RE::BSContainer::ForEachResult::kContinue;
+        }
+        const char* itemNameRaw = ref->GetName();
+        if (!itemNameRaw || itemNameRaw[0] == '\0') {
+            return RE::BSContainer::ForEachResult::kContinue;
+        }
+        const RE::FormID fid = ref->GetFormID();
+        groundItems.push_back({
+            WitnessResolver::FormatFormId(fid),
+            std::string(itemNameRaw),
+            std::string(kindStr),
+            ref->GetPosition(),
+            (fid & 0xFF000000u) == 0xFF000000u
         });
+        if (groundItems.size() >= 256) {
+            return RE::BSContainer::ForEachResult::kStop;
+        }
+        return RE::BSContainer::ForEachResult::kContinue;
+    };
+    if (isInterior) {
+        playerCell->ForEachReference(collectItemRef);
+    } else if (auto* tes = RE::TES::GetSingleton()) {
+        constexpr float kExteriorItemScanRadiusUnits = 35.0f * WitnessResolver::kUnitsPerMeter;
+        tes->ForEachReferenceInRange(player, kExteriorItemScanRadiusUnits, collectItemRef);
     }
 
     std::ostringstream sig;
@@ -345,7 +360,9 @@ void PerceptionPoller::PollOnMainThread() {
             }
         }
 
-        // Collect closest loose ground items within 10m of this NPC (max 12)
+        // Collect loose ground items for this NPC:
+        // - Interior cell: ALL loose items in the entire interior cell (dynamic 0xFF* spawns prioritized first).
+        // - Exterior: all loose items within 15.0m of this NPC.
         struct NpcNearbyItem {
             const GroundItemCandidate* item;
             float distMeters;
@@ -355,14 +372,19 @@ void PerceptionPoller::PollOnMainThread() {
             const auto npcPos = npc->GetPosition();
             for (const auto& gi : groundItems) {
                 const float dM = npcPos.GetDistance(gi.pos) / WitnessResolver::kUnitsPerMeter;
-                if (dM <= 10.0f) {
+                if (isInterior || dM <= 15.0f) {
                     npcNearbyItems.push_back({ &gi, dM });
                 }
             }
             std::sort(npcNearbyItems.begin(), npcNearbyItems.end(),
-                [](const NpcNearbyItem& a, const NpcNearbyItem& b) { return a.distMeters < b.distMeters; });
-            if (npcNearbyItems.size() > 12) {
-                npcNearbyItems.resize(12);
+                [](const NpcNearbyItem& a, const NpcNearbyItem& b) {
+                    if (a.item->isDynamicSpawn != b.item->isDynamicSpawn) {
+                        return a.item->isDynamicSpawn > b.item->isDynamicSpawn;
+                    }
+                    return a.distMeters < b.distMeters;
+                });
+            if (!isInterior && npcNearbyItems.size() > 32) {
+                npcNearbyItems.resize(32);
             }
         }
 
@@ -403,6 +425,11 @@ void PerceptionPoller::PollOnMainThread() {
         if (!voiceTypeId.empty()) {
             arr << "\"voice_type\":\"" << EscapeJsonStr(voiceTypeId) << "\",";
         }
+        const auto npcWorldPos = npc->GetPosition();
+        const float wx = npcWorldPos.x / WitnessResolver::kUnitsPerMeter;
+        const float wy = npcWorldPos.y / WitnessResolver::kUnitsPerMeter;
+        const float wz = npcWorldPos.z / WitnessResolver::kUnitsPerMeter;
+
         arr << "\"npc_name\":\"" << EscapeJsonStr(npcName) << "\","
             << "\"location_id\":\"" << EscapeJsonStr(locationId) << "\","
             << "\"is_interior\":" << (isInterior ? "true" : "false") << ","
@@ -410,6 +437,7 @@ void PerceptionPoller::PollOnMainThread() {
             << "\"can_hear_player\":" << (canHearPlayer ? "true" : "false") << ","
             << "\"detection_level\":" << detectionLevel << ","
             << "\"distance_to_player_meters\":" << cand.distMeters << ","
+            << "\"world_pos_meters\":[" << wx << "," << wy << "," << wz << "],"
             << "\"player_is_sneaking\":" << (playerSneaking ? "true" : "false") << ","
             << "\"player_weapon_drawn\":" << (playerWeaponDrawn ? "true" : "false") << ","
             << "\"player_in_combat\":" << (playerInCombat ? "true" : "false") << ","

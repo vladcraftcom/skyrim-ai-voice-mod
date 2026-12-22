@@ -1,4 +1,5 @@
 #include "SidecarClient.h"
+#include "VanillaAiInterceptor.h"
 #include "GameCommandExecutor.h"
 #include "RE/Skyrim.h"
 #include "RE/S/SendHUDMessage.h"
@@ -281,6 +282,30 @@ void SidecarClient::SendCommandAck(const std::string& requestId, const std::stri
         << "\"success\":" << (success ? "true" : "false") << ","
         << "\"detail\":\"" << EscapeJson(detail) << "\","
         << "\"data\":" << (dataJson.empty() ? "{}" : dataJson) << "}}}";
+    EnqueueJson(oss.str());
+}
+
+void SidecarClient::SendWatchedActorCallback(
+    const std::string& planId,
+    const std::string& actorId,
+    const std::string& eventKind,
+    const std::string& detail,
+    float distanceMeters,
+    const std::string& dataJson,
+    double gameTimeHours)
+{
+    std::ostringstream oss;
+    oss << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":" << gameTimeHours << ",\"body\":{"
+        << "\"type\":\"watched_actor_callback\",\"payload\":{"
+        << "\"plan_id\":\"" << EscapeJson(planId) << "\","
+        << "\"actor_id\":\"" << EscapeJson(actorId) << "\","
+        << "\"event_kind\":\"" << EscapeJson(eventKind) << "\","
+        << "\"detail\":\"" << EscapeJson(detail) << "\",";
+    if (distanceMeters >= 0.0f) {
+        oss << "\"distance_m\":" << distanceMeters << ",";
+    }
+    oss << "\"data\":" << (dataJson.empty() ? "{}" : dataJson) << ","
+        << "\"game_time_hours\":" << gameTimeHours << "}}}";
     EnqueueJson(oss.str());
 }
 
@@ -618,6 +643,7 @@ void SidecarClient::WorkerLoop() {
                 );
                 if (err != NO_ERROR) {
                     if (connAlive.exchange(false)) {
+                        VanillaAiInterceptor::GetSingleton()->ReleaseAllLeases(true);
                         WriteSidecarLog("WebSocket receive ended (err=" + std::to_string(err) + "), reconnecting...");
                     }
                     queueCv_.notify_all();

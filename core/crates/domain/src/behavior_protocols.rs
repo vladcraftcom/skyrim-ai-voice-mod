@@ -16,6 +16,13 @@ use crate::protocol::GameCommand;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+/// On-demand PASM progressive-disclosure query tool (`journal#1052`):
+/// Instead of bloating every NPC's system prompt with the full Action Graph manual,
+/// an NPC calls `plan_action({ intent })` whenever it decides to physically act in the world
+/// and receives the full Action Graph framework instructions, live nearby actors/items,
+/// and mandatory typed `next_responsible` handoff contract fresh at the end of its context.
+pub const TOOL_PLAN_ACTION: &str = "plan_action";
+
 /// Universal game-agnostic MCP tool for composing and executing a bounded multi-step
 /// NPC action pipeline (DAG of physical, social, and world primitives).
 pub const TOOL_EXECUTE_ACTION_PIPELINE: &str = "execute_action_pipeline";
@@ -33,21 +40,56 @@ pub const TOOL_SCAN_NEARBY_ITEMS: &str = "scan_nearby_items";
 /// (compiles directly into a 3-node `ActionGraphPlan`).
 pub const TOOL_VERIFY_CLAIM_WITH_NPC: &str = "verify_claim_with_npc";
 
-/// Concise, non-prescriptive game-agnostic behavioral protocol explaining what an
-/// action pipeline is and giving brief illustrative examples (never rigid obligations).
+/// Minimal system-prompt directive using Progressive Disclosure (`journal#1052`).
+/// Keeps ordinary dialogue prompts lean; full Action Graph framework instructions and
+/// live target IDs are augmented on demand via `plan_action`.
 pub const BEHAVIORAL_PIPELINE_PROTOCOL_DIRECTIVE: &str = "\
-BEHAVIORAL ACTION PIPELINES (OPTIONAL WORLD-INTERACTION PRIMITIVE):
+WORLD ACTIONS (ON-DEMAND PASM TOOL):
 - You are a living person in this world, not a static chatbot. For ordinary conversation, simply speak naturally in-character.
-- Whenever a situation genuinely motivates you to ACT in the world (not just talk), you may optionally compose a short multi-step action pipeline (up to 5 steps) via `execute_action_pipeline`, or inspect who is nearby with `scan_nearby_actors`.
-- Illustrative examples of scenarios where a pipeline can make sense (examples only — never mandatory; choose freely based on your character):
-  * Verifying a suspicious or high-stakes claim with a third party (`approach_actor` -> `talk_to_npc` -> if denied, `confront_player`).
-  * Delegating a task to a subordinate or peer (`call_actor_over` -> `talk_to_npc`).
-  * Retreating from danger or fetching help (`flee_from` -> `approach_actor` guard/ally -> `report_to_authority`).
-  * Warning an ally or passing urgent news to another nearby person (`approach_actor` -> `talk_to_npc`).
-  * Picking up a dropped or loose object nearby: first call `scan_nearby_items` to get its exact `ref_id`, then compose `approach_object` -> `pickup_item` (optionally followed by `confront_player` to thank or comment).
-  * Idle NPC-to-NPC small-talk & ambient communication (`approach_actor` -> `talk_to_npc`): even when no fresh local crisis has arrived, living townsfolk and guards may naturally strike up a short grounded conversation about weather, rising prices/taxes, their daily shift or boredom, or broader world history and politics.
-- Optional movement `pace` on locomotion steps: `walk` for calm errands, `run` for urgent personal news (e.g. a family emergency or dismissal), `sprint` for immediate danger/attacks.
-- If you trigger a pipeline, say 1 brief natural in-character sentence and NEVER narrate tool names, steps, or mechanics aloud.";
+- Whenever you genuinely decide to ACT in the world (walk to someone, delegate/relay an order, verify a claim, search/pick up/drop items, trade/pay gold, flee, fight), call `plan_action` first to receive the available action primitives, exact nearby NPC/item IDs, and handoff contract, then compose your steps with `execute_action_pipeline`.
+- If you trigger an action, say 1 brief natural in-character sentence and NEVER narrate tool names, steps, or mechanics aloud.";
+
+/// Native Russian single-language version of `BEHAVIORAL_PIPELINE_PROTOCOL_DIRECTIVE` (M61-1, journal#1103).
+pub const BEHAVIORAL_PIPELINE_PROTOCOL_DIRECTIVE_RU: &str = "\
+ДЕЙСТВИЯ В МИРЕ (ИНСТРУМЕНТ ПО ЗАПРОСУ):
+- Ты живой человек в этом мире, а не чат-бот. В обычной беседе просто говори естественно от лица персонажа.
+- Когда ты действительно решаешь ДЕЙСТВОВАТЬ в мире (подойти к кому-то, передать приказ, проверить слух, найти/подобрать/бросить предмет, передать золото, убежать или вступить в бой), сначала вызови `plan_action`, чтобы получить точные ID ближайших персонажей/предметов и правила цепочки действий, а затем составь шаги через `execute_action_pipeline`.
+- Запуская действие, скажи 1 короткую живую реплику в образе и НИКОГДА не озвучивай вслух названия инструментов, шагов или игровых механик.";
+
+/// Returns the world-action directive in the active launcher/session language (`ru` vs `en`).
+pub fn behavioral_pipeline_protocol_directive(lang: &str) -> &'static str {
+    if lang.trim().eq_ignore_ascii_case("ru") {
+        BEHAVIORAL_PIPELINE_PROTOCOL_DIRECTIVE_RU
+    } else {
+        BEHAVIORAL_PIPELINE_PROTOCOL_DIRECTIVE
+    }
+}
+
+/// Full PASM-augmented Action Graph Framework manual returned on demand by `plan_action` (`journal#1052`).
+pub const ACTION_GRAPH_PASM_MANUAL: &str = "\
+ACTION GRAPH FRAMEWORK & MANDATORY HANDOFF CONTRACT (PASM AUGMENTATION):
+1. Build ONLY YOUR OWN segment (1-16 acyclic steps) via `execute_action_pipeline` up to the boundary of your competence.
+2. Available atomic step `kind` primitives (every physical/dialogue step waits automatically for completion — NEVER add filler wait steps):
+   - `approach_actor` { target, pace: walk|run|sprint } — YOU walk to another NPC (use exact RefID like '0x000D0FF5' from `nearby_actors` below).
+   - `call_actor_over` { target, pace } — summon a subordinate to walk to you.
+   - `talk_to_npc` { target, topic, question, max_turns } — hold a bounded multi-turn conversation after arriving.
+   - `scan_nearby_items` { query?, radius_m } — find loose ground items (omit `query` for general clutter/trash; binds `$found_item_ref_id` & `$found_item_name`).
+   - `approach_object` { item_ref_id, item_name, pace } — walk to a loose item (ALWAYS place before `pickup_item`).
+   - `pickup_item` { item_ref_id, item_name } — pick up the loose item into your inventory.
+   - `drop_item` { item_name, count } | `transfer_item` { target, item_name, count, direction: give|take } | `transfer_currency` { target, amount, direction: give|request }.
+   - `branch_condition` { expr, on_true, on_false } | `confront_player` | `report_to_authority` | `flee_from` | `attack_target` | `speak_ambient`.
+3. MANDATORY MULTI-AGENT HANDOFF CONTRACT (`next_responsible`):
+   - ALWAYS use PURE GAME ENTITY IDs (e.g. `\"0x000D0FF5\"` copied verbatim from `nearby_actors` below) for BOTH `steps[*].target` AND `next_responsible.entity_id` — NEVER pass display names like `\"Whiterun Guard\"` or `\"Герда\"`!
+   - Whenever another NPC must act, relay, clean up, or verify next after your steps, pass BOTH fields:
+     `\"next_responsible\": {\"entity_type\": \"npc\", \"entity_id\": \"<exact hex ID like 0x000D0FF5>\"}`.
+   - When NO further NPC needs to act after your steps, simply OMIT `next_responsible` (or set it to `null`) — the graph terminates automatically!
+   - NEVER put `scan_nearby_actors` or meta markers inside `steps`.
+   - `nearby_actors` and `nearby_items` are sorted NEAREST-FIRST from YOU (`distance_meters` = distance from YOUR current position). When calling over or delegating to a generic role (e.g. a guard), prefer the closest one unless you have a specific reason to walk across the room.
+4. SHARED GRAPH `metadata` JSON BUFFER — OBJECTS & DESCRIPTIVE DATA ONLY (NEVER SUBJECTS OR ROUTING):
+   - `execute_action_pipeline` accepts an optional free-form JSON `metadata` field (object, array of objects, or nested JSON) carried edge-by-edge across `next_responsible` handoffs.
+   - STRICT RULE: `metadata` describes ONLY world OBJECTS / items / descriptive context (e.g. `target_items` with exact `ref_id`, human-readable `name`, `description`, `purpose`, or location notes). NEVER put SUBJECTS (actors/NPCs) or workflow-routing fields (`target_cleaner`, `messenger`, `assignee`, `next_actor`, `next_responsible`) into `metadata` — `next_responsible` is the SOLE field for delegation routing, and spoken dialogue conveys who to summon next.
+   - NPCs lack visual sight of raw RefIDs: always include `name` + `description` + `purpose` alongside every item `ref_id` (e.g. `{\"target_items\": [{\"ref_id\": \"0xFF000DD9\", \"name\": \"Cabbage\", \"description\": \"on the throne hall floor\", \"purpose\": \"pick up trash\"}, {\"ref_id\": \"0xFF000DDB\", \"name\": \"Sweet Roll\", \"description\": \"on the throne hall floor\", \"purpose\": \"pick up trash\"}]}`).
+   - Any downstream NPC can READ `metadata` for exact object IDs & descriptions AND WRITE/EXTEND `metadata` with additional descriptive object notes.";
 
 /// Backward-compatible alias for `BEHAVIORAL_PIPELINE_PROTOCOL_DIRECTIVE`.
 pub const COGNITIVE_CLAIM_VERIFICATION_PROTOCOL_DIRECTIVE: &str =
@@ -82,11 +124,113 @@ pub struct SocialVerificationOutcome {
     pub fact_node_id: EntityId,
 }
 
+/// Returns the on-demand PASM progressive-disclosure query `ToolDefinition` for `plan_action` (`journal#1052`).
+pub fn plan_action_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: TOOL_PLAN_ACTION.into(),
+        description: "Call this FIRST whenever you decide to perform physical or multi-step world actions (walk to an NPC, delegate/relay an order, search/pick up items, transfer gold/items, flee, fight). Returns the full Action Graph framework instructions, exact nearby NPC/item IDs, and mandatory handoff contract so you can call `execute_action_pipeline` accurately.".into(),
+        kind: ToolKind::Query,
+        parameters_schema: json!({
+            "type": "object",
+            "properties": {
+                "intent": {
+                    "type": "string",
+                    "description": "Brief summary of the physical/social action you intend to perform."
+                }
+            },
+            "required": ["intent"]
+        }),
+    }
+}
+
 /// Returns the universal game-agnostic MCP `ToolDefinition` for `execute_action_pipeline`.
 pub fn execute_action_pipeline_tool_definition() -> ToolDefinition {
+    let next_responsible_schema = json!({
+        "type": ["object", "null"],
+        "description": "MANDATORY CONTRACT when another NPC must act/verify next: object with BOTH required fields {\"entity_type\": \"npc\", \"entity_id\": \"<pure game hex ID like 0x000D0FF5 — NEVER a display name>\"}. Omit or set to null when no further NPC needs to act (graph terminates automatically).",
+        "properties": {
+            "entity_type": {
+                "type": "string",
+                "enum": ["npc"],
+                "description": "Required entity type of the next responsible party (currently 'npc')."
+            },
+            "entity_id": {
+                "type": "string",
+                "description": "Required PURE game entity ID (e.g. '0x000D0FF5' from nearby_actors — NEVER a display name) of the next responsible NPC."
+            }
+        },
+        "required": ["entity_type", "entity_id"]
+    });
+    let step_item_schema = json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "string" },
+            "kind": {
+                "type": "string",
+                "enum": [
+                    "approach_actor",
+                    "talk_to_npc",
+                    "scan_nearby_items",
+                    "approach_object",
+                    "pickup_item",
+                    "drop_item",
+                    "transfer_item",
+                    "transfer_currency",
+                    "branch_condition",
+                    "call_actor_over",
+                    "confront_player",
+                    "report_to_authority",
+                    "flee_from",
+                    "attack_target",
+                    "speak_ambient",
+                    "wait_seconds"
+                ]
+            },
+            "target": { "type": "string", "description": "Target NPC name, title, FormID, 'player', or '$referred_npc'." },
+            "query": { "type": "string", "description": "Optional English keyword filter for scan_nearby_items (omit when scanning for general clutter/trash; binds $found_item_ref_id and $found_item_name)." },
+            "radius_m": { "type": "number", "description": "Search radius in meters for scan_nearby_items (default 15)." },
+            "item_ref_id": { "type": "string", "description": "Exact ref_id from scan_nearby_items or '$found_item_ref_id' for approach_object / pickup_item." },
+            "item_name": { "type": "string", "description": "Human-readable item name or '$found_item_name' for approach_object / pickup_item / drop_item / transfer_item." },
+            "count": { "type": "integer", "description": "Item quantity for drop_item / transfer_item (default 1)." },
+            "amount": { "type": "integer", "description": "Currency amount for transfer_currency." },
+            "direction": {
+                "type": "string",
+                "enum": ["give", "take", "request"],
+                "description": "Transfer direction for transfer_item (give|take) or transfer_currency (give|request)."
+            },
+            "expr": {
+                "type": "object",
+                "description": "Logical predicate for branch_condition: {op: 'var_exists'|'var_equals'|'var_contains'|'outcome_is'|'and'|'or'|'not', ...}."
+            },
+            "on_true": { "type": "string", "description": "Next step id when branch_condition evaluates to true." },
+            "on_false": { "type": "string", "description": "Next step id when branch_condition evaluates to false." },
+            "pace": {
+                "type": "string",
+                "enum": ["walk", "run", "sprint"],
+                "description": "Movement urgency: walk (calm), run (urgent personal news), sprint (immediate danger/attack)."
+            },
+            "topic": { "type": "string" },
+            "question": { "type": "string" },
+            "max_turns": { "type": "integer", "description": "Max back-and-forth turns for talk_to_npc (default 3)." },
+            "tone": { "type": "string" },
+            "authority": { "type": "string" },
+            "offender": { "type": "string" },
+            "summary": { "type": "string" },
+            "threat": { "type": "string" },
+            "line": { "type": "string" },
+            "seconds": { "type": "integer" },
+            "on_ok": { "type": "string" },
+            "on_fail": { "type": "string" },
+            "outcome_branches": {
+                "type": "object",
+                "description": "Optional map from dialogue outcome (confirmed, denied, referred_to, refused, hostile, neutral) to next step id."
+            }
+        },
+        "required": ["kind"]
+    });
     ToolDefinition {
         name: TOOL_EXECUTE_ACTION_PIPELINE.into(),
-        description: "Compose and run a short (1-5 step) in-world behavioral action pipeline (DAG) of movement, social, or consequence steps with optional outcome branches. Use only when your character genuinely wants to act in the world; never mention this tool aloud.".into(),
+        description: "Compose and run YOUR OWN segment (1-16 steps) of a durable multi-agent in-world behavioral action pipeline (strictly acyclic DAG — NEVER loop backward). Every physical or dialogue step automatically waits until completion before the next step starts. Always place approach_object before pickup_item. ALWAYS use PURE game entity IDs (e.g. '0x000D0FF5' from plan_action nearby_actors, NEVER display names). Whenever another NPC must act next, set `next_responsible: {\"entity_type\": \"npc\", \"entity_id\": \"0x...\"}`; omit/null `next_responsible` when no further NPC needs to act (graph ends automatically). Never mention this tool aloud.".into(),
         kind: ToolKind::Action,
         parameters_schema: json!({
             "type": "object",
@@ -95,59 +239,23 @@ pub fn execute_action_pipeline_tool_definition() -> ToolDefinition {
                     "type": "string",
                     "description": "Short summary of what you intend to accomplish with this pipeline."
                 },
+                "next_responsible": next_responsible_schema,
+                "metadata": {
+                    "anyOf": [
+                        { "type": "object", "additionalProperties": true },
+                        { "type": "array", "items": {} },
+                        { "type": "null" }
+                    ],
+                    "description": "Optional free-form JSON buffer for DESCRIPTIVE WORLD OBJECTS ONLY (items, locations, notes) passed along `next_responsible` handoffs. NEVER put subjects/NPCs or routing fields (`target_cleaner`, `messenger`, `assignee`, `next_actor`) here — `next_responsible` is the sole routing field. Always include `name` + `description`/`purpose` alongside any item `ref_id` (e.g. {\"target_items\": [{\"ref_id\": \"0xFF000DD9\", \"name\": \"Cabbage\", \"purpose\": \"remove from throne hall floor\"}]})."
+                },
                 "steps": {
                     "type": "array",
-                    "maxItems": 5,
-                    "description": "Ordered or branching list of 1-5 atomic steps.",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "id": { "type": "string" },
-                            "kind": {
-                                "type": "string",
-                                "enum": [
-                                    "approach_actor",
-                                    "approach_object",
-                                    "pickup_item",
-                                    "call_actor_over",
-                                    "talk_to_npc",
-                                    "confront_player",
-                                    "report_to_authority",
-                                    "flee_from",
-                                    "attack_target",
-                                    "speak_ambient",
-                                    "wait_seconds"
-                                ]
-                            },
-                            "target": { "type": "string" },
-                            "item_ref_id": { "type": "string", "description": "Exact ref_id from scan_nearby_items for approach_object / pickup_item." },
-                            "item_name": { "type": "string", "description": "Human-readable item name for approach_object / pickup_item." },
-                            "pace": {
-                                "type": "string",
-                                "enum": ["walk", "run", "sprint"],
-                                "description": "Movement urgency: walk (calm), run (urgent personal news), sprint (immediate danger/attack)."
-                            },
-                            "topic": { "type": "string" },
-                            "question": { "type": "string" },
-                            "tone": { "type": "string" },
-                            "authority": { "type": "string" },
-                            "offender": { "type": "string" },
-                            "summary": { "type": "string" },
-                            "threat": { "type": "string" },
-                            "line": { "type": "string" },
-                            "seconds": { "type": "integer" },
-                            "on_ok": { "type": "string" },
-                            "on_fail": { "type": "string" },
-                            "outcome_branches": {
-                                "type": "object",
-                                "description": "Optional map from dialogue outcome (confirmed, denied, referred_to, refused, hostile, neutral) to next step id."
-                            }
-                        },
-                        "required": ["kind"]
-                    }
+                    "maxItems": 16,
+                    "description": "Ordered or conditionally branching list of 1-16 atomic steps.",
+                    "items": step_item_schema
                 }
             },
-            "required": ["goal", "steps"]
+            "required": ["goal", "steps", "next_responsible"]
         }),
     }
 }
@@ -194,7 +302,7 @@ pub fn scan_nearby_items_tool_definition() -> ToolDefinition {
 pub fn social_verification_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: TOOL_VERIFY_CLAIM_WITH_NPC.into(),
-        description: "Shortcut macro for an action pipeline that walks over to a nearby named NPC or authority and asks them directly to verify a suspicious claim. Never call for trivial chat; never mention this tool aloud.".into(),
+        description: "ONLY for fact-checking a suspicious factual claim made by the player against a third party (e.g. 'the Jarl fired you'). NEVER use for delegating tasks, giving orders, cleaning, or multi-agent errands — use `plan_action` + `execute_action_pipeline` instead. Never mention this tool aloud.".into(),
         kind: ToolKind::Action,
         parameters_schema: json!({
             "type": "object",

@@ -164,6 +164,19 @@ fn load_launcher_config_defaults() {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = format!("[PANIC] {:?} | {}\n", std::thread::current().name(), info);
+        let _ = std::fs::create_dir_all("data/logs");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("data/logs/sidecar_panics.log")
+        {
+            use std::io::Write;
+            let _ = f.write_all(msg.as_bytes());
+        }
+        eprintln!("{msg}");
+    }));
     load_launcher_config_defaults();
     load_dotenv_if_present();
     tracing_subscriber::fmt()
@@ -187,7 +200,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         SqliteSessionAuditLog::from_env()?.with_debug_callback(debug_cb.clone()),
     );
 
-    let raw_kg: Arc<dyn KnowledgeGraphPort> = match std::env::var("KG_DB_PATH") {
+    let sqlite_kg: Arc<SqliteKnowledgeGraph> = match std::env::var("KG_DB_PATH") {
         Ok(path) if path != ":memory:" => Arc::new(
             SqliteKnowledgeGraph::open(&path)?
                 .with_world_pack(world_pack.clone())
@@ -199,6 +212,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .with_debug_callback(debug_cb.clone()),
         ),
     };
+    let pipeline_store: Arc<dyn domain::ActionPipelineStorePort> = sqlite_kg.clone();
+    let raw_kg: Arc<dyn KnowledgeGraphPort> = sqlite_kg;
     let audited_kg: Arc<dyn KnowledgeGraphPort> = Arc::new(AuditingKgWrapper::new(
         raw_kg,
         session_audit.clone(),
@@ -425,6 +440,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         session_audit.clone(),
         director_llm_opt,
     )
+    .with_pipeline_store(pipeline_store)
     .with_tts_bridge(tts_bridge)
     .with_kg_activity_bus(kg_activity_bus)
     .with_rumor_propagation_mode(rumor_mode);

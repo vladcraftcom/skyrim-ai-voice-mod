@@ -41,20 +41,36 @@ pub struct SessionJournalEntry {
 }
 
 /// Env-gated HTTP callback emitter (`MULTITOOL_DEBUG_MODE=1` + `MULTITOOL_CALLBACK_URL`).
+/// Writes EVERY callback as JSONL to `data/logs/debug_callbacks.jsonl` (or `MULTITOOL_CALLBACK_LOG_FILE`),
+/// while only HTTP-POSTing high-signal lifecycle/action callbacks to `MULTITOOL_CALLBACK_URL` so the
+/// agent feed is not flooded by high-frequency `ws:game_event_received`, `perception:*`, `world_sim:*`,
+/// `kg:*`, or `overlay:*` ticks. Set `MULTITOOL_CALLBACK_VERBOSE=1` to HTTP-POST every callback.
 pub struct EnvHttpDebugCallback {
     client: reqwest::Client,
     url: Option<String>,
     enabled: bool,
+    verbose: bool,
+    log_path: std::path::PathBuf,
+    log_lock: Mutex<()>,
 }
 
 impl EnvHttpDebugCallback {
     pub fn from_env() -> Self {
         let enabled = std::env::var("MULTITOOL_DEBUG_MODE").ok().as_deref() == Some("1");
+        let verbose = std::env::var("MULTITOOL_CALLBACK_VERBOSE").ok().as_deref() == Some("1");
         let url = std::env::var("MULTITOOL_CALLBACK_URL").ok();
+        let log_path = std::env::var("MULTITOOL_CALLBACK_LOG_FILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("data/logs/debug_callbacks.jsonl"));
         Self {
             client: reqwest::Client::new(),
             url,
             enabled,
+            verbose,
+            log_path,
+            log_lock: Mutex::new(()),
         }
     }
 
@@ -63,6 +79,49 @@ impl EnvHttpDebugCallback {
             client: reqwest::Client::new(),
             url: Some(url.into()),
             enabled: true,
+            verbose: true,
+            log_path: std::path::PathBuf::from("data/logs/debug_callbacks.jsonl"),
+            log_lock: Mutex::new(()),
+        }
+    }
+
+    fn should_forward(&self, label: &str) -> bool {
+        if self.verbose {
+            return true;
+        }
+        label.starts_with("action_graph:")
+            || label.starts_with("dialogue:")
+            || label.starts_with("error:")
+            || label.starts_with("budget:")
+            || matches!(
+                label,
+                "mcp:action_dispatched"
+                    | "game:command_ack"
+                    | "audio:spatial_command_dispatched"
+                    | "llm:dual_role_configured"
+                    | "perception:caller_relative_distances_computed"
+                    | "callback-check"
+            )
+    }
+
+    fn append_to_log_file(&self, label: &str, forwarded: bool, payload: &serde_json::Value) {
+        use std::io::Write;
+        let _guard = self.log_lock.lock().ok();
+        if let Some(parent) = self.log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log_path)
+        {
+            let line = serde_json::json!({
+                "ts": chrono::Utc::now().to_rfc3339(),
+                "label": label,
+                "forwarded": forwarded,
+                "payload": payload,
+            });
+            let _ = writeln!(file, "{line}");
         }
     }
 }
@@ -71,6 +130,11 @@ impl EnvHttpDebugCallback {
 impl DebugCallbackPort for EnvHttpDebugCallback {
     async fn emit(&self, label: &str, payload: serde_json::Value) {
         if !self.enabled {
+            return;
+        }
+        let forwarded = self.should_forward(label);
+        self.append_to_log_file(label, forwarded, &payload);
+        if !forwarded {
             return;
         }
         let Some(url) = &self.url else {
@@ -95,6 +159,19 @@ pub struct CommandAckRecord {
     pub success: bool,
     pub detail: String,
     pub data: serde_json::Value,
+}
+
+/// M60-3 (journal#1068, #1072): Broadcast record for native SKSE `GameEvent::WatchedActorCallback`
+/// so active `ActionGraphRunner` waits & approaches react immediately without polling.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchedActorCallbackRecord {
+    pub plan_id: String,
+    pub actor_id: String,
+    pub event_kind: domain::WatchedActorEventKind,
+    pub detail: String,
+    pub distance_m: Option<f32>,
+    pub data: serde_json::Value,
+    pub game_time_hours: f64,
 }
 
 /// Live status of the Zero-LLM Offline World Simulation loop (M9-2, journal#213).
@@ -389,6 +466,7 @@ pub struct SidecarRuntime {
     events_tx: broadcast::Sender<SessionJournalEntry>,
     outbound_cmd_tx: broadcast::Sender<Envelope<GameCommand>>,
     ack_tx: broadcast::Sender<CommandAckRecord>,
+    watched_cb_tx: broadcast::Sender<WatchedActorCallbackRecord>,
     recent_acks: Mutex<Vec<CommandAckRecord>>,
     quest_templates: Mutex<QuestTemplateEngine>,
     sensory_triggers: Mutex<SensoryTriggerEngine>,
@@ -426,6 +504,9 @@ pub struct SidecarRuntime {
     pub tts_bridge: Arc<adapter_tts::AndroidTtsBridge>,
     /// M28-2 (journal#566): Active Skyrim NPC dialogue session for the Mobile Companion Telegram-style chat tab.
     active_dialogue: Mutex<Option<ActiveDialogueSession>>,
+    /// Counter of active `PlayerUtterance` turns currently in-flight so background radiant banter
+    /// never hijacks an NPC mid-dialogue (even when speaking via PTT / mobile without opening vanilla menu).
+    player_utterances_in_flight: std::sync::atomic::AtomicUsize,
     /// M34-1 (journal#644): Persistent per-NPC mobile chat transcript cache (hydrated from `NpcConversationStore`).
     dialogue_histories: Mutex<std::collections::HashMap<String, Vec<ChatBubble>>>,
     /// M35-3 (journal#647): Shared Public / Crowd Channel transcript when player shouts/speaks to nearby NPCs.
@@ -450,6 +531,11 @@ pub struct SidecarRuntime {
     voice_converter: Arc<dyn domain::VoiceConverterPort>,
     /// M51-3 (journal#909): Ring buffer of live & recent NPC behavioral action pipelines (`GET /api/behaviors/active`).
     behavior_pipelines: Mutex<Vec<domain::ActionPlanExecutionRecord>>,
+    /// M59-2 (journal#1033, #1038): Optional durable SQLite Action Graph pipeline store (P-1 Port).
+    pipeline_store: Option<Arc<dyn domain::ActionPipelineStorePort>>,
+    /// Detached background Action Graph dispatcher (prevents HTTP/WS cancellation & WS read deadlocks).
+    action_pipeline_tx:
+        Mutex<Option<tokio::sync::mpsc::UnboundedSender<(domain::ActionGraphPlan, String)>>>,
 }
 
 /// Summary of one daily in-game rumor cron execution (M32-2 / journal#625).
@@ -815,6 +901,7 @@ impl SidecarRuntime {
         let (events_tx, _) = broadcast::channel(256);
         let (outbound_cmd_tx, _) = broadcast::channel(128);
         let (ack_tx, _) = broadcast::channel(128);
+        let (watched_cb_tx, _) = broadcast::channel(128);
         let debug_token = std::env::var("MULTITOOL_DEBUG_TOKEN")
             .unwrap_or_else(|_| "dev-debug-token".to_string());
         let step_debug = std::env::var("MULTITOOL_STEP_DEBUG").ok().as_deref() == Some("1");
@@ -876,6 +963,7 @@ impl SidecarRuntime {
             events_tx,
             outbound_cmd_tx,
             ack_tx,
+            watched_cb_tx,
             recent_acks: Mutex::new(Vec::new()),
             quest_templates: Mutex::new(QuestTemplateEngine::new()),
             sensory_triggers: Mutex::new(SensoryTriggerEngine::default()),
@@ -911,6 +999,7 @@ impl SidecarRuntime {
             npc_canonical_to_ref: Mutex::new(std::collections::HashMap::new()),
             tts_bridge: Arc::new(adapter_tts::AndroidTtsBridge::from_env(debug_cb)),
             active_dialogue: Mutex::new(None),
+            player_utterances_in_flight: std::sync::atomic::AtomicUsize::new(0),
             dialogue_histories: Mutex::new(std::collections::HashMap::new()),
             public_chat_messages: Mutex::new(Vec::new()),
             branching_npcs: Mutex::new(std::collections::HashMap::new()),
@@ -927,7 +1016,17 @@ impl SidecarRuntime {
             streaming_voice: None,
             voice_converter: Arc::new(domain::NoopVoiceConverter),
             behavior_pipelines: Mutex::new(Vec::new()),
+            pipeline_store: None,
+            action_pipeline_tx: Mutex::new(None),
         }
+    }
+
+    pub fn with_pipeline_store(
+        mut self,
+        store: Arc<dyn domain::ActionPipelineStorePort>,
+    ) -> Self {
+        self.pipeline_store = Some(store);
+        self
     }
 
     pub fn with_streaming_voice(mut self, adapter: Arc<dyn domain::StreamingVoicePort>) -> Self {
@@ -2928,7 +3027,12 @@ impl SidecarRuntime {
                 st.last_banter_pair.clone(),
             )
         };
-        if can_banter && still_under_budget && circle.len() >= 2 {
+        if can_banter
+            && still_under_budget
+            && circle.len() >= 2
+            && !self.is_player_in_active_dialogue()
+            && !self.has_running_action_pipeline()
+        {
             // Collect all compatible pairs within 25m in the same interior/exterior zone,
             // preferring a fresh pair different from `last_banter_pair` so townsfolk rotate naturally.
             let mut compatible_pairs: Vec<(&EconomyCircleNpc, &EconomyCircleNpc)> = Vec::new();
@@ -2970,7 +3074,10 @@ impl SidecarRuntime {
                     .pair_has_banter_hook(&head, &npc_a.npc_id, &npc_b.npc_id, sim_gt)
                     .await;
                 let witnesses: Vec<String> = circle.iter().map(|c| c.npc_id.clone()).collect();
-                if has_hook {
+                if has_hook
+                    && !self.is_player_in_active_dialogue()
+                    && !self.has_running_action_pipeline()
+                {
                     let live_connected = self.connected_ws_clients() > 0;
                     let (banter_res, approach_ok) = if live_connected {
                         let approach_req_id =
@@ -3035,7 +3142,10 @@ impl SidecarRuntime {
                         )
                     };
 
-                    if approach_ok && let Ok(banter) = banter_res {
+                    if approach_ok
+                        && !self.has_running_action_pipeline()
+                        && let Ok(banter) = banter_res
+                    {
                         banter_pair = Some((npc_a.npc_id.clone(), npc_b.npc_id.clone()));
                         banter_lines_count = banter.lines.len();
                         llm_used_this_tick += 2;
@@ -3126,8 +3236,70 @@ impl SidecarRuntime {
         Ok(outcome)
     }
 
+    /// Spawns a detached background dispatcher for `ActionGraphPlan` pipelines so neither
+    /// HTTP client timeouts (`/api/dialogue/utterance`) nor the live Skyrim WS receive loop
+    /// can deadlock or abort an active multi-agent Action Graph mid-flight.
+    pub fn spawn_action_pipeline_worker(self: &Arc<Self>) {
+        let mut guard = match self.action_pipeline_tx.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if guard.is_some() {
+            return;
+        }
+        let (tx, mut rx) =
+            tokio::sync::mpsc::unbounded_channel::<(domain::ActionGraphPlan, String)>();
+        *guard = Some(tx);
+        drop(guard);
+
+        let rt = Arc::clone(self);
+        tokio::spawn(async move {
+            while let Some((plan, location_id)) = rx.recv().await {
+                let rt_exec = Arc::clone(&rt);
+                tokio::spawn(async move {
+                    let plan_id = plan.plan_id.clone();
+                    let actor_id = plan.actor_id.clone();
+                    if let Err(err) = rt_exec.execute_action_pipeline(plan, &location_id).await {
+                        tracing::warn!(
+                            plan_id = %plan_id,
+                            actor_id = %actor_id,
+                            error = %err,
+                            "Detached ActionGraphPlan execution failed"
+                        );
+                    }
+                });
+            }
+        });
+    }
+
+    /// Dispatches an `ActionGraphPlan` to the detached background worker when active (live sidecar),
+    /// or runs it inline deterministically when no worker was spawned (unit tests).
+    async fn dispatch_action_pipeline(
+        &self,
+        plan: domain::ActionGraphPlan,
+        location_id: &str,
+    ) {
+        let plan = if let Some(tx) = self
+            .action_pipeline_tx
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+        {
+            match tx.send((plan, location_id.to_string())) {
+                Ok(()) => return,
+                Err(e) => e.0.0,
+            }
+        } else {
+            plan
+        };
+        if let Err(err) = self.execute_action_pipeline(plan, location_id).await {
+            tracing::warn!(error = %err, "Inline ActionGraphPlan execution failed");
+        }
+    }
+
     /// Spawns the background Save-Load-Gated AI Life Loop task (strictly dormant until `SessionLoad`).
     pub fn spawn_ai_life_loop(self: &Arc<Self>) {
+        self.spawn_action_pipeline_worker();
         let rt = Arc::clone(self);
         tokio::spawn(async move {
             loop {
@@ -3746,6 +3918,48 @@ impl SidecarRuntime {
         self.connected_clients.load(Ordering::SeqCst)
     }
 
+    /// Subscribes to native SKSE `GameEvent::WatchedActorCallback` broadcasts (M60-3).
+    pub fn subscribe_watched_callbacks(&self) -> broadcast::Receiver<WatchedActorCallbackRecord> {
+        self.watched_cb_tx.subscribe()
+    }
+
+    /// Registers or updates watched NPCs & Action Graph phase in SKSE (`GameCommand::WatchActors`),
+    /// emitting `action_graph:watch_registered` (M60-3, journal#1068, #1072, #1079).
+    /// When `reset_to_idle` is true, SKSE reads live ActorState and cleanly resets the active NPC to IDLE.
+    pub async fn emit_watch_actors(
+        &self,
+        plan_id: &str,
+        phase: domain::WatchPhase,
+        primary_actor_id: &str,
+        target_actor_id: Option<&str>,
+        next_actor_id: Option<&str>,
+        reset_to_idle: bool,
+    ) {
+        let _ = self
+            .push_game_command(domain::GameCommand::WatchActors {
+                plan_id: plan_id.to_string(),
+                phase,
+                primary_actor_id: primary_actor_id.to_string(),
+                target_actor_id: target_actor_id.map(ToString::to_string),
+                next_actor_id: next_actor_id.map(ToString::to_string),
+                reset_to_idle,
+            })
+            .await;
+        self.debug_cb
+            .emit(
+                "action_graph:watch_registered",
+                serde_json::json!({
+                    "plan_id": plan_id,
+                    "phase": phase.as_str(),
+                    "primary_actor_id": primary_actor_id,
+                    "target_actor_id": target_actor_id,
+                    "next_actor_id": next_actor_id,
+                    "reset_to_idle": reset_to_idle,
+                }),
+            )
+            .await;
+    }
+
     pub fn recent_command_acks(&self) -> Vec<CommandAckRecord> {
         self.recent_acks
             .lock()
@@ -3782,16 +3996,101 @@ impl SidecarRuntime {
             };
         }
 
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = if timeout.is_zero() {
+            None
+        } else {
+            Some(tokio::time::Instant::now() + timeout)
+        };
         let mut poll = tokio::time::interval(std::time::Duration::from_millis(150));
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut watched_rx = self.subscribe_watched_callbacks();
+        let actor_canon = self.resolve_cached_canonical_id(actor_id);
+        let target_canon = self.resolve_cached_canonical_id(target_id);
+        let matches_actor = |id: &str| {
+            id.eq_ignore_ascii_case(actor_id) || id.eq_ignore_ascii_case(&actor_canon)
+        };
+        let matches_target = |id: &str| {
+            id.eq_ignore_ascii_case(target_id) || id.eq_ignore_ascii_case(&target_canon)
+        };
 
         loop {
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
+            if let Some(dl) = deadline
+                && tokio::time::Instant::now() >= dl
+            {
                 return ApproachWaitOutcome::Timeout;
             }
             tokio::select! {
+                wcb = watched_rx.recv() => {
+                    if let Ok(ev) = wcb
+                        && (matches_actor(&ev.actor_id) || matches_target(&ev.actor_id))
+                    {
+                        match ev.event_kind {
+                            domain::WatchedActorEventKind::PathComplete
+                                if matches_actor(&ev.actor_id)
+                                    && speech_unlock_distance_m > 0.0
+                                    && ev
+                                        .distance_m
+                                        .is_some_and(|d| d >= 0.0 && d <= speech_unlock_distance_m) =>
+                            {
+                                return ApproachWaitOutcome::WithinSpeechRange(
+                                    ev.distance_m.unwrap_or(0.0),
+                                );
+                            }
+                            domain::WatchedActorEventKind::CombatStarted
+                            | domain::WatchedActorEventKind::Bleedout => {
+                                self.debug_cb
+                                    .emit(
+                                        "action_graph:paused_by_game_event",
+                                        serde_json::json!({
+                                            "plan_id": ev.plan_id,
+                                            "actor_id": ev.actor_id,
+                                            "event_kind": ev.event_kind.as_str(),
+                                            "reason": "combat_started",
+                                        }),
+                                    )
+                                    .await;
+                                return ApproachWaitOutcome::Interrupted(
+                                    domain::InterruptReason::CombatStarted,
+                                );
+                            }
+                            domain::WatchedActorEventKind::Died => {
+                                self.debug_cb
+                                    .emit(
+                                        "action_graph:paused_by_game_event",
+                                        serde_json::json!({
+                                            "plan_id": ev.plan_id,
+                                            "actor_id": ev.actor_id,
+                                            "event_kind": ev.event_kind.as_str(),
+                                            "reason": "actor_died",
+                                        }),
+                                    )
+                                    .await;
+                                return ApproachWaitOutcome::Interrupted(
+                                    domain::InterruptReason::ActorDied,
+                                );
+                            }
+                            domain::WatchedActorEventKind::PlayerActivated
+                                if matches_actor(&ev.actor_id) =>
+                            {
+                                self.debug_cb
+                                    .emit(
+                                        "action_graph:paused_by_game_event",
+                                        serde_json::json!({
+                                            "plan_id": ev.plan_id,
+                                            "actor_id": ev.actor_id,
+                                            "event_kind": ev.event_kind.as_str(),
+                                            "reason": "player_activated",
+                                        }),
+                                    )
+                                    .await;
+                                return ApproachWaitOutcome::Interrupted(
+                                    domain::InterruptReason::PlayerPreempted,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 recv = ack_rx.recv() => {
                     match recv {
                         Ok(rec) if rec.request_id == request_id => {
@@ -3802,10 +4101,37 @@ impl SidecarRuntime {
                             };
                         }
                         Err(broadcast::error::RecvError::Closed) => return ApproachWaitOutcome::Timeout,
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if let Some(existing) = self
+                                .recent_command_acks()
+                                .into_iter()
+                                .find(|r| r.request_id == request_id)
+                            {
+                                return if existing.success {
+                                    ApproachWaitOutcome::Arrived(existing.detail)
+                                } else {
+                                    ApproachWaitOutcome::Failed(existing.detail)
+                                };
+                            }
+                        }
                         _ => {}
                     }
                 }
                 _ = poll.tick() => {
+                    if let Some(existing) = self
+                        .recent_command_acks()
+                        .into_iter()
+                        .find(|r| r.request_id == request_id)
+                    {
+                        return if existing.success {
+                            ApproachWaitOutcome::Arrived(existing.detail)
+                        } else {
+                            ApproachWaitOutcome::Failed(existing.detail)
+                        };
+                    }
+                    if self.connected_ws_clients() == 0 {
+                        return ApproachWaitOutcome::Failed("game_disconnected".to_string());
+                    }
                     if let Some(obs) = self.orchestrator.live_perception().get_fresh(&actor_id.to_string()) {
                         if obs.npc_in_combat {
                             return ApproachWaitOutcome::Interrupted(domain::InterruptReason::CombatStarted);
@@ -5212,6 +5538,7 @@ impl SidecarRuntime {
                         audio_path: audio_path.clone(),
                         duration_ms,
                         spatial_3d: true,
+                        listener_npc_id: None,
                     })
                     .await;
                 // M50-4 / M51-3 + M54-2 fix: Execute action pipelines AND forward ALL side-effecting
@@ -5230,9 +5557,7 @@ impl SidecarRuntime {
                         } if tool_name == domain::TOOL_EXECUTE_ACTION_PIPELINE => {
                             if let Ok(plan) = domain::parse_action_graph_plan(action_npc_id, args, 0)
                             {
-                                let _ = self
-                                    .execute_action_pipeline(plan, &cand.location_id)
-                                    .await;
+                                self.dispatch_action_pipeline(plan, &cand.location_id).await;
                             }
                         }
                         GameCommand::ExecuteWorldAction {
@@ -5247,9 +5572,7 @@ impl SidecarRuntime {
                                     &vreq,
                                     0,
                                 );
-                                let _ = self
-                                    .execute_action_pipeline(plan, &cand.location_id)
-                                    .await;
+                                self.dispatch_action_pipeline(plan, &cand.location_id).await;
                             }
                         }
                         GameCommand::ExecuteWorldAction {
@@ -5708,32 +6031,191 @@ impl SidecarRuntime {
             .unwrap_or_default()
     }
 
-    /// M51-3 (journal#909): Executes a validated game-agnostic `ActionGraphPlan` through
-    /// `ActionGraphRunner` using `SidecarActionExecutionAdapter`, recording the resulting
-    /// `ActionPlanExecutionRecord` in `behavior_pipelines` and pushing live overlay events.
+    /// M59-2 (journal#1033, #1038): Upserts a live or completed pipeline record into the
+    /// in-memory ring buffer so Dashboard & Mobile App see step-by-step progress in real time.
+    pub fn upsert_live_behavior_pipeline(&self, record: domain::ActionPlanExecutionRecord) {
+        if let Ok(mut guard) = self.behavior_pipelines.lock() {
+            if let Some(existing) = guard.iter_mut().find(|r| r.plan_id == record.plan_id) {
+                *existing = record;
+            } else {
+                guard.push(record);
+                if guard.len() > 50 {
+                    let excess = guard.len() - 50;
+                    guard.drain(0..excess);
+                }
+            }
+        }
+    }
+
+    /// Returns true if any Action Graph pipeline is currently in `Running` state
+    /// (used to suppress background radiant banter from colliding with ActionGraph audio, journal#1064).
+    pub fn has_running_action_pipeline(&self) -> bool {
+        self.behavior_pipelines
+            .lock()
+            .map(|g| g.iter().any(|r| r.status == domain::ActionPlanStatus::Running))
+            .unwrap_or(false)
+    }
+
+    /// M59-2 (journal#1033, #1038): Returns persisted Action Graph pipelines (full plan + live record)
+    /// from the durable store when configured, falling back to in-memory records.
+    pub fn list_persisted_action_pipelines(
+        &self,
+        limit: usize,
+    ) -> Vec<domain::PersistedActionPipeline> {
+        if let Some(ref store) = self.pipeline_store
+            && let Ok(rows) = store.list_action_pipelines(limit)
+        {
+            return rows;
+        }
+        Vec::new()
+    }
+
+    /// M59-2 (journal#1033, #1038): Resumes any `running` or `paused` Action Graph pipelines
+    /// persisted in SQLite after a sidecar restart without repeating already-completed nodes.
+    pub async fn resume_pending_pipelines(&self) -> usize {
+        let Some(ref store) = self.pipeline_store else {
+            return 0;
+        };
+        let resumable = match store.list_resumable_pipelines() {
+            Ok(list) => list,
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to query resumable action pipelines");
+                return 0;
+            }
+        };
+        let mut resumed = 0usize;
+        for persisted in resumable {
+            let commit_id = persisted.commit_id.clone();
+            let active_node = persisted.record.active_node_id.clone();
+            let adapter = SidecarActionExecutionAdapter {
+                runtime: self,
+                location_id: persisted.location_id.clone(),
+                plan: persisted.plan.clone(),
+                commit_id,
+                last_approached_target: Mutex::new(None),
+                spawned_child_plans: Mutex::new(Vec::new()),
+                pre_rendered_dialogues: Mutex::new(std::collections::HashMap::new()),
+            };
+            self.debug_cb
+                .emit(
+                    "action_graph:pipeline_resumed",
+                    serde_json::json!({
+                        "plan_id": persisted.plan_id,
+                        "actor_id": persisted.actor_id,
+                        "resume_node_id": active_node,
+                        "completed_steps_so_far": persisted.record.executed_nodes.len(),
+                    }),
+                )
+                .await;
+            let runner = domain::ActionGraphRunner::default();
+            match runner
+                .execute_from_checkpoint(&persisted.plan, &adapter, Some(persisted.record))
+                .await
+            {
+                Ok(record) => {
+                    self.upsert_live_behavior_pipeline(record);
+                    resumed += 1;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        plan_id = %persisted.plan_id,
+                        error = %err,
+                        "Failed to resume persisted ActionGraphPlan"
+                    );
+                }
+            }
+        }
+        resumed
+    }
+
+    /// M51-3 / M59-2 (journal#909, #1033, #1038): Executes a validated game-agnostic `ActionGraphPlan`
+    /// through `ActionGraphRunner` using `SidecarActionExecutionAdapter`, checkpointing every node step
+    /// to durable SQLite (`pipeline_store`), updating `behavior_pipelines`, and pushing live overlay events.
     pub async fn execute_action_pipeline(
         &self,
         plan: domain::ActionGraphPlan,
         location_id: &str,
     ) -> DomainResult<domain::ActionPlanExecutionRecord> {
+        let commit_id = self
+            .ensure_head(self.current_game_time())
+            .await
+            .unwrap_or_else(|_| "head_uninitialized".to_string());
         let adapter = SidecarActionExecutionAdapter {
             runtime: self,
             location_id: location_id.to_string(),
+            plan: plan.clone(),
+            commit_id,
             last_approached_target: Mutex::new(None),
+            spawned_child_plans: Mutex::new(Vec::new()),
+            pre_rendered_dialogues: Mutex::new(std::collections::HashMap::new()),
         };
-        let runner = domain::ActionGraphRunner::default();
-        let record = runner
-            .execute(&plan, &adapter)
-            .await
-            .map_err(|e| DomainError::ActionRejected(e.to_string()))?;
+        // Persist & broadcast an immediate `Running` checkpoint BEFORE node 1 starts so
+        // Web & Android live SVG Action Graph views show every depth >= 0 segment in real time.
+        let initial_record = domain::ActionPlanExecutionRecord {
+            plan_id: plan.plan_id.clone(),
+            root_plan_id: plan.root_plan_id.clone().or_else(|| Some(plan.plan_id.clone())),
+            cascade_depth: plan.cascade_depth,
+            actor_id: plan.actor_id.clone(),
+            trigger_summary: plan.trigger_summary.clone(),
+            status: domain::ActionPlanStatus::Running,
+            active_node_id: Some(plan.entry_node_id.clone()),
+            bound_variables: std::collections::HashMap::new(),
+            executed_nodes: Vec::new(),
+            last_outcome: None,
+            next_responsible: plan.next_responsible.clone(),
+            metadata: plan.metadata.clone(),
+            started_at_ms: domain::current_wall_ms(),
+            finished_at_ms: None,
+        };
+        domain::ActionExecutionPort::on_step_checkpoint(&adapter, &initial_record).await;
+        // Acquire exclusive SKSE AI package lease for the duration of this Action Graph segment
+        // so Skyrim's vanilla Sandbox / Workbench / Schedule packages cannot hijack the NPC mid-plan (journal#1050).
+        let _ = self
+            .push_game_command(domain::GameCommand::SetNpcAiLease {
+                actor_id: plan.actor_id.clone(),
+                active: true,
+                ttl_seconds: 120,
+                reason: format!("action_graph:{}", plan.plan_id),
+            })
+            .await;
+        self.emit_watch_actors(
+            &plan.plan_id,
+            domain::WatchPhase::Acting,
+            &plan.actor_id,
+            None,
+            plan.next_responsible
+                .as_ref()
+                .map(|nr| nr.entity_id.as_str()),
+            true,
+        )
+        .await;
 
-        if let Ok(mut guard) = self.behavior_pipelines.lock() {
-            guard.push(record.clone());
-            if guard.len() > 50 {
-                let excess = guard.len() - 50;
-                guard.drain(0..excess);
-            }
-        }
+        let runner = domain::ActionGraphRunner::default();
+        let run_result = runner.execute_from_checkpoint(&plan, &adapter, None).await;
+
+        // Always release the SKSE AI package lease & clear watch when this actor's segment finishes or aborts
+        // so vanilla Skyrim AI resumes cleanly.
+        self.emit_watch_actors(
+            &plan.plan_id,
+            domain::WatchPhase::Clear,
+            &plan.actor_id,
+            None,
+            None,
+            false,
+        )
+        .await;
+        let _ = self
+            .push_game_command(domain::GameCommand::SetNpcAiLease {
+                actor_id: plan.actor_id.clone(),
+                active: false,
+                ttl_seconds: 0,
+                reason: format!("action_graph_done:{}", plan.plan_id),
+            })
+            .await;
+
+        let record = run_result.map_err(|e| DomainError::ActionRejected(e.to_string()))?;
+
+        self.upsert_live_behavior_pipeline(record.clone());
         tracing::info!(
             plan_id = %record.plan_id,
             actor_id = %record.actor_id,
@@ -5754,12 +6236,358 @@ impl SidecarRuntime {
             self.current_game_time(),
         )
         .await;
+
+        // M59-4 (journal#1048, #1049): Decentralized multi-agent Action Graph handoff!
+        // 1. First run any direct child plans emitted during `TalkToNpc` (backward compatibility).
+        let mut spawned_actors: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let child_plans = adapter
+            .spawned_child_plans
+            .lock()
+            .ok()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        let root_plan_id = plan
+            .root_plan_id
+            .clone()
+            .unwrap_or_else(|| plan.plan_id.clone());
+        for mut child_plan in child_plans {
+            child_plan.root_plan_id = Some(root_plan_id.clone());
+            spawned_actors.insert(child_plan.actor_id.to_ascii_lowercase());
+            tracing::info!(
+                root_plan_id = %root_plan_id,
+                parent_plan_id = %record.plan_id,
+                child_plan_id = %child_plan.plan_id,
+                child_actor_id = %child_plan.actor_id,
+                cascade_depth = child_plan.cascade_depth,
+                "Executing cascaded child ActionGraphPlan from TalkToNpc"
+            );
+            let _ = Box::pin(self.execute_action_pipeline(child_plan, location_id)).await;
+        }
+
+        // 2. Typed `next_responsible` handoff continuation (journal#1048, #1049):
+        // When this segment completed and declared a typed `next_responsible: { entity_type: "npc", entity_id }`,
+        // invoke that next NPC's own agent with ONLY its immediate predecessor neighbor context (INV-1)
+        // and PASM contract enforcement so it appends its own segment to the shared `root_plan_id` graph.
+        let next_depth = plan.cascade_depth.saturating_add(1);
+        let any_step_succeeded = record.executed_nodes.iter().any(|n| n.ok);
+        let game_disconnected = record
+            .executed_nodes
+            .iter()
+            .any(|n| !n.ok && n.detail == "game_disconnected");
+        if record.status == domain::ActionPlanStatus::Completed
+            && any_step_succeeded
+            && !game_disconnected
+            && next_depth <= domain::DEFAULT_MAX_CASCADE_DEPTH
+            && let Some(ref handoff) = plan.next_responsible
+            && handoff.entity_type == domain::HandoffEntityType::Npc
+        {
+            if let Some((next_npc_id, next_npc_name)) = self
+                .resolve_verification_target_npc(&handoff.entity_id, &plan.actor_id)
+                .await
+                && !spawned_actors.contains(&next_npc_id.to_ascii_lowercase())
+            {
+                if domain::is_handoff_ping_pong(
+                    &plan.prior_graph_history,
+                    &plan.actor_id,
+                    &record.executed_nodes,
+                    &next_npc_id,
+                ) {
+                    tracing::info!(
+                        root_plan_id = %root_plan_id,
+                        from_actor_id = %plan.actor_id,
+                        blocked_next_id = %next_npc_id,
+                        cascade_depth = next_depth,
+                        "Blocked multi-agent handoff ping-pong loop; terminating graph cleanly"
+                    );
+                    self.debug_cb
+                        .emit(
+                            "action_graph:handoff_pingpong_blocked",
+                            serde_json::json!({
+                                "root_plan_id": root_plan_id,
+                                "from_plan_id": plan.plan_id,
+                                "from_actor_id": plan.actor_id,
+                                "blocked_next_id": next_npc_id,
+                                "blocked_next_name": next_npc_name,
+                                "cascade_depth": next_depth,
+                            }),
+                        )
+                        .await;
+                    return Ok(record);
+                }
+                self.emit_watch_actors(
+                    &plan.plan_id,
+                    domain::WatchPhase::HandoffReady,
+                    &plan.actor_id,
+                    None,
+                    Some(&next_npc_id),
+                    true,
+                )
+                .await;
+                // Acquire AI lease on the next responsible NPC immediately BEFORE the LLM handoff
+                // planning call so vanilla patrol/door packages cannot walk them out of the cell (journal#1064).
+                let _ = self
+                    .push_game_command(domain::GameCommand::SetNpcAiLease {
+                        actor_id: next_npc_id.clone(),
+                        active: true,
+                        ttl_seconds: 120,
+                        reason: format!("handoff_planning:{}", plan.plan_id),
+                    })
+                    .await;
+                let mut commit_id_now = self
+                    .ensure_head(self.current_game_time())
+                    .await
+                    .unwrap_or_else(|_| "head_uninitialized".to_string());
+                // Ensure dynamic NPCs (e.g. live Whiterun Guard RefIDs like 0x000D0FF5) exist in KG
+                // so `plan_handoff_continuation` can load their profile & epistemic view cleanly!
+                if matches!(self.kg.get_npc(&commit_id_now, &next_npc_id).await, Ok(None)) {
+                    let dynamic_npc = domain::NpcProfile {
+                        id: next_npc_id.clone(),
+                        name: next_npc_name.clone(),
+                        race: "Nord".into(),
+                        gender: "Unknown".into(),
+                        current_location: location_id.to_string(),
+                        factions: vec![],
+                        traits: vec!["dutiful".into(), "citizen".into()],
+                        base_lore: format!("{next_npc_name}, an inhabitant of {location_id}."),
+                        player_relationship: 0.0,
+                        capabilities: vec![
+                            "give_item".into(),
+                            "drop_item".into(),
+                            "give_currency".into(),
+                            "request_currency".into(),
+                            "look_at".into(),
+                            "perceive_surroundings".into(),
+                            "get_relationship".into(),
+                            "adjust_relationship".into(),
+                        ],
+                        voice_profile: None,
+                        backstory: String::new(),
+                        motivations: vec!["carry out duties and respond to local events".into()],
+                        values_and_taboos: vec![],
+                        speech_style: "grounded, concise, in-character".into(),
+                        social_links: vec![],
+                        knowledge_boundaries: vec![],
+                        quest_archetypes: vec![],
+                        is_dead: false,
+                        birthsign: None,
+                        mood_score: 50,
+                    };
+                    if let Ok(new_head) = self
+                        .kg
+                        .append_commit(
+                            &commit_id_now,
+                            self.current_game_time(),
+                            format!("Handoff discovered NPC {next_npc_name} ({next_npc_id})"),
+                            None,
+                            vec![domain::GraphDelta::UpsertNpc(dynamic_npc)],
+                        )
+                        .await
+                    {
+                        commit_id_now = new_head;
+                    }
+                }
+                let from_actor_name = self
+                    .resolve_actor_display_name(&commit_id_now, &plan.actor_id)
+                    .await;
+                let spoken_summary = record
+                    .bound_variables
+                    .get("$last_dialogue_summary")
+                    .cloned()
+                    .or_else(|| {
+                        record
+                            .executed_nodes
+                            .iter()
+                            .rev()
+                            .find(|n| n.action_kind == "talk_to_npc")
+                            .map(|n| n.detail.clone())
+                    });
+                let prev_segment = domain::PriorGraphSegment {
+                    plan_id: plan.plan_id.clone(),
+                    actor_id: plan.actor_id.clone(),
+                    actor_name: from_actor_name.clone(),
+                    trigger_summary: plan.trigger_summary.clone(),
+                    executed_steps: record
+                        .executed_nodes
+                        .iter()
+                        .map(|n| format!("{}({})", n.action_kind, if n.ok { "ok" } else { "fail" }))
+                        .collect(),
+                    spoken_summary: spoken_summary.clone(),
+                };
+                let handoff_msg = spoken_summary.clone().unwrap_or_else(|| {
+                    format!(
+                        "{} just approached you regarding: {}",
+                        from_actor_name, plan.trigger_summary
+                    )
+                });
+                self.debug_cb
+                    .emit(
+                        "action_graph:handoff_triggered",
+                        serde_json::json!({
+                            "root_plan_id": root_plan_id,
+                            "from_plan_id": plan.plan_id,
+                            "from_actor_id": plan.actor_id,
+                            "from_actor_name": from_actor_name,
+                            "to_entity_type": handoff.entity_type.as_str(),
+                            "to_entity_id": handoff.entity_id,
+                            "resolved_npc_id": next_npc_id,
+                            "resolved_npc_name": next_npc_name,
+                            "cascade_depth": next_depth,
+                        }),
+                    )
+                    .await;
+                let live_relative = self
+                    .orchestrator
+                    .live_perception()
+                    .list_fresh_relative_to(&next_npc_id);
+                let active_lang = self.orchestrator.language_tracker().effective().effective_code;
+                let nearby_npcs: Vec<String> = live_relative
+                    .iter()
+                    .map(|(o, dist_m)| {
+                        let disp = domain::spoken_npc_name_for_lang(&o.npc_name, &active_lang);
+                        format!("{} (entity_id: {}, {:.1}m)", disp, o.npc_id, dist_m)
+                    })
+                    .collect();
+                let nearby_items: Vec<String> = self
+                    .orchestrator
+                    .live_perception()
+                    .get_fresh(&next_npc_id)
+                    .map(|o| {
+                        let mut sorted = o.nearby_items.clone();
+                        sorted.sort_by(|a, b| {
+                            let a_dyn = a.ref_id.to_ascii_lowercase().starts_with("0xff");
+                            let b_dyn = b.ref_id.to_ascii_lowercase().starts_with("0xff");
+                            b_dyn.cmp(&a_dyn).then_with(|| {
+                                a.distance_meters
+                                    .partial_cmp(&b.distance_meters)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                        });
+                        sorted
+                            .iter()
+                            .take(16)
+                            .map(|it| format!("{} (ref_id: {}, {:.1}m)", it.name, it.ref_id, it.distance_meters))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let handoff_scene = domain::SceneContext {
+                    location_id: location_id.to_string(),
+                    weather: Some("Clear".to_string()),
+                    game_time_hours: self.current_game_time(),
+                    nearby_npcs,
+                    nearby_items,
+                    npc_activity: None,
+                    player_activity: None,
+                };
+                let mut full_history = plan.prior_graph_history.clone();
+                full_history.push(prev_segment);
+                let handoff_result = self
+                    .orchestrator
+                    .plan_handoff_continuation(
+                        &commit_id_now,
+                        &next_npc_id,
+                        &handoff_scene,
+                        &root_plan_id,
+                        next_depth,
+                        &full_history,
+                        &handoff_msg,
+                        &plan.metadata,
+                    )
+                    .await;
+                // Always clear the parent's HandoffReady watch before launching the child plan or exiting
+                // so `NpcWatchManager` never leaks stale watches (journal#1079).
+                self.emit_watch_actors(
+                    &plan.plan_id,
+                    domain::WatchPhase::Clear,
+                    &plan.actor_id,
+                    None,
+                    None,
+                    false,
+                )
+                .await;
+                match handoff_result {
+                    Ok(Some(mut next_plan)) => {
+                        next_plan.prior_graph_history = full_history;
+                        next_plan.metadata =
+                            domain::merge_action_graph_metadata(&plan.metadata, &next_plan.metadata);
+                        if !next_plan.metadata.is_null() {
+                            let keys: Vec<String> = next_plan
+                                .metadata
+                                .as_object()
+                                .map(|m| m.keys().cloned().collect())
+                                .unwrap_or_default();
+                            let json_len = serde_json::to_string(&next_plan.metadata)
+                                .map(|s| s.len())
+                                .unwrap_or(0);
+                            self.debug_cb
+                                .emit(
+                                    "action_graph:metadata_propagated",
+                                    serde_json::json!({
+                                        "root_plan_id": root_plan_id,
+                                        "from_actor_id": plan.actor_id,
+                                        "to_actor_id": next_plan.actor_id,
+                                        "keys": keys,
+                                        "json_len": json_len,
+                                    }),
+                                )
+                                .await;
+                        }
+                        tracing::info!(
+                            root_plan_id = %root_plan_id,
+                            parent_plan_id = %plan.plan_id,
+                            next_plan_id = %next_plan.plan_id,
+                            next_actor_id = %next_plan.actor_id,
+                            cascade_depth = next_depth,
+                            "Executing decentralized handoff continuation ActionGraphPlan"
+                        );
+                        let _ = Box::pin(self.execute_action_pipeline(next_plan, location_id)).await;
+                    }
+                    Ok(None) => {
+                        let _ = self
+                            .push_game_command(domain::GameCommand::SetNpcAiLease {
+                                actor_id: next_npc_id.clone(),
+                                active: false,
+                                ttl_seconds: 0,
+                                reason: format!("handoff_empty:{}", plan.plan_id),
+                            })
+                            .await;
+                        tracing::info!(
+                            root_plan_id = %root_plan_id,
+                            next_npc_id = %next_npc_id,
+                            "Handoff continuation produced no further pipeline steps"
+                        );
+                    }
+                    Err(err) => {
+                        let _ = self
+                            .push_game_command(domain::GameCommand::SetNpcAiLease {
+                                actor_id: next_npc_id.clone(),
+                                active: false,
+                                ttl_seconds: 0,
+                                reason: format!("handoff_error:{}", plan.plan_id),
+                            })
+                            .await;
+                        tracing::warn!(
+                            root_plan_id = %root_plan_id,
+                            next_npc_id = %next_npc_id,
+                            error = %err,
+                            "Failed to plan handoff continuation"
+                        );
+                    }
+                }
+            }
+        }
         Ok(record)
     }
 
     /// M34-1 (journal#644): Returns true when the player is currently in an active 1-on-1 Skyrim
     /// dialogue so background LLM ticks pause and dedicate 100% GPU bandwidth to the player.
     pub fn is_player_in_active_dialogue(&self) -> bool {
+        if self
+            .player_utterances_in_flight
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+        {
+            return true;
+        }
         self.active_dialogue
             .lock()
             .ok()
@@ -6613,6 +7441,15 @@ impl SidecarRuntime {
                 mode,
                 scene,
             } => {
+                struct InFlightGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+                impl Drop for InFlightGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                self.player_utterances_in_flight
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let _in_flight_guard = InFlightGuard(&self.player_utterances_in_flight);
                 let npc_id = self.resolve_canonical_npc_id(&npc_id, None, None).await;
                 self.bump_game_time(scene.game_time_hours);
                 // M21-2: Auto-detect player language from utterance and propagate globally to all agents & Orchestrator.
@@ -6767,16 +7604,8 @@ impl SidecarRuntime {
                         } if tool_name == domain::TOOL_EXECUTE_ACTION_PIPELINE => {
                             match domain::parse_action_graph_plan(action_npc_id, args, 0) {
                                 Ok(plan) => {
-                                    if let Err(err) = self
-                                        .execute_action_pipeline(plan, &scene.location_id)
-                                        .await
-                                    {
-                                        tracing::warn!(
-                                            actor_id = %action_npc_id,
-                                            error = %err,
-                                            "ActionGraphPlan execution failed"
-                                        );
-                                    }
+                                    self.dispatch_action_pipeline(plan, &scene.location_id)
+                                        .await;
                                 }
                                 Err(err) => {
                                     tracing::warn!(
@@ -6799,17 +7628,8 @@ impl SidecarRuntime {
                                     &vreq,
                                     0,
                                 );
-                                if let Err(err) = self
-                                    .execute_action_pipeline(plan, &scene.location_id)
-                                    .await
-                                {
-                                    tracing::warn!(
-                                        asker_id = %action_npc_id,
-                                        target = %vreq.target_npc,
-                                        error = %err,
-                                        "Lowered social claim verification pipeline failed"
-                                    );
-                                }
+                                self.dispatch_action_pipeline(plan, &scene.location_id)
+                                    .await;
                             }
                         }
                         GameCommand::ExecuteWorldAction {
@@ -8788,6 +9608,43 @@ impl SidecarRuntime {
                 }
                 Ok(Vec::new())
             }
+            GameEvent::WatchedActorCallback {
+                plan_id,
+                actor_id,
+                event_kind,
+                detail,
+                distance_m,
+                data,
+                game_time_hours,
+            } => {
+                // Canonicalize live SKSE RefID (e.g. 0x000D16E1 -> 0x000C247E) so Rust graph watchers match cleanly (journal#1079).
+                let canonical_actor_id = self.resolve_cached_canonical_id(&actor_id);
+                let _ = self.watched_cb_tx.send(WatchedActorCallbackRecord {
+                    plan_id: plan_id.clone(),
+                    actor_id: canonical_actor_id.clone(),
+                    event_kind,
+                    detail: detail.clone(),
+                    distance_m,
+                    data: data.clone(),
+                    game_time_hours,
+                });
+                self.debug_cb
+                    .emit(
+                        "action_graph:watched_callback_received",
+                        serde_json::json!({
+                            "plan_id": plan_id,
+                            "actor_id": canonical_actor_id,
+                            "raw_actor_id": actor_id,
+                            "event_kind": event_kind.as_str(),
+                            "detail": detail,
+                            "distance_m": distance_m,
+                            "data": data,
+                            "game_time_hours": game_time_hours,
+                        }),
+                    )
+                    .await;
+                Ok(Vec::new())
+            }
         }
     }
 }
@@ -9023,11 +9880,108 @@ pub enum ApproachWaitOutcome {
 struct SidecarActionExecutionAdapter<'a> {
     runtime: &'a SidecarRuntime,
     location_id: String,
+    plan: domain::ActionGraphPlan,
+    commit_id: String,
     last_approached_target: Mutex<Option<String>>,
+    spawned_child_plans: Mutex<Vec<domain::ActionGraphPlan>>,
+    pre_rendered_dialogues: Mutex<
+        std::collections::HashMap<
+            String,
+            (
+                domain::SocialVerificationOutcome,
+                domain::DialogueOutcomeTag,
+                Option<String>,
+            ),
+        >,
+    >,
 }
 
 #[async_trait::async_trait]
 impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
+    async fn on_step_checkpoint(&self, record: &domain::ActionPlanExecutionRecord) {
+        self.runtime.upsert_live_behavior_pipeline(record.clone());
+        if let Some(ref store) = self.runtime.pipeline_store {
+            let _ = store.save_action_pipeline(
+                &self.plan,
+                record,
+                &self.location_id,
+                &self.commit_id,
+            );
+        }
+        let last_node = record.executed_nodes.last();
+        self.runtime
+            .debug_cb
+            .emit(
+                "action_graph:step_checkpointed",
+                serde_json::json!({
+                    "plan_id": record.plan_id,
+                    "actor_id": record.actor_id,
+                    "status": format!("{:?}", record.status),
+                    "active_node_id": record.active_node_id,
+                    "executed_count": record.executed_nodes.len(),
+                    "last_node_id": last_node.map(|n| n.node_id.as_str()),
+                    "last_action_kind": last_node.map(|n| n.action_kind.as_str()),
+                    "blackboard": record.bound_variables,
+                }),
+            )
+            .await;
+        if let Some(node_trace) = last_node {
+            self.runtime
+                .debug_cb
+                .emit(
+                    "action_graph:node_completed",
+                    serde_json::json!({
+                        "plan_id": record.plan_id,
+                        "actor_id": record.actor_id,
+                        "node_id": node_trace.node_id,
+                        "action_kind": node_trace.action_kind,
+                        "ok": node_trace.ok,
+                        "detail": node_trace.detail,
+                    }),
+                )
+                .await;
+        }
+    }
+
+    async fn on_branch_evaluated(
+        &self,
+        plan_id: &str,
+        node_id: &str,
+        result: bool,
+        next_node_id: &str,
+    ) {
+        self.runtime
+            .debug_cb
+            .emit(
+                "action_graph:branch_evaluated",
+                serde_json::json!({
+                    "plan_id": plan_id,
+                    "node_id": node_id,
+                    "result": result,
+                    "next_node_id": next_node_id,
+                }),
+            )
+            .await;
+    }
+
+    async fn on_blackboard_updated(
+        &self,
+        plan_id: &str,
+        node_id: &str,
+        updated_vars: &std::collections::HashMap<String, String>,
+    ) {
+        self.runtime
+            .debug_cb
+            .emit(
+                "action_graph:blackboard_updated",
+                serde_json::json!({
+                    "plan_id": plan_id,
+                    "node_id": node_id,
+                    "updated_vars": updated_vars,
+                }),
+            )
+            .await;
+    }
     async fn check_interrupt(&self, actor_id: &str) -> Option<domain::InterruptReason> {
         if let Some(obs) = self
             .runtime
@@ -9050,7 +10004,7 @@ impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
     async fn execute_node(
         &self,
         actor_id: &str,
-        _node_id: &str,
+        node_id: &str,
         action: &domain::ActionKind,
         _vars: &std::collections::HashMap<String, String>,
     ) -> domain::ActionStepResult {
@@ -9078,8 +10032,51 @@ impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
                         }
                     }
                 };
+                // Speculative Parallel Lookahead (journal#1056, journal#1062):
+                // If the immediate next node (`on_success`) is `TalkToNpc` targeting this same NPC,
+                // start LLM generation + full TTS pre-synthesis concurrently WHILE walking so
+                // dialogue plays instantaneously upon physical arrival with zero silence!
+                let next_talk_lookahead = self
+                    .plan
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == node_id)
+                    .and_then(|n| n.on_ok.as_deref())
+                    .and_then(|next_id| self.plan.nodes.iter().find(|n| n.id == next_id))
+                    .and_then(|next_node| match &next_node.action {
+                        ActionKind::TalkToNpc {
+                            target: talk_target,
+                            topic,
+                            question,
+                            max_turns,
+                        } if talk_target.eq_ignore_ascii_case(&target_id)
+                            || talk_target.eq_ignore_ascii_case(target) =>
+                        {
+                            Some((
+                                next_node.id.clone(),
+                                topic.clone(),
+                                question.clone(),
+                                *max_turns,
+                            ))
+                        }
+                        _ => None,
+                    });
+
                 let req_id = format!("req_ag_app_{}", &Uuid::new_v4().simple().to_string()[..8]);
                 let ack_rx = self.runtime.subscribe_acks();
+                self.runtime
+                    .emit_watch_actors(
+                        &self.plan.plan_id,
+                        domain::WatchPhase::Approaching,
+                        actor_id,
+                        Some(&target_id),
+                        self.plan
+                            .next_responsible
+                            .as_ref()
+                            .map(|nr| nr.entity_id.as_str()),
+                        false,
+                    )
+                    .await;
                 let _ = self
                     .runtime
                     .push_game_command(GameCommand::ApproachActor {
@@ -9092,17 +10089,93 @@ impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
                     })
                     .await;
                 if self.runtime.connected_ws_clients() > 0 {
-                    match self
-                        .runtime
-                        .wait_for_approach_arrival(
-                            ack_rx,
-                            &req_id,
-                            actor_id,
-                            &target_id,
-                            2.5,
-                            std::time::Duration::from_secs(60),
-                        )
-                        .await
+                    let approach_fut = self.runtime.wait_for_approach_arrival(
+                        ack_rx,
+                        &req_id,
+                        actor_id,
+                        &target_id,
+                        2.5,
+                        std::time::Duration::ZERO,
+                    );
+                    let wait_outcome = if let Some((next_talk_id, topic, question, lookahead_max_turns)) =
+                        next_talk_lookahead
+                        && !target_id.eq_ignore_ascii_case("player")
+                    {
+                        let head = self.runtime.ensure_head(gt).await.ok();
+                        let witnesses: Vec<String> = self
+                            .runtime
+                            .select_economy_circle()
+                            .into_iter()
+                            .map(|c| c.npc_id)
+                            .collect();
+                        let actor_id_owned = actor_id.to_string();
+                        let target_id_owned = target_id.clone();
+                        let pre_fut = async {
+                            if let Some(head_id) = head {
+                                match self.runtime
+                                    .orchestrator
+                                    .run_npc_to_npc_dialogue_node_with_turns(
+                                        &head_id,
+                                        &actor_id_owned,
+                                        &target_id_owned,
+                                        &topic,
+                                        &question,
+                                        &self.location_id,
+                                        &witnesses,
+                                        gt,
+                                        lookahead_max_turns,
+                                    )
+                                    .await
+                                {
+                                    Ok(res) => Some(res),
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, "Lookahead dialogue pre-synthesis failed");
+                                        let _ = self
+                                            .runtime
+                                            .debug_cb
+                                            .emit(
+                                                "action_graph:lookahead_error",
+                                                serde_json::json!({
+                                                    "actor_id": actor_id_owned,
+                                                    "target_id": target_id_owned,
+                                                    "error": e.to_string(),
+                                                }),
+                                            )
+                                            .await;
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        let (app_out, pre_res) = tokio::join!(approach_fut, pre_fut);
+                        let _ = self
+                            .runtime
+                            .debug_cb
+                            .emit(
+                                "action_graph:lookahead_done",
+                                serde_json::json!({
+                                    "actor_id": actor_id,
+                                    "target_id": target_id,
+                                    "pre_rendered": pre_res.is_some(),
+                                    "approach_ok": matches!(
+                                        app_out,
+                                        ApproachWaitOutcome::Arrived(_) | ApproachWaitOutcome::WithinSpeechRange(_)
+                                    ),
+                                }),
+                            )
+                            .await;
+                        if let Some(pre) = pre_res
+                            && let Ok(mut cache) = self.pre_rendered_dialogues.lock()
+                        {
+                            cache.insert(next_talk_id, pre);
+                        }
+                        app_out
+                    } else {
+                        approach_fut.await
+                    };
+                    match wait_outcome
                     {
                         ApproachWaitOutcome::Arrived(msg) => {
                             if let Ok(mut g) = self.last_approached_target.lock() {
@@ -9154,6 +10227,19 @@ impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
                 // Reuse ApproachActor with swapped roles so subordinate walks/runs over to caller!
                 let req_id = format!("req_ag_call_{}", &Uuid::new_v4().simple().to_string()[..8]);
                 let ack_rx = self.runtime.subscribe_acks();
+                self.runtime
+                    .emit_watch_actors(
+                        &self.plan.plan_id,
+                        domain::WatchPhase::Approaching,
+                        &sub_id,
+                        Some(actor_id),
+                        self.plan
+                            .next_responsible
+                            .as_ref()
+                            .map(|nr| nr.entity_id.as_str()),
+                        true,
+                    )
+                    .await;
                 let _ = self
                     .runtime
                     .push_game_command(GameCommand::ApproachActor {
@@ -9174,7 +10260,7 @@ impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
                             &sub_id,
                             actor_id,
                             5.0,
-                            std::time::Duration::from_secs(60),
+                            std::time::Duration::ZERO,
                         )
                         .await
                     {
@@ -9207,7 +10293,7 @@ impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
                 target,
                 topic,
                 question,
-                ..
+                max_turns,
             } => {
                 let Some((target_id, target_name)) = self
                     .runtime
@@ -9241,89 +10327,273 @@ impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
                     .is_some_and(|prev| prev.eq_ignore_ascii_case(&target_id));
                 let need_auto_approach = !already_near && self.runtime.connected_ws_clients() > 0;
 
-                let actor_id_owned = actor_id.to_string();
-                let dialogue_fut = self.runtime.orchestrator.run_npc_to_npc_dialogue_node(
-                    &head,
-                    &actor_id_owned,
-                    &target_id,
-                    topic,
-                    question,
-                    &self.location_id,
-                    &witnesses,
-                    gt,
-                );
+                let pre_rendered = self
+                    .pre_rendered_dialogues
+                    .lock()
+                    .ok()
+                    .and_then(|mut cache| cache.remove(node_id));
 
-                let dialogue_res = if need_auto_approach {
-                    let req_id =
-                        format!("req_ag_auto_{}", &Uuid::new_v4().simple().to_string()[..8]);
-                    let ack_rx = self.runtime.subscribe_acks();
-                    let _ = self
-                        .runtime
-                        .push_game_command(GameCommand::ApproachActor {
-                            request_id: req_id.clone(),
-                            npc_id: actor_id.to_string(),
-                            target_actor_id: target_id.clone(),
-                            walk_speed: 1.0,
-                            stop_distance_m: 1.8,
-                            pace: "run".to_string(),
-                        })
-                        .await;
-                    let approach_fut = self.runtime.wait_for_approach_arrival(
-                        ack_rx,
-                        &req_id,
-                        actor_id,
-                        &target_id,
-                        2.5,
-                        std::time::Duration::from_secs(60),
-                    );
-                    let (approach_res, dlg_res) = tokio::join!(approach_fut, dialogue_fut);
-                    match approach_res {
-                        ApproachWaitOutcome::Arrived(_)
-                        | ApproachWaitOutcome::WithinSpeechRange(_) => {
-                            if let Ok(mut g) = self.last_approached_target.lock() {
-                                *g = Some(target_id.clone());
-                            }
-                            dlg_res
-                        }
-                        ApproachWaitOutcome::Failed(reason) => {
-                            return ActionStepResult::Failed { reason };
-                        }
-                        ApproachWaitOutcome::Interrupted(r) => {
-                            return ActionStepResult::Interrupted(r);
-                        }
-                        ApproachWaitOutcome::Timeout => {
-                            return ActionStepResult::Interrupted(
-                                domain::InterruptReason::NavmeshTimeout,
-                            );
-                        }
-                    }
+                let dialogue_res = if let Some(pre) = pre_rendered {
+                    Ok(pre)
                 } else {
-                    dialogue_fut.await
+                    let actor_id_owned = actor_id.to_string();
+                    let dialogue_fut = self
+                        .runtime
+                        .orchestrator
+                        .run_npc_to_npc_dialogue_node_with_turns(
+                            &head,
+                            &actor_id_owned,
+                            &target_id,
+                            topic,
+                            question,
+                            &self.location_id,
+                            &witnesses,
+                            gt,
+                            *max_turns,
+                        );
+
+                    if need_auto_approach {
+                        let req_id =
+                            format!("req_ag_auto_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                        let ack_rx = self.runtime.subscribe_acks();
+                        self.runtime
+                            .emit_watch_actors(
+                                &self.plan.plan_id,
+                                domain::WatchPhase::Approaching,
+                                actor_id,
+                                Some(&target_id),
+                                self.plan
+                                    .next_responsible
+                                    .as_ref()
+                                    .map(|nr| nr.entity_id.as_str()),
+                                false,
+                            )
+                            .await;
+                        let _ = self
+                            .runtime
+                            .push_game_command(GameCommand::ApproachActor {
+                                request_id: req_id.clone(),
+                                npc_id: actor_id.to_string(),
+                                target_actor_id: target_id.clone(),
+                                walk_speed: 1.0,
+                                stop_distance_m: 1.8,
+                                pace: "run".to_string(),
+                            })
+                            .await;
+                        let approach_fut = self.runtime.wait_for_approach_arrival(
+                            ack_rx,
+                            &req_id,
+                            actor_id,
+                            &target_id,
+                            2.5,
+                            std::time::Duration::ZERO,
+                        );
+                        let (approach_res, dlg_res) = tokio::join!(approach_fut, dialogue_fut);
+                        match approach_res {
+                            ApproachWaitOutcome::Arrived(_)
+                            | ApproachWaitOutcome::WithinSpeechRange(_) => {
+                                if let Ok(mut g) = self.last_approached_target.lock() {
+                                    *g = Some(target_id.clone());
+                                }
+                                dlg_res
+                            }
+                            ApproachWaitOutcome::Failed(reason) => {
+                                return ActionStepResult::Failed { reason };
+                            }
+                            ApproachWaitOutcome::Interrupted(r) => {
+                                return ActionStepResult::Interrupted(r);
+                            }
+                            ApproachWaitOutcome::Timeout => {
+                                return ActionStepResult::Interrupted(
+                                    domain::InterruptReason::NavmeshTimeout,
+                                );
+                            }
+                        }
+                    } else {
+                        dialogue_fut.await
+                    }
                 };
 
                 match dialogue_res {
                     Ok((outcome, tag, referred)) => {
+                        self.runtime
+                            .emit_watch_actors(
+                                &self.plan.plan_id,
+                                domain::WatchPhase::Communicating,
+                                actor_id,
+                                Some(&target_id),
+                                self.plan
+                                    .next_responsible
+                                    .as_ref()
+                                    .map(|nr| nr.entity_id.as_str()),
+                                false,
+                            )
+                            .await;
+                        let mut ack_rx = self.runtime.subscribe_acks();
+                        let mut watched_rx = self.runtime.subscribe_watched_callbacks();
+                        let actor_canon = self.runtime.resolve_cached_canonical_id(actor_id);
+                        let target_canon = self.runtime.resolve_cached_canonical_id(&target_id);
+                        let mut pending_audio_ids: std::collections::HashSet<String> =
+                            std::collections::HashSet::new();
                         let mut total_audio_ms: u64 = 0;
                         for cmd in &outcome.spoken_commands {
-                            if let GameCommand::NpcSpeakAmbient { duration_ms, .. }
-                            | GameCommand::NpcSpeak { duration_ms, .. } = cmd
-                            {
-                                total_audio_ms = total_audio_ms.saturating_add((*duration_ms as u64).max(2500));
+                            match cmd {
+                                GameCommand::NpcSpeakAmbient {
+                                    request_id,
+                                    audio_path,
+                                    duration_ms,
+                                    ..
+                                } => {
+                                    total_audio_ms =
+                                        total_audio_ms.saturating_add((*duration_ms).max(2500));
+                                    if audio_path.is_some() && !request_id.is_empty() {
+                                        pending_audio_ids.insert(request_id.clone());
+                                    }
+                                }
+                                GameCommand::NpcSpeak { duration_ms, .. } => {
+                                    total_audio_ms =
+                                        total_audio_ms.saturating_add((*duration_ms).max(2500));
+                                }
+                                _ => {}
                             }
                             let _ = self.runtime.push_game_command(cmd.clone()).await;
                         }
                         for cmd in &outcome.target_commands {
                             let _ = self.runtime.push_game_command(cmd.clone()).await;
                         }
-                        // Hold the pipeline (and prevent the NPC from walking away) until the
-                        // live NPC-to-NPC conversation audio finishes playing!
-                        if self.runtime.connected_ws_clients() > 0 && total_audio_ms > 0 {
+                        // Hold the pipeline until SKSE SpatialAudioPlayer emits real `audio_finished`
+                        // acks for every spoken turn (journal#1064), falling back to a bounded safety
+                        // deadline if the connected WS client is a test harness that does not emit audio acks.
+                        if self.runtime.connected_ws_clients() > 0 && !pending_audio_ids.is_empty()
+                        {
+                            let safety_ms = total_audio_ms.saturating_add(15_000).clamp(8_000, 90_000);
+                            let deadline = tokio::time::Instant::now()
+                                + std::time::Duration::from_millis(safety_ms);
+                            while !pending_audio_ids.is_empty() {
+                                let now = tokio::time::Instant::now();
+                                if now >= deadline {
+                                    tracing::warn!(
+                                        remaining = pending_audio_ids.len(),
+                                        "TalkToNpc audio_finished wait hit safety cap"
+                                    );
+                                    break;
+                                }
+                                let remain = deadline - now;
+                                tokio::select! {
+                                    wcb = watched_rx.recv() => {
+                                        if let Ok(ev) = wcb
+                                            && (ev.actor_id.eq_ignore_ascii_case(actor_id)
+                                                || ev.actor_id.eq_ignore_ascii_case(&actor_canon)
+                                                || ev.actor_id.eq_ignore_ascii_case(&target_id)
+                                                || ev.actor_id.eq_ignore_ascii_case(&target_canon))
+                                        {
+                                            match ev.event_kind {
+                                                domain::WatchedActorEventKind::CombatStarted
+                                                | domain::WatchedActorEventKind::Bleedout => {
+                                                    self.runtime
+                                                        .debug_cb
+                                                        .emit(
+                                                            "action_graph:paused_by_game_event",
+                                                            serde_json::json!({
+                                                                "plan_id": ev.plan_id,
+                                                                "actor_id": ev.actor_id,
+                                                                "event_kind": ev.event_kind.as_str(),
+                                                                "reason": "combat_started_mid_dialogue",
+                                                            }),
+                                                        )
+                                                        .await;
+                                                    return ActionStepResult::Interrupted(
+                                                        domain::InterruptReason::CombatStarted,
+                                                    );
+                                                }
+                                                domain::WatchedActorEventKind::Died => {
+                                                    self.runtime
+                                                        .debug_cb
+                                                        .emit(
+                                                            "action_graph:paused_by_game_event",
+                                                            serde_json::json!({
+                                                                "plan_id": ev.plan_id,
+                                                                "actor_id": ev.actor_id,
+                                                                "event_kind": ev.event_kind.as_str(),
+                                                                "reason": "actor_died_mid_dialogue",
+                                                            }),
+                                                        )
+                                                        .await;
+                                                    return ActionStepResult::Interrupted(
+                                                        domain::InterruptReason::ActorDied,
+                                                    );
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    ack = tokio::time::timeout(remain, ack_rx.recv()) => {
+                                        match ack {
+                                            Ok(Ok(rec))
+                                                if rec.command == "audio_finished"
+                                                    && pending_audio_ids.remove(&rec.request_id) => {}
+                                            Ok(Ok(_)) => {}
+                                            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                                            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                                            Err(_) => break,
+                                        }
+                                    }
+                                }
+                            }
+                        } else if self.runtime.connected_ws_clients() > 0 && total_audio_ms > 0 {
                             let wait_ms = total_audio_ms.clamp(2500, 35_000);
                             tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
                         }
-                        ActionStepResult::Ok {
+                        // M59-4: Capture any cascaded `execute_action_pipeline` tool call emitted
+                        // autonomously by the target NPC during this conversation!
+                        let next_depth = self.plan.cascade_depth.saturating_add(1);
+                        if next_depth <= domain::DEFAULT_MAX_CASCADE_DEPTH {
+                            for call in &outcome.target_tool_calls {
+                                if call.name == domain::TOOL_EXECUTE_ACTION_PIPELINE {
+                                    match domain::parse_action_graph_plan(
+                                        &target_id,
+                                        &call.arguments,
+                                        next_depth,
+                                    ) {
+                                        Ok(child_plan) => {
+                                            tracing::info!(
+                                                parent_plan_id = %self.plan.plan_id,
+                                                child_plan_id = %child_plan.plan_id,
+                                                target_id = %target_id,
+                                                cascade_depth = next_depth,
+                                                nodes = child_plan.nodes.len(),
+                                                "Queued cascaded child ActionGraphPlan from TalkToNpc"
+                                            );
+                                            if let Ok(mut g) = self.spawned_child_plans.lock() {
+                                                g.push(child_plan);
+                                            }
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                target_id = %target_id,
+                                                error = %err,
+                                                "Target NPC emitted invalid cascaded execute_action_pipeline"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let mut talk_vars = std::collections::HashMap::new();
+                        talk_vars.insert(
+                            "$last_dialogue_summary".to_string(),
+                            format!(
+                                "{}: \"{}\" | {}: \"{}\"",
+                                outcome.asker_name,
+                                outcome.asker_question_line,
+                                outcome.target_name,
+                                outcome.target_reply_line
+                            ),
+                        );
+                        ActionStepResult::OkWithVars {
                             outcome: Some(tag),
                             referred_npc: referred,
+                            vars: talk_vars,
                             detail: format!("{target_name}: {}", outcome.target_reply_line),
                         }
                     }
@@ -9392,7 +10662,7 @@ impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
                         actor_id,
                         "player",
                         5.0,
-                        std::time::Duration::from_secs(25),
+                        std::time::Duration::ZERO,
                     );
                     let (approach_res, generated) = tokio::join!(approach_fut, gen_fut);
                     match approach_res {
@@ -9456,26 +10726,28 @@ impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
                                 actor_id,
                                 &auth_id,
                                 5.0,
-                                std::time::Duration::from_secs(25),
+                                std::time::Duration::ZERO,
                             )
                             .await;
                     }
-                    let _ = self
-                        .runtime
-                        .push_game_command(GameCommand::ExecuteWorldAction {
-                            request_id: format!(
-                                "req_ag_crime_{}",
-                                &Uuid::new_v4().simple().to_string()[..8]
-                            ),
-                            npc_id: actor_id.to_string(),
-                            tool_name: "report_crime".into(),
-                            args: serde_json::json!({
-                                "authority_id": auth_id,
-                                "offender": offender,
-                                "summary": summary,
-                            }),
-                        })
-                        .await;
+                    if !offender.trim().is_empty() {
+                        let _ = self
+                            .runtime
+                            .push_game_command(GameCommand::ExecuteWorldAction {
+                                request_id: format!(
+                                    "req_ag_crime_{}",
+                                    &Uuid::new_v4().simple().to_string()[..8]
+                                ),
+                                npc_id: actor_id.to_string(),
+                                tool_name: "report_crime".into(),
+                                args: serde_json::json!({
+                                    "authority_id": auth_id,
+                                    "offender": offender,
+                                    "summary": summary,
+                                }),
+                            })
+                            .await;
+                    }
                     ActionStepResult::Ok {
                         outcome: Some(DialogueOutcomeTag::Confirmed),
                         referred_npc: None,
@@ -9554,6 +10826,7 @@ impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
                         audio_path: None,
                         duration_ms: ((line.chars().count() as u64) * 55).clamp(1600, 8000),
                         spatial_3d: true,
+                        listener_npc_id: None,
                     })
                     .await;
                 ActionStepResult::Ok {
@@ -9583,38 +10856,84 @@ impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
                     })
                     .await;
                 if self.runtime.connected_ws_clients() > 0 {
-                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(25);
+                    // Event-driven wait with ZERO fixed walk timeout (journal#1060):
+                    // waits until SKSE sends approach_object ack, a watched combat/death/player event
+                    // interrupts the actor, or the game client disconnects.
+                    let mut watched_rx = self.runtime.subscribe_watched_callbacks();
+                    let actor_canon = self.runtime.resolve_cached_canonical_id(actor_id);
+                    let mut disconnect_poll =
+                        tokio::time::interval(std::time::Duration::from_millis(500));
+                    disconnect_poll
+                        .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     loop {
-                        match tokio::time::timeout_at(deadline, ack_rx.recv()).await {
-                            Ok(Ok(ack))
-                                if ack.request_id == req_id && ack.command == "approach_object" =>
-                            {
-                                if ack.success {
-                                    return ActionStepResult::Ok {
-                                        outcome: None,
-                                        referred_npc: None,
-                                        detail: format!(
-                                            "arrived_at_object:{item_ref_id}({item_name}):{}",
-                                            ack.detail
-                                        ),
-                                    };
-                                } else {
-                                    return ActionStepResult::Failed {
-                                        reason: format!(
-                                            "approach_object_failed:{item_ref_id}:{}",
-                                            ack.detail
-                                        ),
-                                    };
+                        tokio::select! {
+                            wcb = watched_rx.recv() => {
+                                if let Ok(ev) = wcb
+                                    && (ev.actor_id.eq_ignore_ascii_case(actor_id)
+                                        || ev.actor_id.eq_ignore_ascii_case(&actor_canon))
+                                {
+                                    match ev.event_kind {
+                                        domain::WatchedActorEventKind::CombatStarted
+                                        | domain::WatchedActorEventKind::Bleedout => {
+                                            return ActionStepResult::Interrupted(
+                                                domain::InterruptReason::CombatStarted,
+                                            );
+                                        }
+                                        domain::WatchedActorEventKind::Died => {
+                                            return ActionStepResult::Interrupted(
+                                                domain::InterruptReason::ActorDied,
+                                            );
+                                        }
+                                        domain::WatchedActorEventKind::PlayerActivated => {
+                                            return ActionStepResult::Interrupted(
+                                                domain::InterruptReason::PlayerPreempted,
+                                            );
+                                        }
+                                        _ => {}
+                                    }
                                 }
                             }
-                            Ok(Ok(_)) => continue,
-                            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
-                                continue;
+                            ack_res = ack_rx.recv() => {
+                                match ack_res {
+                                    Ok(ack)
+                                        if ack.request_id == req_id
+                                            && ack.command == "approach_object" =>
+                                    {
+                                        if ack.success {
+                                            return ActionStepResult::Ok {
+                                                outcome: None,
+                                                referred_npc: None,
+                                                detail: format!(
+                                                    "arrived_at_object:{item_ref_id}({item_name}):{}",
+                                                    ack.detail
+                                                ),
+                                            };
+                                        } else {
+                                            return ActionStepResult::Failed {
+                                                reason: format!(
+                                                    "approach_object_failed:{item_ref_id}:{}",
+                                                    ack.detail
+                                                ),
+                                            };
+                                        }
+                                    }
+                                    Ok(_)
+                                    | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                        continue;
+                                    }
+                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                        return ActionStepResult::Failed {
+                                            reason: format!("approach_object_disconnected:{item_ref_id}"),
+                                        };
+                                    }
+                                }
                             }
-                            Ok(Err(_)) | Err(_) => {
-                                return ActionStepResult::Failed {
-                                    reason: format!("approach_object_timeout:{item_ref_id}"),
-                                };
+                            _ = disconnect_poll.tick() => {
+                                if self.runtime.connected_ws_clients() == 0 {
+                                    return ActionStepResult::Failed {
+                                        reason: format!("approach_object_disconnected:{item_ref_id}"),
+                                    };
+                                }
                             }
                         }
                     }
@@ -9652,6 +10971,25 @@ impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
                                 if ack.request_id == req_id && ack.command == "pickup_item" =>
                             {
                                 if ack.success {
+                                    // Immediately evict the picked-up ground item from live perception
+                                    // so an immediately following `scan_nearby_items` step doesn't re-match it
+                                    // before the next 1500ms SKSE PerceptionPoller tick.
+                                    self.runtime
+                                        .orchestrator
+                                        .live_perception()
+                                        .remove_ground_item(item_ref_id);
+                                    self.runtime
+                                        .debug_cb
+                                        .emit(
+                                            "action_graph:item_picked_up",
+                                            serde_json::json!({
+                                                "actor_id": actor_id,
+                                                "item_ref_id": item_ref_id,
+                                                "item_name": item_name,
+                                                "detail": ack.detail,
+                                            }),
+                                        )
+                                        .await;
                                     return ActionStepResult::Ok {
                                         outcome: None,
                                         referred_npc: None,
@@ -9687,6 +11025,348 @@ impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
                     detail: format!("dispatched pickup_item({item_ref_id})"),
                 }
             }
+            ActionKind::ScanNearbyItems { query, radius_m } => {
+                // M59-2 & M60 (journal#1033, #1038, #1057): Query live ground items from PerceptionStore:
+                // - Interior cells (`is_interior == true`): scan the ENTIRE interior cell (no distance cutoff).
+                // - Exteriors (`is_interior == false`): scan within `radius_m` (default 15.0m).
+                // Expands common Russian item stems to English Skyrim names so localized queries match directly.
+                let mut query_tokens: Vec<String> = query
+                    .as_deref()
+                    .map(|q| {
+                        q.split(|c: char| c == '|' || c == ',' || c == ';' || c.is_whitespace())
+                            .map(|t| t.trim().to_lowercase())
+                            .filter(|t| !t.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let ru_to_en: &[(&str, &str)] = &[
+                    ("капуст", "cabbage"),
+                    ("рулет", "sweet roll"),
+                    ("рулет", "sweetroll"),
+                    ("пирог", "pie"),
+                    ("тарелк", "plate"),
+                    ("корзин", "basket"),
+                    ("сапог", "boot"),
+                    ("кубок", "goblet"),
+                    ("вин", "wine"),
+                    ("ведр", "bucket"),
+                    ("хлеб", "bread"),
+                    ("сыр", "cheese"),
+                    ("яблок", "apple"),
+                    ("книг", "book"),
+                    ("записк", "note"),
+                    ("меч", "sword"),
+                    ("бутыл", "bottle"),
+                    ("кружк", "tankard"),
+                    ("миск", "bowl"),
+                ];
+                let mut extra_tokens = Vec::new();
+                for tok in &query_tokens {
+                    for &(ru_stem, en_word) in ru_to_en {
+                        if tok.contains(ru_stem) {
+                            extra_tokens.push(en_word.to_string());
+                        }
+                    }
+                }
+                query_tokens.extend(extra_tokens);
+
+                let fresh_obs = self.runtime.orchestrator.live_perception().list_fresh();
+                let is_interior = fresh_obs.iter().any(|o| o.is_interior);
+                let max_r = if *radius_m > 0.5 { *radius_m } else { 15.0 };
+
+                // Prioritize the acting NPC's own observation first so distances are relative to `actor_id`.
+                let actor_canon = self.runtime.resolve_cached_canonical_id(actor_id);
+                let mut ordered_obs = fresh_obs;
+                ordered_obs.sort_by_key(|o| {
+                    if o.npc_id.eq_ignore_ascii_case(actor_id)
+                        || o.npc_id.eq_ignore_ascii_case(&actor_canon)
+                    {
+                        0u8
+                    } else {
+                        1u8
+                    }
+                });
+
+                let mut all_in_scope: Vec<domain::NearbyGroundItem> = Vec::new();
+                let mut candidates: Vec<domain::NearbyGroundItem> = Vec::new();
+                let mut seen_refs = std::collections::HashSet::new();
+                for obs in ordered_obs {
+                    for item in obs.nearby_items {
+                        if (is_interior || item.distance_meters <= max_r)
+                            && seen_refs.insert(item.ref_id.clone())
+                        {
+                            let matched = if query_tokens.is_empty() {
+                                true
+                            } else {
+                                let name_l = item.name.to_lowercase();
+                                let kind_l = item.item_kind.to_lowercase();
+                                let ref_l = item.ref_id.to_lowercase();
+                                query_tokens.iter().any(|tok| {
+                                    name_l.contains(tok)
+                                        || kind_l.contains(tok)
+                                        || ref_l.contains(tok)
+                                })
+                            };
+                            if matched {
+                                candidates.push(item.clone());
+                            }
+                            all_in_scope.push(item);
+                        }
+                    }
+                }
+                // If a localized query matched 0 English Skyrim item names while loose items exist in scope,
+                // fall back to available loose items (prioritizing dynamically spawned 0xFF* clutter).
+                if candidates.is_empty() && !all_in_scope.is_empty() {
+                    candidates = all_in_scope;
+                }
+                candidates.sort_by(|a, b| {
+                    let a_dyn = a.ref_id.to_ascii_lowercase().starts_with("0xff");
+                    let b_dyn = b.ref_id.to_ascii_lowercase().starts_with("0xff");
+                    b_dyn
+                        .cmp(&a_dyn)
+                        .then_with(|| {
+                            a.distance_meters
+                                .partial_cmp(&b.distance_meters)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                });
+                if let Some(best) = candidates.first() {
+                    let mut out_vars = std::collections::HashMap::new();
+                    out_vars.insert("found_item_ref_id".to_string(), best.ref_id.clone());
+                    out_vars.insert("found_item_name".to_string(), best.name.clone());
+                    out_vars.insert(
+                        "found_item_count".to_string(),
+                        candidates.len().to_string(),
+                    );
+                    ActionStepResult::OkWithVars {
+                        outcome: None,
+                        referred_npc: None,
+                        vars: out_vars,
+                        detail: format!(
+                            "found {} item(s) [{}]; nearest={} ({}, {:.1}m)",
+                            candidates.len(),
+                            if is_interior { "full_interior_cell" } else { "exterior" },
+                            best.name,
+                            best.ref_id,
+                            best.distance_meters
+                        ),
+                    }
+                } else {
+                    ActionStepResult::Ok {
+                        outcome: None,
+                        referred_npc: None,
+                        detail: format!(
+                            "no matching nearby items [{}] (query={:?})",
+                            if is_interior {
+                                "full_interior_cell".to_string()
+                            } else {
+                                format!("{:.1}m", max_r)
+                            },
+                            query
+                        ),
+                    }
+                }
+            }
+            ActionKind::DropItem { item_name, count } => {
+                let req_id = format!("req_ag_drop_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                let mut ack_rx = self.runtime.subscribe_acks();
+                let _ = self
+                    .runtime
+                    .push_game_command(GameCommand::DropItem {
+                        request_id: req_id.clone(),
+                        npc_id: actor_id.to_string(),
+                        item_name: item_name.clone(),
+                        count: (*count).max(1),
+                    })
+                    .await;
+                if self.runtime.connected_ws_clients() > 0 {
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+                    loop {
+                        match tokio::time::timeout_at(deadline, ack_rx.recv()).await {
+                            Ok(Ok(ack))
+                                if ack.request_id == req_id && ack.command == "drop_item" =>
+                            {
+                                if ack.success {
+                                    self.runtime
+                                        .debug_cb
+                                        .emit(
+                                            "action_graph:item_dropped",
+                                            serde_json::json!({
+                                                "actor_id": actor_id,
+                                                "item_name": item_name,
+                                                "count": (*count).max(1),
+                                                "detail": ack.detail,
+                                            }),
+                                        )
+                                        .await;
+                                    return ActionStepResult::Ok {
+                                        outcome: None,
+                                        referred_npc: None,
+                                        detail: format!("dropped:{item_name}:{}", ack.detail),
+                                    };
+                                } else {
+                                    return ActionStepResult::Failed {
+                                        reason: format!("drop_item_failed:{item_name}:{}", ack.detail),
+                                    };
+                                }
+                            }
+                            Ok(Ok(_)) => continue,
+                            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                            Ok(Err(_)) | Err(_) => {
+                                return ActionStepResult::Failed {
+                                    reason: format!("drop_item_timeout:{item_name}"),
+                                };
+                            }
+                        }
+                    }
+                }
+                ActionStepResult::Ok {
+                    outcome: None,
+                    referred_npc: None,
+                    detail: format!("dispatched drop_item({item_name}, count={count})"),
+                }
+            }
+            ActionKind::TransferItem {
+                target,
+                item_name,
+                count,
+                direction,
+            } => {
+                let target_lower = target.trim().to_lowercase();
+                let resolved_target = if target_lower == "player" || target_lower == "игрок" {
+                    "player".to_string()
+                } else {
+                    self.runtime
+                        .resolve_verification_target_npc(actor_id, target)
+                        .await
+                        .map(|(id, _)| id)
+                        .unwrap_or_else(|| target.clone())
+                };
+                let dir_str = match direction {
+                    domain::TransferDirection::Take | domain::TransferDirection::Request => "take",
+                    domain::TransferDirection::Give => "give",
+                };
+                let req_id = format!("req_ag_xfer_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                let mut ack_rx = self.runtime.subscribe_acks();
+                let _ = self
+                    .runtime
+                    .push_game_command(GameCommand::TransferItem {
+                        request_id: req_id.clone(),
+                        npc_id: actor_id.to_string(),
+                        target_actor_id: resolved_target.clone(),
+                        item_name: item_name.clone(),
+                        count: (*count).max(1),
+                        direction: dir_str.to_string(),
+                    })
+                    .await;
+                if self.runtime.connected_ws_clients() > 0 {
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+                    loop {
+                        match tokio::time::timeout_at(deadline, ack_rx.recv()).await {
+                            Ok(Ok(ack))
+                                if ack.request_id == req_id && ack.command == "transfer_item" =>
+                            {
+                                if ack.success {
+                                    self.runtime
+                                        .debug_cb
+                                        .emit(
+                                            "action_graph:item_transferred",
+                                            serde_json::json!({
+                                                "actor_id": actor_id,
+                                                "target_actor_id": resolved_target,
+                                                "item_name": item_name,
+                                                "count": (*count).max(1),
+                                                "direction": dir_str,
+                                                "detail": ack.detail,
+                                            }),
+                                        )
+                                        .await;
+                                    return ActionStepResult::Ok {
+                                        outcome: None,
+                                        referred_npc: None,
+                                        detail: format!("transferred:{dir_str}:{item_name}:{}", ack.detail),
+                                    };
+                                } else {
+                                    return ActionStepResult::Failed {
+                                        reason: format!("transfer_item_failed:{item_name}:{}", ack.detail),
+                                    };
+                                }
+                            }
+                            Ok(Ok(_)) => continue,
+                            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                            Ok(Err(_)) | Err(_) => {
+                                return ActionStepResult::Failed {
+                                    reason: format!("transfer_item_timeout:{item_name}"),
+                                };
+                            }
+                        }
+                    }
+                }
+                ActionStepResult::Ok {
+                    outcome: None,
+                    referred_npc: None,
+                    detail: format!("dispatched transfer_item({dir_str}, {item_name} -> {resolved_target})"),
+                }
+            }
+            ActionKind::TransferCurrency {
+                target,
+                amount,
+                direction,
+            } => {
+                let target_lower = target.trim().to_lowercase();
+                let is_player = target_lower == "player" || target_lower == "игрок";
+                let req_id = format!("req_ag_gold_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                if is_player && matches!(direction, domain::TransferDirection::Request | domain::TransferDirection::Take) {
+                    let _ = self
+                        .runtime
+                        .push_game_command(GameCommand::RequestPlayerConsent {
+                            request_id: req_id,
+                            npc_id: actor_id.to_string(),
+                            npc_name: actor_id.to_string(),
+                            prompt: format!("Hand over {amount} gold?"),
+                            amount: *amount as i32,
+                            item_form_id: "0x0000000F".to_string(),
+                        })
+                        .await;
+                    ActionStepResult::Ok {
+                        outcome: None,
+                        referred_npc: None,
+                        detail: format!("requested {amount} gold from player"),
+                    }
+                } else {
+                    let dir_str = if is_player {
+                        "npc_to_player".to_string()
+                    } else {
+                        let resolved = self
+                            .runtime
+                            .resolve_verification_target_npc(actor_id, target)
+                            .await
+                            .map(|(id, _)| id)
+                            .unwrap_or_else(|| target.clone());
+                        format!("npc_to_npc:{resolved}")
+                    };
+                    let _ = self
+                        .runtime
+                        .push_game_command(GameCommand::TransferCurrency {
+                            request_id: req_id,
+                            npc_id: actor_id.to_string(),
+                            npc_name: actor_id.to_string(),
+                            amount: *amount as i32,
+                            direction: dir_str.clone(),
+                        })
+                        .await;
+                    ActionStepResult::Ok {
+                        outcome: None,
+                        referred_npc: None,
+                        detail: format!("dispatched transfer_currency({amount}, {dir_str})"),
+                    }
+                }
+            }
+            ActionKind::BranchCondition { .. } => ActionStepResult::Ok {
+                outcome: None,
+                referred_npc: None,
+                detail: "branch_condition evaluated by runner".to_string(),
+            },
             ActionKind::WaitSeconds { seconds } => {
                 let capped = (*seconds).min(5);
                 tokio::time::sleep(std::time::Duration::from_millis((capped as u64) * 50)).await;
@@ -10202,6 +11882,7 @@ mod tests {
             can_hear_player: true,
             detection_level: 100,
             distance_to_player_meters: 2.5,
+                world_pos_meters: None,
             player_is_sneaking: false,
             player_weapon_drawn: true,
             player_in_combat: false,
@@ -10432,6 +12113,7 @@ mod tests {
             can_hear_player: true,
             detection_level: 50,
             distance_to_player_meters: 4.0,
+                world_pos_meters: None,
             player_is_sneaking: false,
             player_weapon_drawn: false,
             player_in_combat: false,
@@ -10764,6 +12446,7 @@ mod tests {
             can_hear_player: dist <= 18.0,
             detection_level: 50,
             distance_to_player_meters: dist,
+                world_pos_meters: None,
             player_is_sneaking: false,
             player_weapon_drawn: false,
             player_in_combat: false,
@@ -10909,6 +12592,7 @@ mod tests {
                 can_hear_player: dist <= 12.0,
                 detection_level: 80,
                 distance_to_player_meters: dist,
+                world_pos_meters: None,
                 player_is_sneaking: false,
                 player_weapon_drawn: false,
                 player_in_combat: false,
@@ -11041,6 +12725,7 @@ mod tests {
                     can_hear_player: false,
                     detection_level: det,
                     distance_to_player_meters: *dist,
+                world_pos_meters: None,
                     player_is_sneaking: sneaking,
                     player_weapon_drawn: weapon,
                     player_in_combat: false,
@@ -11273,6 +12958,7 @@ mod tests {
                         can_hear_player: false,
                         detection_level: 50,
                         distance_to_player_meters: 8.0,
+                world_pos_meters: None,
                         player_is_sneaking: false,
                         player_weapon_drawn: false,
                         player_in_combat: false,
@@ -11299,6 +12985,7 @@ mod tests {
                         can_hear_player: false,
                         detection_level: 50,
                         distance_to_player_meters: 5.0,
+                world_pos_meters: None,
                         player_is_sneaking: false,
                         player_weapon_drawn: false,
                         player_in_combat: false,
@@ -11480,6 +13167,7 @@ mod tests {
             can_hear_player: dist <= 12.0,
             detection_level: 50,
             distance_to_player_meters: dist,
+                world_pos_meters: None,
             player_is_sneaking: false,
             player_weapon_drawn: false,
             player_in_combat: false,
@@ -12268,6 +13956,7 @@ mod tests {
             location_id: "whiterun".into(),
             is_interior: false,
             distance_to_player_meters: 4.0,
+                world_pos_meters: None,
             can_see_player: true,
             can_hear_player: true,
             detection_level: 85,
@@ -13680,6 +15369,7 @@ mod tests {
                 can_hear_player: true,
                 detection_level: 80,
                 distance_to_player_meters: dist,
+                world_pos_meters: None,
                 player_is_sneaking: false,
                 player_weapon_drawn: false,
                 player_in_combat: false,
@@ -13860,6 +15550,7 @@ mod tests {
                     can_hear_player: true,
                     detection_level: 70,
                     distance_to_player_meters: 4.0,
+                world_pos_meters: None,
                     player_is_sneaking: false,
                     player_weapon_drawn: false,
                     player_in_combat: false,
@@ -14523,6 +16214,7 @@ mod tests {
             audio_path: Some("C:\\Temp\\skyrim_ai_tts\\faendal_01.wav".into()),
             duration_ms: 1400,
             spatial_3d: true,
+            listener_npc_id: None,
         };
         let ambient_json = serde_json::to_string(&ambient_cmd).unwrap();
         assert!(ambient_json.contains("\"type\":\"npc_speak_ambient\""));
@@ -14917,6 +16609,7 @@ mod tests {
             can_hear_player: true,
             detection_level: 80,
             distance_to_player_meters: dist,
+                world_pos_meters: None,
             player_is_sneaking: false,
             player_weapon_drawn: false,
             player_in_combat: false,
@@ -15885,6 +17578,296 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn m59_2_durable_sqlite_pipeline_checkpoint_and_restart_resume_e2e() {
+        use domain::ActionPipelineStorePort;
+        let wp = Arc::new(load_world_pack());
+        let kg = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone()),
+        );
+        let mcp = Arc::new(PortableWorldMcpAdapter::new(wp.supported_tools.clone()));
+        let orch = Arc::new(AgentOrchestrator::new(
+            wp.clone(),
+            kg.clone(),
+            Arc::new(domain::DailyHopPropagator),
+            Arc::new(MockLlmAdapter),
+            Arc::new(ProfileStubTtsAdapter),
+            mcp,
+        ));
+        let debug_cb: Arc<dyn domain::DebugCallbackPort> =
+            Arc::new(crate::EnvHttpDebugCallback::from_env());
+        let rt = SidecarRuntime::new(wp.clone(), kg.clone(), orch, debug_cb)
+            .with_pipeline_store(kg.clone());
+        let head = rt.ensure_head(0.0).await.unwrap();
+
+        // Seed live perception with a loose Wooden Bucket ground item in Dragonsreach
+        rt.orchestrator
+            .live_perception()
+            .upsert_observation(domain::NpcLiveAwareness {
+                npc_id: "0x0001A681".into(),
+                npc_name: "Gerda".into(),
+                base_form_id: Some("0x00013BC2".into()),
+                voice_type: None,
+                location_id: "whiterun".into(),
+                is_interior: true,
+                distance_to_player_meters: 3.0,
+                world_pos_meters: None,
+                can_see_player: true,
+                can_hear_player: true,
+                detection_level: 50,
+                player_weapon_drawn: false,
+                player_is_sneaking: false,
+                player_in_combat: false,
+                npc_in_combat: false,
+                npc_weapon_drawn: false,
+                npc_health_pct: 100.0,
+                npc_activity: None,
+                nearby_living_npcs: vec![],
+                nearby_dead_npcs: vec![],
+                seen_entities: vec![],
+                heard_signals: vec![],
+                nearby_items: vec![domain::NearbyGroundItem {
+                    ref_id: "0xFF009911".into(),
+                    name: "Wooden Bucket".into(),
+                    item_kind: "misc".into(),
+                    distance_meters: 4.2,
+                }],
+                updated_game_time: 10.0,
+                updated_wall_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64,
+            });
+
+        // 1. Full multi-step Gerda pipeline: ApproachActor -> ScanNearbyItems -> BranchCondition -> ApproachObject -> PickupItem
+        let plan = domain::parse_action_graph_plan(
+            "0x0001A681",
+            &serde_json::json!({
+                "goal": "Check hall for trash and clean up any bucket found",
+                "steps": [
+                    { "id": "walk_balgruuf", "kind": "approach_actor", "target": "Jarl Balgruuf the Greater", "on_ok": "scan_trash" },
+                    { "id": "scan_trash", "kind": "scan_nearby_items", "query": "bucket", "radius_m": 15.0, "on_ok": "check_found" },
+                    {
+                        "id": "check_found",
+                        "kind": "branch_condition",
+                        "expr": { "op": "var_exists", "key": "found_item_ref_id" },
+                        "on_true": "walk_bucket",
+                        "on_false": "all_clean"
+                    },
+                    { "id": "walk_bucket", "kind": "approach_object", "item_ref_id": "$found_item_ref_id", "item_name": "$found_item_name", "on_ok": "pick_bucket" },
+                    { "id": "pick_bucket", "kind": "pickup_item", "item_ref_id": "$found_item_ref_id", "item_name": "$found_item_name" },
+                    { "id": "all_clean", "kind": "speak_ambient", "line": "Hall is spotless." }
+                ]
+            }),
+            0,
+        )
+        .expect("valid Gerda plan");
+
+        let rec = rt
+            .execute_action_pipeline(plan.clone(), "whiterun")
+            .await
+            .expect("pipeline executes");
+        assert_eq!(rec.status, domain::ActionPlanStatus::Completed);
+        assert_eq!(rec.executed_nodes.len(), 5);
+        assert_eq!(
+            rec.bound_variables
+                .get("$found_item_ref_id")
+                .map(String::as_str),
+            Some("0xFF009911")
+        );
+
+        // Verify persisted in SQLite action_pipelines
+        let persisted = rt.list_persisted_action_pipelines(10);
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].status_kind, "completed");
+
+        // 2. Simulate a mid-pipeline crash/restart at `walk_bucket` with persisted blackboard
+        let mut mid_vars = std::collections::HashMap::new();
+        mid_vars.insert("$found_item_ref_id".into(), "0xFF009911".into());
+        mid_vars.insert("$found_item_name".into(), "Wooden Bucket".into());
+        let mut resumed_plan = plan.clone();
+        resumed_plan.plan_id = "plan_resume_test_01".into();
+        let mid_record = domain::ActionPlanExecutionRecord {
+            plan_id: resumed_plan.plan_id.clone(),
+            root_plan_id: resumed_plan.root_plan_id.clone(),
+            actor_id: resumed_plan.actor_id.clone(),
+            trigger_summary: resumed_plan.trigger_summary.clone(),
+            cascade_depth: 0,
+            next_responsible: resumed_plan.next_responsible.clone(),
+            metadata: resumed_plan.metadata.clone(),
+            status: domain::ActionPlanStatus::Running,
+            active_node_id: Some("walk_bucket".into()),
+            executed_nodes: vec![
+                domain::ExecutedNodeTrace {
+                    node_id: "walk_balgruuf".into(),
+                    action_kind: "approach_actor".into(),
+                    ok: true,
+                    outcome: None,
+                    detail: "pre-crash".into(),
+                },
+                domain::ExecutedNodeTrace {
+                    node_id: "scan_trash".into(),
+                    action_kind: "scan_nearby_items".into(),
+                    ok: true,
+                    outcome: None,
+                    detail: "pre-crash".into(),
+                },
+                domain::ExecutedNodeTrace {
+                    node_id: "check_found".into(),
+                    action_kind: "branch_condition".into(),
+                    ok: true,
+                    outcome: None,
+                    detail: "pre-crash".into(),
+                },
+            ],
+            bound_variables: mid_vars,
+            last_outcome: None,
+            started_at_ms: 1000,
+            finished_at_ms: None,
+        };
+        kg.save_action_pipeline(&resumed_plan, &mid_record, "whiterun", &head)
+            .expect("seed mid-crash pipeline");
+
+        let resumed_count = rt.resume_pending_pipelines().await;
+        assert_eq!(resumed_count, 1);
+
+        let after_resume = kg
+            .load_action_pipeline("plan_resume_test_01")
+            .unwrap()
+            .expect("resumed row");
+        assert_eq!(after_resume.status_kind, "completed");
+        // Must have executed ONLY the remaining 2 nodes (3 pre-crash + 2 resumed = 5 total; no repeats!)
+        assert_eq!(after_resume.record.executed_nodes.len(), 5);
+        assert_eq!(after_resume.record.executed_nodes[3].node_id, "walk_bucket");
+        assert_eq!(after_resume.record.executed_nodes[4].node_id, "pick_bucket");
+    }
+
+    #[tokio::test]
+    async fn m60_3_bidirectional_watch_callbacks_and_anti_pingpong() {
+        let rt = build_runtime();
+        let _ = rt
+            .process_game_event(GameEvent::SessionNewGame {
+                game_id: "skyrim".into(),
+                world_pack: "skyrim".into(),
+            })
+            .await
+            .unwrap();
+        rt.connected_clients.fetch_add(1, Ordering::SeqCst);
+        let mut cmd_rx = rt.subscribe_outbound_commands();
+
+        // 1. Live approach interrupted immediately by native SKSE WatchedActorCallback(PlayerActivated)
+        let plan = domain::parse_action_graph_plan(
+            "0x0001A677",
+            &serde_json::json!({
+                "goal": "Walk to player",
+                "steps": [
+                    { "kind": "approach_actor", "target": "player", "pace": "walk" }
+                ]
+            }),
+            0,
+        )
+        .expect("valid approach plan");
+        let plan_id = plan.plan_id.clone();
+
+        let rt_exec = rt.clone();
+        let exec_task = tokio::spawn(async move {
+            rt_exec.execute_action_pipeline(plan, "whiterun").await
+        });
+
+        // Wait until WatchActors(Approaching) + ApproachActor are dispatched
+        let mut saw_watch_acting = false;
+        let mut saw_watch_approaching = false;
+        let mut saw_approach = false;
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !(saw_watch_approaching && saw_approach) {
+                if let Ok(env) = cmd_rx.recv().await {
+                    match env.body {
+                        GameCommand::WatchActors { phase, .. } => {
+                            if phase == domain::WatchPhase::Acting {
+                                saw_watch_acting = true;
+                            } else if phase == domain::WatchPhase::Approaching {
+                                saw_watch_approaching = true;
+                            }
+                        }
+                        GameCommand::ApproachActor { .. } => saw_approach = true,
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await
+        .expect("WatchActors + ApproachActor dispatched");
+        assert!(saw_watch_acting, "must emit WatchActors(Acting)");
+        assert!(saw_watch_approaching, "must emit WatchActors(Approaching)");
+
+        // Push native SKSE WatchedActorCallback(PlayerActivated) -> must interrupt immediately!
+        rt.process_game_event(GameEvent::WatchedActorCallback {
+            plan_id: plan_id.clone(),
+            actor_id: "0x0001A677".into(),
+            event_kind: domain::WatchedActorEventKind::PlayerActivated,
+            detail: "Player activated watched NPC".into(),
+            distance_m: Some(1.6),
+            data: serde_json::json!({ "role": "primary" }),
+            game_time_hours: 12.0,
+        })
+        .await
+        .unwrap();
+
+        let rec = tokio::time::timeout(std::time::Duration::from_secs(3), exec_task)
+            .await
+            .expect("must interrupt promptly without timeout")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rec.status,
+            domain::ActionPlanStatus::Aborted {
+                reason: domain::InterruptReason::PlayerPreempted
+            }
+        );
+
+        // Verify WatchActors(Clear) was emitted on abort
+        let mut saw_clear = false;
+        while let Ok(env) = cmd_rx.try_recv() {
+            if let GameCommand::WatchActors {
+                phase: domain::WatchPhase::Clear,
+                ..
+            } = env.body
+            {
+                saw_clear = true;
+            }
+        }
+        assert!(saw_clear, "must emit WatchActors(Clear) when pipeline finishes/aborts");
+
+        // 2. Anti-ping-pong blocks A -> B -> A handoff cleanly
+        let mut bounce_plan = domain::parse_action_graph_plan(
+            "0x000C247E",
+            &serde_json::json!({
+                "goal": "Speak ambient and bounce back to guard",
+                "steps": [
+                    { "kind": "speak_ambient", "line": "All clean." }
+                ],
+                "next_responsible": { "entity_type": "npc", "entity_id": "0x00037057" }
+            }),
+            2,
+        )
+        .expect("valid bounce plan");
+        bounce_plan.prior_graph_history = vec![domain::PriorGraphSegment {
+            plan_id: "prev_guard_plan".into(),
+            actor_id: "0x00037057".into(),
+            actor_name: "Whiterun Guard".into(),
+            trigger_summary: "Tell Gerda".into(),
+            executed_steps: vec!["talk_to_npc(ok)".into()],
+            spoken_summary: None,
+        }];
+        let bounce_rec = rt
+            .execute_action_pipeline(bounce_plan, "whiterun")
+            .await
+            .unwrap();
+        assert_eq!(bounce_rec.status, domain::ActionPlanStatus::Completed);
+    }
+
+    #[tokio::test]
     async fn resolve_verification_target_finds_jarl_beyond_economy_circle_and_excludes_hrongar() {
         let wp = Arc::new(load_world_pack());
         // Regression: Hrongar must NOT be tagged as "jarl" in world_pack.json
@@ -15941,6 +17924,7 @@ mod tests {
                     location_id: "whiterun".into(),
                     is_interior: true,
                     distance_to_player_meters: dist,
+                world_pos_meters: None,
                     can_see_player: true,
                     can_hear_player: true,
                     detection_level: 50,

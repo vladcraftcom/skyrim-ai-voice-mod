@@ -36,7 +36,9 @@ public:
     /// strictly serialized 1-voice-at-a-time FIFO queue (M35-1 / journal#648).
     /// `priority = true` (1-on-1 player dialogue) drops stale queued ambient chatter so player
     /// dialogue plays immediately next without overlapping voices.
-    bool PlayWavForActor(RE::FormID actorFormId, const std::string& wavPath, bool spatial3d = true, bool priority = false, const std::string& subtitleText = {}, RE::FormID listenerFormId = 0);
+    /// When `requestId` is non-empty, emits a `CommandAck` (`command="audio_finished"`) to the
+    /// Rust sidecar once this WAV finishes playing (or is skipped/fails), replacing blind sleeps.
+    bool PlayWavForActor(RE::FormID actorFormId, const std::string& wavPath, bool spatial3d = true, bool priority = false, const std::string& subtitleText = {}, RE::FormID listenerFormId = 0, const std::string& requestId = {});
 
     /// Returns true if `actorFormId` is currently speaking or listening in an active voice playback.
     bool IsActorSpeaking(RE::FormID actorFormId) const;
@@ -67,6 +69,7 @@ private:
     struct PlaybackRequest {
         RE::FormID actorFormId = 0;
         RE::FormID listenerFormId = 0;
+        std::string requestId;
         std::string wavPath;
         std::string subtitleText;
         bool spatial3d = true;

@@ -30,10 +30,11 @@ pub struct OmniVoiceTtsAdapter {
 
 impl OmniVoiceTtsAdapter {
     pub fn new(base_url: impl Into<String>, output_dir: PathBuf) -> Self {
-        // No synthesis timeout (user request): wait patiently for queued GPU synthesis
-        // while keeping a short connect_timeout so offline server fails fast.
+        // Bounded per-request timeout (45s) so a stalled GPU/HTTP call can never deadlock
+        // an ActionGraph lookahead pipeline forever; falls back cleanly to CPU TTS if needed.
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(45))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let speech_speed = std::env::var("VOICE_SPEECH_SPEED")
@@ -171,6 +172,17 @@ impl TTSPort for OmniVoiceTtsAdapter {
             Ok(resp) => format!("OmniVoice HTTP {}", resp.status()),
             Err(e) => format!("OmniVoice server {url} unreachable: {e}"),
         };
+
+        self.debug_cb
+            .emit(
+                "tts:omnivoice_error",
+                json!({
+                    "voice_type": voice_type,
+                    "lang": short_lang,
+                    "reason": err_reason,
+                }),
+            )
+            .await;
 
         if let Some(fb) = &self.fallback {
             tracing::warn!(reason = %err_reason, "OmniVoice synthesis failed; falling back");

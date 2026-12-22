@@ -112,7 +112,29 @@ const RU_NORMALIZATION_RULES: &[(&str, &str)] = &[
     ("Сиродиил", "Сиродил"),
     ("Штормклоук", "Братья Бури"),
     ("Штормклоак", "Братья Бури"),
+    ("Драгонсреача", "Драконьего Предела"),
+    ("Драгонсреаче", "Драконьем Пределе"),
+    ("Драгонсреач", "Драконий Предел"),
+    ("Драгонсрайча", "Драконьего Предела"),
+    ("Драгонсрайче", "Драконьем Пределе"),
+    ("Драгонсрайч", "Драконий Предел"),
+    ("Драгонсрича", "Драконьего Предела"),
+    ("Драгонсриче", "Драконьем Пределе"),
+    ("Драгонсрич", "Драконий Предел"),
+    ("Драгосрича", "Драконьего Предела"),
+    ("Драгосриче", "Драконьем Пределе"),
+    ("Драгосрич", "Драконий Предел"),
+    ("Драгонрича", "Драконьего Предела"),
+    ("Драгонриче", "Драконьем Пределе"),
+    ("Драгонрич", "Драконий Предел"),
+    ("драгонсрич", "Драконий Предел"),
+    ("драгосрич", "Драконий Предел"),
+    ("драгонсреач", "Драконий Предел"),
+    ("Джарла", "Ярла"),
+    ("Джарлу", "Ярлу"),
+    ("Джарл", "Ярл"),
     // Raw English proper nouns leaked into Russian output
+    ("Dragonsreach", "Драконий Предел"),
     ("Whiterun", "Вайтран"),
     ("Riverwood", "Ривервуд"),
     ("Solitude", "Солитьюд"),
@@ -174,7 +196,7 @@ pub fn prompt_glossary_snippet(lang_code: &str) -> &'static str {
     let code = lang_code.trim().to_ascii_lowercase();
     if code.starts_with("ru") {
         "Canonical Russian Tamriel glossary (use EXACT spellings, never invent phonetic transliterations): \
-Whiterun=Вайтран, Riverwood=Ривервуд, Solitude=Солитьюд, Windhelm=Виндхельм, Riften=Рифтен, \
+Whiterun=Вайтран, Dragonsreach=Драконий Предел, Jarl=Ярл, Riverwood=Ривервуд, Solitude=Солитьюд, Windhelm=Виндхельм, Riften=Рифтен, \
 Markarth=Маркарт, Falkreath=Фолкрит, Morthal=Морфал, Dawnstar=Данстар, Winterhold=Винтерхолд, \
 Ivarstead=Айварстед, Rorikstead=Рорикстед, Dragon Bridge=Драконий Мост, High Hrothgar=Высокий Хротгар, \
 Helgen=Хелген, Skyrim=Скайрим, Tamriel=Тамриэль, Morrowind=Морровинд, Cyrodiil=Сиродил, \
@@ -252,8 +274,19 @@ mod tests {
     fn prompt_glossary_snippet_injects_for_ru_and_is_empty_for_en() {
         let ru = prompt_glossary_snippet("ru");
         assert!(ru.contains("Whiterun=Вайтран"));
+        assert!(ru.contains("Dragonsreach=Драконий Предел"));
+        assert!(ru.contains("Jarl=Ярл"));
         assert!(ru.contains("Dwemer=Двемеры"));
         assert!(ru.contains("High Hrothgar=Высокий Хротгар"));
         assert!(prompt_glossary_snippet("en").is_empty());
+
+        let dr = normalize_localized_text(
+            "По приказу Джарла убери мусор в зале Драгонсреача.",
+            "ru",
+        );
+        assert_eq!(
+            dr.text,
+            "По приказу Ярла убери мусор в зале Драконьего Предела."
+        );
     }
 }
