@@ -221,3 +221,92 @@ Any new game adapter (such as **S.T.A.L.K.E.R. 2 UE5**) ONLY needs to implement 
    - [companion-follower-spec.md](companion-follower-spec.md) — Universal Any-NPC Companion System
    - [consequence-engine-reuse.md](consequence-engine-reuse.md) — WorldSim & Consequence Engine (with Zone example)
    - [docker-voice-nodes.md](docker-voice-nodes.md) — OmniVoice / RVC / XTTS voice stack
+
+---
+
+## 7. Complete Software Node Topology (Voice, RVC, ASR & GenAI Nodes)
+
+Every AI/audio capability runs as an independent, swappable microservice node (either natively on Windows/Linux GPU or via `docker-compose.yml` `--profile gpu` / `--profile cpu` / `--profile train-gpu`). The Rust `sidecar` connects to whichever nodes are enabled in `.env` / Launcher config:
+
+### 7.1 GenAI / LLM Inference Nodes (`adapter-llm`)
+The sidecar uses **3 independent LLM routing lanes** (`npc_llm`, `live_llm`, `director_llm`) so you can mix cloud + local models freely:
+| Lane | Purpose | Typical Providers |
+|---|---|---|
+| `npc_llm` | Main NPC dialogue, tool calling (`plan_action`, `execute_action_pipeline`), PASM validation, banter. | OpenAI-compatible (`gpt-5.4-mini`, `gpt-4o-mini`, vLLM, OpenRouter) OR local **Ollama** (`http://127.0.0.1:11434`, no-timeout priority mode). |
+| `live_llm` | Ultra-low-latency direct voice turns / OpenAI Realtime Live API streaming (`M37`/`M39`). | OpenAI Realtime WS or fast `openai_compatible` endpoint. |
+| `director_llm` | Offline WorldSim, Consequence Engine, dynamic quest/responder generation (`M76` zero-hardcode principle), memory extraction (`Propose → Validate → Commit`). | Stronger reasoning model (`gpt-5.4-mini` / `gpt-5.4` / local Ollama). |
+
+### 7.2 Voice Generation (TTS) Nodes (`adapter-tts`)
+| Node / Engine | Default Port & Endpoints | How It Works | Best For |
+|---|---|---|---|
+| **OmniVoice (`k2-fsa/OmniVoice`)** (`tools/omnivoice_server/server.py`) | **`17427`** (or configured URL): `GET /health`, `POST /synthesize` (24kHz mono WAV/PCM, default `speed: 1.28`), `POST /v1/audio/speech` | Local CUDA/CPU zero-shot voice cloning using **pre-encoded `.pt` `VoiceClonePrompt` checkpoints** (`data/omnivoice_profiles/manifest.json`) for instant zero-overhead runtime cloning across 124+ voices. | **Recommended primary local TTS** — clones ANY game actor from a single clean 5–12s clip with zero per-voice GPU training! |
+| **XTTS-v2 (`Coqui`)** (`tools/xtts_server/server.py`, `docker-compose.yml`) | **`17425`**: `GET /health`, `POST /synthesize` | Local CUDA/CPU multilingual voice cloning from `data/voice_references/{ru,en}/<voicetype>.wav`. | Fallback local multilingual voice cloner. |
+| **Cloud OpenAI TTS / Realtime** | OpenAI API | Ultra-fast cloud TTS (`gpt-4o-mini-tts` / Realtime audio stream). | Lowest latency when paired with RVC v2 or when no local GPU is available. |
+| **Android Google TTS / Edge TTS** | On-device / cloud | Used by Android companion app (`mobile/android/`, screen-off foreground service keep-alive). | Mobile voice companion. |
+
+### 7.3 Voice-to-Voice Conversion Node — Optional / Disabled-by-Default RVC v2 (`tools/rvc_server/server.py`)
+- **Production Status (`journal#974`, M55 Final Ear-QA Decision):** **OFF by default (`RVC_ENABLED=0`)** when using standalone **`k2-fsa/OmniVoice`**. Blind ear-QA confirmed that standalone OmniVoice with pre-encoded `.pt` prompts (`~834ms`, `1.94 GB VRAM`) already matches the authentic actor timbre so closely that adding RVC v2 (`+2277ms`) gave virtually zero audible gain.
+- **When RVC v2 IS still useful (optional):** Only if you choose generic **Cloud OpenAI Realtime / Cloud TTS** as the base voice and want to convert its timbre into a specific game actor via `.pth` + FAISS `.index`.
+- **Port & Endpoints (`17426`):** `GET /health`, `POST /convert_pcm` (raw s16le mono), `POST /convert_wav`, `WS /ws/convert` (persistent binary streaming, `RVC_F0_METHOD=rmvpe`, LRU cache `RVC_MAX_CACHED_MODELS=8`, `index_rate=0.75`, automatic zero-stall passthrough when a model is missing).
+
+### 7.4 Speech-to-Text (ASR) & Input Nodes (`adapter-asr`)
+- **PC Push-to-Talk:** Hold `V` or DualSense Mic button (`plugin/src/DialogueListener.cpp` + `AudioDeviceManager.cpp`) → Whisper / OpenAI STT (`/v1/audio/transcriptions`) → `PlayerUtterance`.
+- **Private Remote-Link Channel:** Holding `V` while a `RemoteNpcLink` device (staff / Zone walkie-talkie) is equipped and drawn routes the transcript privately ONLY to that device's `artifact_id`.
+- **Android Companion App:** `mobile/android/` streams Google STT/Telegram voice directly to sidecar HTTP/WS.
+
+### 7.5 Core Infrastructure Nodes
+- **Sidecar WS Game Bridge:** `ws://127.0.0.1:17420/ws/game` (bidirectional `GameEvent` ↔ `GameCommand`).
+- **Sidecar Web Dashboard & Control API:** `http://127.0.0.1:17421` (`/api/dev/status`, `/api/life-loop/config`, `/api/artifacts`, `/api/sim/rumor-waves`, live KG map).
+- **SQLite Persistence:** Single-file ACID store for KG Commit DAG + FTS5 + `npc_acquaintances` + `action_pipelines` + `ai_artifacts` + immutable `audit_log`.
+
+### 7.6 One-Click Launcher Orchestration (`core/crates/launcher/`)
+`skyrim-ai-launcher` (`core/crates/launcher/src/process_manager.rs` + `config.rs`) manages the entire stack lifecycle in strict dependency order:
+1. **LLM Backend:** If `AdapterChoice::Ollama` (local), starts `ollama serve` (or reuses an external instance) and verifies model availability (`qwen2.5:7b` / `llama3.1:8b` / `gemma2:9b` / `qwen2.5:14b`). If `AdapterChoice::OpenAi`, validates API key & optional `LIVE_FAST_MODELS` (`gpt-realtime-mini (Streaming)` / `gpt-5.4-mini`).
+2. **Voice Engine (`VoiceEngineChoice`, default `LocalOmniVoice`):**
+   - `LocalOmniVoice` → spawns `tools/omnivoice_server/server.py` inside its venv and polls `GET /health` until `ready: true`.
+   - `LocalXttsCuda` → spawns `tools/xtts_server/server.py` (`:17425`) and polls `GET /health`.
+   - `CloudOpenAi` / `LocalLightweightCpu` → skips local GPU TTS daemon.
+3. **Optional RVC v2 (`rvc_enabled`, OFF by default for OmniVoice):** If enabled, spawns `tools/rvc_server/server.py` (`:17426`) and polls `GET /health`.
+4. **Sidecar (`sidecar.exe` / `sidecar`):** Spawned **last** once all selected backends are healthy, receiving `SKYRIM_AI_LANGUAGE`, `TTS_ENGINE`, `OMNIVOICE_URL`, `XTTS_SERVER_URL`, `RVC_ENABLED`, `RVC_SERVER_URL`, `KG_DB_PATH`, and LLM routing env vars.
+5. **Zero-Orphan Teardown:** On Windows, every child is attached to a kernel `KillOnCloseJob` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) and `Stop All` runs `taskkill /F /T /PID` before `child.kill()` so `uv`/Python venv grandchildren never linger.
+
+---
+
+## 8. Self-Training Missing Game Voices (Exact Algorithm — When Voices Aren't Online)
+
+### Why We Built Our Own Voice Training Pipeline
+Community RVC repositories (`voice-models.com`, HuggingFace) cover only a handful of famous characters — most game NPCs (and especially Russian/Ukrainian localized dubbing actors) **do not exist online**. Because the game already ships with clean studio voice lines inside its own archives (Skyrim `.bsa`/`.fuz`; S.T.A.L.K.E.R. 2 UE5 `.pak` / Wwise `.wem`), we built two repeatable pipelines to create authentic actor voices directly from the game's own audio files:
+
+---
+
+### Path A (Fastest — Zero-Shot, Recommended First): Pre-Encoded `OmniVoice` Profiles (`tools/omnivoice_server/build_profiles.py`)
+No GPU training required — works for 100+ actors in minutes:
+1. **Extract & Filter Clean Dialogue:** Unpack game voice archives per actor/VoiceType into `data/training_datasets/<lang>/<actor_id>/` (or `data/voice_references/<lang>/<actor_id>.wav`).
+   - **CRITICAL Clean-Dialogue Filter (Lesson from M48):** Strictly EXCLUDE combat shouts, pain/death grunts, whispering, heavy radio static/reverb, and clips `< 3.0s`. Pick calm conversational studio lines closest to **~8.5s** (bounded to `5.0–11.5s`).
+2. **Normalize to 24 kHz Mono PCM16:** Resample each reference clip to `24000 Hz`, mono, clipped to `[-1.0, 1.0]`, max `11.5s` (`prepare_24k_clip`).
+3. **Auto-Transcribe & Encode `.pt` Prompt:** Run `OmniVoice.create_voice_clone_prompt(ref_audio=wav_path)` (which runs CUDA Whisper ASR internally to align `ref_text` and extracts acoustic speaker embeddings) and save the reusable checkpoint to `data/omnivoice_profiles/<lang>/<actor_id>.pt`.
+4. **Register Manifest:** Write `data/omnivoice_profiles/manifest.json` (`version: "v1"`, `engine: "k2-fsa/OmniVoice"`, storing `wav_path`, `pt_path`, `ref_text`, `duration_s`). At runtime, `tools/omnivoice_server/server.py` loads `.pt` directly into RAM cache for instant zero-shot cloning at `speed: 1.28`.
+
+---
+
+### Path B (Full Fine-Tuning for Real-Time Cloud-TTS + RVC v2): Self-Contained RVC v2 Trainer (`tools/rvc_trainer/train_rvc.py` & `batch_train.py`)
+Use this when you want ultra-fast Cloud TTS / Realtime voice converted into an exact game actor's timbre via Streaming RVC v2 (`:17426`):
+
+1. **Dataset Extraction & Clean-Dialogue Filtering (M47–M48):**
+   - Extract all raw voice files for the target actor from game archives (for S.T.A.L.K.E.R. 2: unpack UE5 `.pak` Wwise `.wem` → decode via `vgmstream-cli` to `.wav`).
+   - **Mandatory Hygiene Filter:** Discard combat/pain/death/cough/breath/radio-garbled files and clips `< 2.5s`. Aim for **3–10 minutes** (`recommended_min_secs = 180.0s`, works down to `>= 60s` for rare NPCs) of clean conversational speech per actor in `data/training_datasets/<lang>/<actor_id>/*.wav`.
+2. **Stage 1 — 48 kHz Peak-Normalized Slicing (`train_rvc.py`):**
+   - Convert all clips to **48 kHz mono**, peak-normalize, and slice into uniform **3.0s–3.7s** training segments (`HOP_LENGTH_48K = 480`, `N_FFT_48K = 2048`, `SEGMENT_FRAMES = 32`).
+   - Generate paired **16 kHz** resampled copies for feature extraction.
+3. **Stage 2 — Pitch (F0) & Content Feature Extraction:**
+   - Extract pitch contours (`F0`) using **RMVPE** (`rmvpe.pt`, robust against noise and expressive speech).
+   - Extract **768-dim HuBERT** content features (`hubert_base.pt`), 2x upsampled to `100 Hz`.
+4. **Stage 3 — Adversarial Fine-Tuning from Pretrained v2 Base:**
+   - Initialize `SynthesizerTrnMs768NSFsid` (Generator) + `MultiPeriodDiscriminatorV2` (Discriminator) from official **`pretrained_v2/f0G48k.pth`** and **`f0D48k.pth`** (48 kHz RVC v2 architecture).
+   - Train with **FP16 AMP** (`--epochs 150`, `--batch-size 4`, CUDA RTX 4060 takes ~4–8 min per voice; or CPU via `docker compose --profile train-cpu`).
+   - Export a clean `rvc_python`-compatible inference `.pth` checkpoint.
+5. **Stage 4 — FAISS `.index` Construction & Monotonic Versioned Registration:**
+   - Build a **FAISS IVF-Flat `.index`** from the actor's 768-dim HuBERT features (dramatically improves accent/timbre similarity at `index_rate = 0.75`).
+   - Register the model monotonically (`v1`, `v2`, ... preserving full rollback history!) into `data/rvc_models/manifest.json` with `source_repo: "local-bsa-trained"`, `f0_up_key: 0`, `index_rate: 0.75`, and auto-regenerate `data/rvc_models/CATALOG.md`.
+   - Use `tools/rvc_trainer/batch_train.py --queue <name> --epochs 150 --fp16` for resumable overnight batch training across dozens of actors (automatically skips already-trained voices unless `--force`).
+
