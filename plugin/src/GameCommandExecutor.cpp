@@ -1546,6 +1546,27 @@ void GameCommandExecutor::ExecuteTransferCurrency(const std::string& json) {
             }
             const char* rawT = targetNpc->GetName();
             std::string targetLabel = (rawT && rawT[0] != '\0') ? rawT : targetId;
+            // M79-2 (journal#1163, INV-3): Enforce real NPC inventory gold balance (no infinite NPC money).
+            auto npcCounts = npc->GetInventoryCounts([gold](RE::TESBoundObject& obj) {
+                return obj.GetFormID() == gold->GetFormID();
+            });
+            int npcOwned = 0;
+            if (auto it = npcCounts.find(gold); it != npcCounts.end()) npcOwned = it->second;
+            if (npcOwned < amount) {
+                std::string msg = label + " has insufficient gold (" + std::to_string(npcOwned) +
+                                  " owned, " + std::to_string(amount) + " required)";
+                WriteExecLog("TransferCurrency npc_to_npc rejected (insufficient_funds): " + msg);
+                SidecarClient::GetSingleton()->SendCommandAck(
+                    reqId,
+                    "transfer_currency",
+                    false,
+                    msg,
+                    "{\"reason\":\"insufficient_funds\",\"direction\":\"npc_to_npc\",\"owned\":" +
+                    std::to_string(npcOwned) + ",\"required\":" + std::to_string(amount) +
+                    ",\"from\":\"" + EscapeJsonVal(label) + "\",\"to\":\"" + EscapeJsonVal(targetLabel) + "\"}"
+                );
+                return;
+            }
             npc->RemoveItem(gold, amount, RE::ITEM_REMOVE_REASON::kRemove, nullptr, targetNpc);
             std::string hud = label + " gave " + std::to_string(amount) + " Gold to " + targetLabel;
             RE::SendHUDMessage::ShowHUDMessage(hud.c_str());
