@@ -1,0 +1,44 @@
+services:
+  omnivoice-gpu:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BASE_IMAGE: pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime
+    profiles: ["gpu"]
+    ports:
+      - "${OMNIVOICE_PORT:-8789}:8789"
+    environment:
+      - OMNIVOICE_DEVICE=cuda:0
+      - OMNIVOICE_NUM_STEP=${OMNIVOICE_NUM_STEP:-16}
+    volumes:
+      - ../../data/omnivoice_profiles:/app/data/omnivoice_profiles
+      - ../../data/voice_references:/app/data/voice_references:ro
+      - omnivoice_hf_cache:/root/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  omnivoice-cpu:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BASE_IMAGE: python:3.11-slim
+    profiles: ["cpu"]
+    ports:
+      - "${OMNIVOICE_PORT:-8789}:8789"
+    environment:
+      - OMNIVOICE_DEVICE=cpu
+      - OMNIVOICE_NUM_STEP=${OMNIVOICE_NUM_STEP:-16}
+    volumes:
+      - ../../data/omnivoice_profiles:/app/data/omnivoice_profiles
+      - ../../data/voice_references:/app/data/voice_references:ro
+      - omnivoice_hf_cache:/root/.cache/huggingface
+
+volumes:
+  omnivoice_hf_cache:

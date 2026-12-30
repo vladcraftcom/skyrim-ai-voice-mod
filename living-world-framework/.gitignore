@@ -1,0 +1,27 @@
+# Secrets & local runtime state
+.env
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log
+
+# Rust build outputs
+02-ai-core/target/
+
+# C++ build outputs
+03-game-adapter-sdk/**/build/
+
+# Python virtualenvs & caches
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Large binary models & extracted datasets
+data/omnivoice_profiles/**/*.pt
+data/omnivoice_profiles/**/*.wav
+data/rvc_models/**/*.pth
+data/rvc_models/**/*.index
+data/training_datasets/
+data/voice_references/
+04-voice-nodes/**/assets/pretrained_v2/

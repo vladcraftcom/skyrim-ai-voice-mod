@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://living-world-framework.local/schemas/artifact_catalog.schema.json",
+  "title": "ArtifactCatalog",
+  "description": "Canonical catalog-driven AI Artifact templates and composable Trigger -> Effect behaviors (domain::artifacts).",
+  "type": "object",
+  "required": ["game_id", "templates"],
+  "properties": {
+    "game_id": { "type": "string" },
+    "templates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["template_id", "display_name", "category", "quality_tier", "allowed_crafting_roles", "engine_asset_ref"],
+        "properties": {
+          "template_id": { "type": "string" },
+          "display_name": { "type": "string" },
+          "category": { "type": "string" },
+          "quality_tier": { "type": "string", "enum": ["common", "fine", "rare", "masterwork", "unique"] },
+          "allowed_crafting_roles": { "type": "array", "items": { "type": "string" } },
+          "engine_asset_ref": { "type": "string", "description": "Game-specific visual/item prototype ID (FormID / Blueprint path / Item template)." },
+          "supports_remote_link": { "type": "boolean", "default": false },
+          "default_behavior": {
+            "type": "object",
+            "properties": {
+              "trigger": { "type": "string" },
+              "effect": { "type": "string" },
+              "parameters": { "type": "object" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

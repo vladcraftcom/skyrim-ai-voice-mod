@@ -1,0 +1,50 @@
+services:
+  # GPU profile (NVIDIA CUDA, e.g. RTX 4060):
+  #   docker compose --profile gpu up -d --build
+  xtts-gpu:
+    profiles: ["gpu"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        TORCH_INDEX_URL: https://download.pytorch.org/whl/cu124
+    ports:
+      - "17425:17425"
+    environment:
+      - COQUI_TOS_AGREED=1
+      - XTTS_HOST=0.0.0.0
+      - XTTS_PORT=17425
+    volumes:
+      - ../../data/voice_references:/app/voice_references:ro
+      - xtts-models:/root/.local/share/tts
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+
+  # CPU / Unified-Memory Linux profile (e.g. 48GB Linux host without NVIDIA GPU):
+  #   docker compose --profile cpu up -d --build
+  xtts-cpu:
+    profiles: ["cpu"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        TORCH_INDEX_URL: https://download.pytorch.org/whl/cpu
+    ports:
+      - "17425:17425"
+    environment:
+      - COQUI_TOS_AGREED=1
+      - XTTS_HOST=0.0.0.0
+      - XTTS_PORT=17425
+    volumes:
+      - ../../data/voice_references:/app/voice_references:ro
+      - xtts-models:/root/.local/share/tts
+    restart: unless-stopped
+
+volumes:
+  xtts-models:

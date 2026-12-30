@@ -1,0 +1,28 @@
+[package]
+name = "skyrim-ai-launcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "skyrim-ai-launcher"
+path = "src/main.rs"
+
+[dependencies]
+adapter-llm = { path = "../adapter-llm" }
+adapter-transport-ws = { path = "../adapter-transport-ws" }
+domain = { path = "../domain" }
+eframe = "0.31"
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }

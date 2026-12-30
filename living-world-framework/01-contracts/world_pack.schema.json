@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://living-world-framework.local/schemas/world_pack.schema.json",
+  "title": "WorldPack",
+  "description": "Game-agnostic world topology pack: settlements (with SettlementTier), road graph, factions, and named NPC roster.",
+  "type": "object",
+  "required": ["game_id", "world_name", "locations", "roads", "factions", "npcs"],
+  "properties": {
+    "game_id": { "type": "string", "description": "Unique game slug, e.g. 'stalker2', 'witcher3', 'skyrim_se'." },
+    "world_name": { "type": "string" },
+    "locations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "settlement_tier"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "region": { "type": "string" },
+          "settlement_tier": {
+            "type": "string",
+            "enum": ["remote_village", "town", "major_city", "stronghold"]
+          },
+          "population_hint": { "type": "integer", "minimum": 0 },
+          "map_coords": {
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 2,
+            "maxItems": 2
+          }
+        }
+      }
+    },
+    "roads": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["from", "to", "travel_hours"],
+        "properties": {
+          "from": { "type": "string" },
+          "to": { "type": "string" },
+          "travel_hours": { "type": "number", "minimum": 0.1 }
+        }
+      }
+    },
+    "factions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "name"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "is_governing": { "type": "boolean", "default": false },
+          "is_vendor": { "type": "boolean", "default": false }
+        }
+      }
+    },
+    "npcs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "home_location_id"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "home_location_id": { "type": "string" },
+          "faction_ids": { "type": "array", "items": { "type": "string" } },
+          "voice_type": { "type": "string" },
+          "role": { "type": "string" },
+          "crafting_role": { "type": "string" }
+        }
+      }
+    }
+  }
+}
