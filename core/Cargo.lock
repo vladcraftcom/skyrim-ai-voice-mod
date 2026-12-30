@@ -111,23 +111,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "adapter-asr"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "domain",
-]
-
-[[package]]
 name = "adapter-dashboard-web"
 version = "0.1.0"
+source = "git+https://github.com/codefather-labs/living-world-framework?branch=main#e03a5fc179227a239c401e54cb83f03a3d04f0a8"
 dependencies = [
- "adapter-kg-sqlite",
- "adapter-llm",
- "adapter-mcp-world",
  "adapter-transport-ws",
  "adapter-tts",
- "async-trait",
  "axum",
  "consequence-engine",
  "domain",
@@ -142,6 +131,7 @@ dependencies = [
 [[package]]
 name = "adapter-kg-sqlite"
 version = "0.1.0"
+source = "git+https://github.com/codefather-labs/living-world-framework?branch=main#e03a5fc179227a239c401e54cb83f03a3d04f0a8"
 dependencies = [
  "async-trait",
  "chrono",
@@ -149,7 +139,6 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "tokio",
  "tracing",
  "uuid",
 ]
@@ -157,6 +146,7 @@ dependencies = [
 [[package]]
 name = "adapter-llm"
 version = "0.1.0"
+source = "git+https://github.com/codefather-labs/living-world-framework?branch=main#e03a5fc179227a239c401e54cb83f03a3d04f0a8"
 dependencies = [
  "async-trait",
  "domain",
@@ -173,35 +163,18 @@ dependencies = [
 [[package]]
 name = "adapter-mcp-world"
 version = "0.1.0"
+source = "git+https://github.com/codefather-labs/living-world-framework?branch=main#e03a5fc179227a239c401e54cb83f03a3d04f0a8"
 dependencies = [
  "async-trait",
  "domain",
  "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "adapter-sim-headless"
-version = "0.1.0"
-dependencies = [
- "adapter-kg-sqlite",
- "adapter-llm",
- "adapter-mcp-world",
- "adapter-tts",
- "async-trait",
- "domain",
- "serde_json",
- "tokio",
- "uuid",
 ]
 
 [[package]]
 name = "adapter-transport-ws"
 version = "0.1.0"
+source = "git+https://github.com/codefather-labs/living-world-framework?branch=main#e03a5fc179227a239c401e54cb83f03a3d04f0a8"
 dependencies = [
- "adapter-kg-sqlite",
- "adapter-llm",
- "adapter-mcp-world",
  "adapter-tts",
  "async-trait",
  "axum",
@@ -213,7 +186,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "tokio-tungstenite 0.26.2",
  "tracing",
  "uuid",
  "world-sim",
@@ -222,6 +194,7 @@ dependencies = [
 [[package]]
 name = "adapter-tts"
 version = "0.1.0"
+source = "git+https://github.com/codefather-labs/living-world-framework?branch=main#e03a5fc179227a239c401e54cb83f03a3d04f0a8"
 dependencies = [
  "async-trait",
  "domain",
@@ -848,13 +821,12 @@ dependencies = [
 [[package]]
 name = "consequence-engine"
 version = "0.1.0"
+source = "git+https://github.com/codefather-labs/living-world-framework?branch=main#e03a5fc179227a239c401e54cb83f03a3d04f0a8"
 dependencies = [
  "async-trait",
- "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tokio",
  "uuid",
 ]
 
@@ -1018,13 +990,13 @@ dependencies = [
 [[package]]
 name = "domain"
 version = "0.1.0"
+source = "git+https://github.com/codefather-labs/living-world-framework?branch=main#e03a5fc179227a239c401e54cb83f03a3d04f0a8"
 dependencies = [
  "async-trait",
  "consequence-engine",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tokio",
  "tracing",
  "uuid",
 ]
@@ -2130,6 +2102,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
+name = "living-world-launcher"
+version = "0.1.0"
+source = "git+https://github.com/codefather-labs/living-world-framework?branch=main#e03a5fc179227a239c401e54cb83f03a3d04f0a8"
+dependencies = [
+ "adapter-llm",
+ "adapter-transport-ws",
+ "domain",
+ "eframe",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3176,7 +3164,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3379,6 +3367,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 [[package]]
 name = "sidecar"
 version = "0.1.0"
+source = "git+https://github.com/codefather-labs/living-world-framework?branch=main#e03a5fc179227a239c401e54cb83f03a3d04f0a8"
 dependencies = [
  "adapter-dashboard-web",
  "adapter-kg-sqlite",
@@ -3439,18 +3428,32 @@ dependencies = [
 ]
 
 [[package]]
-name = "skyrim-ai-launcher"
+name = "skyrim-launcher"
 version = "0.1.0"
 dependencies = [
- "adapter-llm",
- "adapter-transport-ws",
- "domain",
  "eframe",
+ "living-world-launcher",
+]
+
+[[package]]
+name = "skyrim-sidecar"
+version = "0.1.0"
+dependencies = [
+ "sidecar",
+ "tokio",
+]
+
+[[package]]
+name = "skyrim-tools"
+version = "0.1.0"
+dependencies = [
+ "domain",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
- "windows-sys 0.59.0",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -4821,12 +4824,11 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 [[package]]
 name = "world-sim"
 version = "0.1.0"
+source = "git+https://github.com/codefather-labs/living-world-framework?branch=main#e03a5fc179227a239c401e54cb83f03a3d04f0a8"
 dependencies = [
- "adapter-kg-sqlite",
  "domain",
  "serde",
  "serde_json",
- "tokio",
  "uuid",
 ]
 

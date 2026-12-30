@@ -1,0 +1,14 @@
+[package]
+name = "skyrim-launcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "skyrim-ai-launcher"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.31"
+living-world-launcher.workspace = true

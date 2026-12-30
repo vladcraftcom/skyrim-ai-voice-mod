@@ -1,19 +1,13 @@
 [workspace]
 resolver = "2"
+# Thin Skyrim SE Game Adapter workspace (Milestone 77, journal#1266):
+# All game-agnostic AI core crates (domain, world-sim, consequence-engine, adapter-*,
+# sidecar, living-world-launcher) are consumed directly from upstream
+# https://github.com/codefather-labs/living-world-framework.
 members = [
-    "crates/domain",
-    "crates/consequence-engine",
-    "crates/world-sim",
-    "crates/adapter-kg-sqlite",
-    "crates/adapter-llm",
-    "crates/adapter-asr",
-    "crates/adapter-tts",
-    "crates/adapter-mcp-world",
-    "crates/adapter-sim-headless",
-    "crates/adapter-transport-ws",
-    "crates/adapter-dashboard-web",
-    "crates/sidecar",
-    "crates/launcher",
+    "crates/skyrim-sidecar",
+    "crates/skyrim-launcher",
+    "crates/skyrim-tools",
     "crates/installer",
     "crates/mcp-skyrim-dev",
 ]
@@ -25,17 +19,15 @@ license = "MIT"
 authors = ["madwh"]
 
 [workspace.dependencies]
-async-trait = "0.1"
-axum = { version = "0.8", features = ["ws"] }
-chrono = { version = "0.4", features = ["serde"] }
-futures-util = "0.3"
+# Upstream Living World AI Framework (single source of truth)
+domain = { git = "https://github.com/codefather-labs/living-world-framework", branch = "main" }
+adapter-transport-ws = { git = "https://github.com/codefather-labs/living-world-framework", branch = "main" }
+sidecar = { git = "https://github.com/codefather-labs/living-world-framework", branch = "main" }
+living-world-launcher = { git = "https://github.com/codefather-labs/living-world-framework", branch = "main" }
+
 reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
-tokio-tungstenite = "0.26"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
