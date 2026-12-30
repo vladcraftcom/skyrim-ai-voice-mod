@@ -42,6 +42,9 @@
 
 ## 3. Existing Deep-Dive Documentation
 
+- [UNIVERSAL_GAME_INTEGRATION_BLUEPRINT.md](UNIVERSAL_GAME_INTEGRATION_BLUEPRINT.md) — **Universal Standalone Blueprint** for porting the entire AI & Voice Pipeline into ANY future game (Witcher 3, S.T.A.L.K.E.R. 2, Cyberpunk, etc.) or extracting into a standalone core repo.
+- [STALKER2_PORTING_MASTER_GUIDE.md](STALKER2_PORTING_MASTER_GUIDE.md) — S.T.A.L.K.E.R. 2 (UE5) Master Porting & Architecture Handoff Guide.
+- [VOICE_SELF_TRAINING_GUIDE.md](VOICE_SELF_TRAINING_GUIDE.md) — Game-Archive Voice Extraction, M48 Clean-Dialogue Filter, OmniVoice `.pt` Zero-Shot & RVC v2 Self-Training Playbook.
 - [architecture-spec.md](architecture-spec.md) — Hexagonal architecture overview & crate boundaries.
 - [knowledge-graph-integration-guide.md](knowledge-graph-integration-guide.md) — Epistemic KG, ACLs, DAG commits, and blast radius.
 - [consequence-engine-reuse.md](consequence-engine-reuse.md) — Portable WorldSim & Consequence Engine (includes S.T.A.L.K.E.R. 2 catalog example).
