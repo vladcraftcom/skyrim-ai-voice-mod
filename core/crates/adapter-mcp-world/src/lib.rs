@@ -193,6 +193,12 @@ impl PortableWorldMcpAdapter {
             domain::TOOL_PLAN_ACTION => {
                 return Some(domain::plan_action_tool_definition());
             }
+            domain::TOOL_INSPECT_ITEM_CATALOG => {
+                return Some(domain::inspect_item_catalog_tool_definition());
+            }
+            domain::TOOL_OPEN_NPC_INVENTORY => {
+                return Some(domain::open_npc_inventory_tool_definition());
+            }
             domain::TOOL_EXECUTE_ACTION_PIPELINE => {
                 return Some(domain::execute_action_pipeline_tool_definition());
             }
@@ -275,6 +281,33 @@ impl WorldActionMCPPort for PortableWorldMcpAdapter {
                 }
             }
         }
+        // M65-2: Role-gated progressive disclosure — only authorized crafters (court wizards,
+        // blacksmiths, alchemists, jarls/stewards) see `inspect_item_catalog`.
+        if domain::npc_crafting_role(&npc.id, &npc.name).is_some()
+            && !tools
+                .iter()
+                .any(|t| t.name == domain::TOOL_INSPECT_ITEM_CATALOG)
+        {
+            tools.push(domain::inspect_item_catalog_tool_definition());
+        }
+        // M70-1 (journal#1199): Universal read-only self-inventory inspection tool so any NPC
+        // can verify what they carry (including crafted artifacts awaiting late pickup).
+        if !tools
+            .iter()
+            .any(|t| t.name == domain::TOOL_INSPECT_MY_INVENTORY)
+        {
+            tools.push(domain::inspect_my_inventory_tool_definition());
+        }
+        // M71-2 (journal#1132, #1208): Epistemic per-NPC introduction memory tool.
+        if !tools
+            .iter()
+            .any(|t| t.name == domain::TOOL_RECORD_PROTAGONIST_INTRODUCTION)
+        {
+            tools.push(domain::record_protagonist_introduction_tool_definition());
+        }
+        // M69-1 (journal#1191): `open_npc_inventory` is strictly an Action Graph node inside
+        // `execute_action_pipeline` (never exposed as an out-of-band standalone dialogue tool)
+        // so inventory handover only fires sequentially after preceding graph nodes complete.
         tools
     }
 
@@ -305,6 +338,7 @@ impl WorldActionMCPPort for PortableWorldMcpAdapter {
                 | "request_currency"
                 | domain::TOOL_VERIFY_CLAIM_WITH_NPC
                 | domain::TOOL_EXECUTE_ACTION_PIPELINE
+                | domain::TOOL_OPEN_NPC_INVENTORY
                 | domain::TOOL_SCAN_NEARBY_ACTORS
                 | domain::TOOL_SCAN_NEARBY_ITEMS
                 | domain::TOOL_OFFER_DYNAMIC_QUEST
@@ -420,6 +454,9 @@ impl WorldActionMCPPort for PortableWorldMcpAdapter {
                     target_location_id: _scene.location_id.clone(),
                 })
             }
+            "open_npc_inventory" => Err(DomainError::ActionRejected(
+                "open_npc_inventory cannot be called out-of-band during dialogue; schedule it sequentially as a step inside execute_action_pipeline (e.g. approach_actor('player') -> open_npc_inventory)".into(),
+            )),
             "look_at" => {
                 let target_actor_id = call
                     .arguments

@@ -980,6 +980,83 @@ pub fn resolve_npc_persona(npc: &NpcProfile) -> ResolvedNpcPersona {
     }
 }
 
+/// Resolves an NPC's crafting authority role for the Catalog-Driven AI Artifact Framework (M65).
+/// Only authorized professions (court wizards, blacksmiths, alchemists, rulers/stewards) receive
+/// `inspect_item_catalog` and may execute `ActionKind::CraftCustomItem`.
+pub fn npc_crafting_role(npc_id: &str, npc_name: &str) -> Option<crate::artifacts::CraftingRole> {
+    use crate::artifacts::CraftingRole;
+    let id = npc_id.trim().to_ascii_lowercase();
+    let name = npc_name.trim().to_lowercase();
+
+    // Court wizards & master mages
+    if matches!(
+        id.as_str(),
+        "0x00013bbb" | "0x0001a682" | "0x0001a683" | "0x00019822"
+    ) || name.contains("farengar")
+        || name.contains("фаренгар")
+        || name.contains("sybille")
+        || name.contains("wuunferth")
+        || name.contains("calcelmo")
+        || name.contains("wylandriah")
+        || name.contains("tolfdir")
+        || name.contains("savos")
+        || name.contains("neloth")
+        || name.contains("court wizard")
+        || name.contains("придворный маг")
+    {
+        return Some(CraftingRole::CourtWizard);
+    }
+
+    // Blacksmiths
+    if name.contains("adrianne")
+        || name.contains("адрианн")
+        || name.contains("eorlund")
+        || name.contains("йорлунд")
+        || name.contains("alvor")
+        || name.contains("алвор")
+        || name.contains("balimund")
+        || name.contains("beirand")
+        || name.contains("oengul")
+        || name.contains("blacksmith")
+        || name.contains("кузнец")
+    {
+        return Some(CraftingRole::Blacksmith);
+    }
+
+    // Alchemists
+    if name.contains("arcadia")
+        || name.contains("аркади")
+        || name.contains("elgrim")
+        || name.contains("zaria")
+        || name.contains("alchemist")
+        || name.contains("алхимик")
+    {
+        return Some(CraftingRole::Alchemist);
+    }
+
+    // Jarls, rulers, stewards
+    if matches!(
+        id.as_str(),
+        "0x0001a677" | "0x00013bbf" | "0x0001a67c" | "0x0001a67b"
+    ) || name.contains("balgruuf")
+        || name.contains("балгруф")
+        || name.contains("proventus")
+        || name.contains("провентус")
+        || name.contains("ulfric")
+        || name.contains("ульфрик")
+        || name.contains("elisif")
+        || name.contains("элисиф")
+        || name.contains("jarl")
+        || name.contains("ярл")
+        || name.contains("steward")
+        || name.contains("управляющ")
+    {
+        return Some(CraftingRole::RulerSteward);
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

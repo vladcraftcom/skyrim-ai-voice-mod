@@ -12,6 +12,16 @@ pub enum InputMode {
     Interact,
 }
 
+/// A single inventory item reported by the game adapter for an NPC (M67-1, journal#1169, INV-3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NpcInventoryItem {
+    #[serde(default)]
+    pub form_id: String,
+    pub name: String,
+    #[serde(default = "default_spawn_count")]
+    pub count: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum GameEvent {
@@ -237,6 +247,45 @@ pub enum GameEvent {
         data: serde_json::Value,
         #[serde(default)]
         game_time_hours: f64,
+    },
+    /// M65-2/M65-3 (journal#1146): Player tapped/marked a target NPC with an attunable AI artifact
+    /// (e.g., Communication Staff under crosshair, zero damage/aggro).
+    ArtifactBoundTarget {
+        artifact_id: String,
+        target_actor_id: EntityId,
+        #[serde(default)]
+        target_actor_name: String,
+    },
+    /// M65-2/M65-3 (journal#1146): Player activated a tracked AI artifact via a native game trigger.
+    ArtifactActivated {
+        artifact_id: String,
+        actor_id: EntityId,
+        trigger: String,
+        #[serde(default)]
+        detail: String,
+    },
+    /// M67-1/M67-2 (journal#1169, INV-3): Game adapter reports an NPC's live inventory snapshot
+    /// (e.g. immediately after the player closes `GiftMenu` / `ContainerMenu` opened by `OpenNpcInventory`).
+    NpcInventoryUpdated {
+        npc_id: EntityId,
+        #[serde(default)]
+        npc_name: String,
+        #[serde(default)]
+        items: Vec<NpcInventoryItem>,
+    },
+    /// M68-1/M68-3 (journal#1179, #1180): Game adapter reports live active factions & directed
+    /// authority links (`BGSRelationship` + `TESFaction`) for nearby NPCs, automatically tracking
+    /// runtime mutations (e.g. Civil War regime changes).
+    AuthoritySnapshotsUpdated {
+        #[serde(default)]
+        snapshots: Vec<crate::authority::NpcAuthoritySnapshot>,
+    },
+    /// M70-1/M70-2 (journal#1197, #1199): Game adapter reports native UI menu open/close state
+    /// (`GiftMenu`, `ContainerMenu`, `BarterMenu`, `TweenMenu`, `InventoryMenu`, `MagicMenu`,
+    /// `MapMenu`, `StatsMenu`, `MessageBoxMenu`, `Main Menu`).
+    UiMenuStateChanged {
+        menu_name: String,
+        is_open: bool,
     },
 }
 
@@ -590,6 +639,15 @@ pub enum GameCommand {
         #[serde(default = "default_spawn_count")]
         count: u32,
     },
+    /// M67-1/M67-2 (journal#1169): Opens the NPC's native gift/container handover inventory menu
+    /// so the player can physically place items (e.g. crafting components) into the NPC's inventory.
+    OpenNpcInventory {
+        request_id: String,
+        npc_id: EntityId,
+        /// `"gift"` (default — Skyrim `ShowGiftMenu`) or `"container"` (`OpenInventory`).
+        #[serde(default = "default_inventory_open_mode")]
+        mode: String,
+    },
     /// M59-2/M59-3 (journal#1033, #1038, #1039): Transfer an item between `npc_id` and `target_actor_id`
     /// (`"player"` or another NPC RefID/BaseFormID). `direction` is `"give"` or `"take"`.
     TransferItem {
@@ -601,6 +659,10 @@ pub enum GameCommand {
         count: u32,
         #[serde(default = "default_item_transfer_direction")]
         direction: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artifact_id: Option<String>,
+        #[serde(default)]
+        play_handover_anim: bool,
     },
     /// Native SKSE AI Package Interception Lease (journal#1050):
     /// While `active = true`, Skyrim's vanilla `Actor::EvaluatePackage` / `AIProcess::ApplyNewPackage`
@@ -666,6 +728,18 @@ pub enum GameCommand {
         target_actor_id: Option<String>,
         #[serde(default = "default_player_anchor")]
         near_actor_id: String,
+        /// M65-3: When true, SKSE skips random combat enchantments (non-hostile artifacts like Communication Staff).
+        #[serde(default)]
+        no_random_enchantment: bool,
+        /// M65-3: Enables tap-to-mark target NPC under crosshair while equipped.
+        #[serde(default)]
+        supports_mark_target: bool,
+        /// M65-3: Enables hold-cast Push-to-Talk remote mic while equipped.
+        #[serde(default)]
+        supports_hold_mic: bool,
+        /// M65-3: Optional pre-bound target NPC ID for remote communication.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        linked_actor_id: Option<String>,
     },
     /// M17-2 (journal#343): Spawns a live multi-sided skirmish (Side A vs Side B) on navmesh with mutual StartCombat.
     SpawnSkirmish {
@@ -720,7 +794,7 @@ pub enum GameCommand {
         #[serde(default)]
         reason: String,
     },
-    /// M24-4 / M24-5 (#463): Toggles follow/herding AI on a quest target (with optional Activate-to-Follow).
+    /// M24-4 / M24-5 (#463) & M72 (#1215): Toggles follow/companion AI on any NPC (with optional Activate-to-Follow & combat-ally faction membership).
     SetFollowPlayer {
         request_id: String,
         actor_id: String,
@@ -731,6 +805,8 @@ pub enum GameCommand {
         destination_location_id: Option<String>,
         #[serde(default = "default_spatial_3d")]
         activate_to_follow: bool,
+        #[serde(default = "default_spatial_3d")]
+        combat_ally: bool,
     },
     /// M24-4 / M24-5 (#460): Binds an AI quest into one of the 16 native `SkyrimAIVoiceMod.esp` QUST slots.
     BindNativeQuestSlot {
@@ -836,6 +912,12 @@ pub enum GameCommand {
         #[serde(default)]
         yaw: f32,
     },
+    /// M70-1/M70-2 (journal#1197, #1199): Natively closes a game UI menu (e.g. `GiftMenu`,
+    /// `TweenMenu`, `InventoryMenu`, `MessageBoxMenu`, or `"all_overlays"`) via engine UI queue.
+    CloseMenu {
+        request_id: String,
+        menu_name: String,
+    },
 }
 
 fn default_out_of_sight_distance() -> f32 {
@@ -896,6 +978,10 @@ fn default_transfer_direction() -> String {
 
 fn default_item_transfer_direction() -> String {
     "give".to_string()
+}
+
+fn default_inventory_open_mode() -> String {
+    "gift".to_string()
 }
 
 fn default_ai_lease_ttl_seconds() -> u32 {
@@ -1013,6 +1099,8 @@ mod tests {
             item_name: "Sweetroll".into(),
             count: 2,
             direction: "give".into(),
+            artifact_id: None,
+            play_handover_anim: false,
         };
         let xfer_json = serde_json::to_string(&xfer_cmd).unwrap();
         assert!(xfer_json.contains("\"type\":\"transfer_item\""));

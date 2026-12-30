@@ -533,6 +533,13 @@ pub struct SidecarRuntime {
     behavior_pipelines: Mutex<Vec<domain::ActionPlanExecutionRecord>>,
     /// M59-2 (journal#1033, #1038): Optional durable SQLite Action Graph pipeline store (P-1 Port).
     pipeline_store: Option<Arc<dyn domain::ActionPipelineStorePort>>,
+    /// M65-2 (journal#1146, #1148): Optional durable SQLite AI Artifact store (P-1 Port).
+    artifact_store: Option<Arc<dyn domain::ArtifactStorePort>>,
+    /// M70-1 (journal#1197, #1199): Live set of currently open game UI menus reported via
+    /// `GameEvent::UiMenuStateChanged` (`GiftMenu`, `TweenMenu`, `InventoryMenu`, etc.).
+    open_ui_menus: Mutex<std::collections::BTreeSet<String>>,
+    /// M72-1 (journal#1215, #960): Active NPC companions currently following the player.
+    active_companions: Mutex<std::collections::BTreeSet<String>>,
     /// Detached background Action Graph dispatcher (prevents HTTP/WS cancellation & WS read deadlocks).
     action_pipeline_tx:
         Mutex<Option<tokio::sync::mpsc::UnboundedSender<(domain::ActionGraphPlan, String)>>>,
@@ -1017,8 +1024,27 @@ impl SidecarRuntime {
             voice_converter: Arc::new(domain::NoopVoiceConverter),
             behavior_pipelines: Mutex::new(Vec::new()),
             pipeline_store: None,
+            artifact_store: None,
+            open_ui_menus: Mutex::new(std::collections::BTreeSet::new()),
+            active_companions: Mutex::new(std::collections::BTreeSet::new()),
             action_pipeline_tx: Mutex::new(None),
         }
+    }
+
+    /// Returns the sorted list of currently open game UI menus (M70-1, journal#1197).
+    pub fn open_ui_menus(&self) -> Vec<String> {
+        self.open_ui_menus
+            .lock()
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Returns the sorted list of active companion NPC IDs currently following the player (M72-1, journal#1215).
+    pub fn active_companions(&self) -> Vec<String> {
+        self.active_companions
+            .lock()
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     pub fn with_pipeline_store(
@@ -1027,6 +1053,149 @@ impl SidecarRuntime {
     ) -> Self {
         self.pipeline_store = Some(store);
         self
+    }
+
+    pub fn with_artifact_store(
+        mut self,
+        store: Arc<dyn domain::ArtifactStorePort>,
+    ) -> Self {
+        self.artifact_store = Some(store);
+        self
+    }
+
+    /// Lists crafted AI artifacts from the durable SQLite registry (M65-2).
+    pub fn list_artifacts(&self, limit: usize) -> Vec<domain::ArtifactInstance> {
+        self.artifact_store
+            .as_ref()
+            .and_then(|s| s.list_artifacts(limit).ok())
+            .unwrap_or_default()
+    }
+
+    /// Loads a single crafted AI artifact by `artifact_id` (M65-2).
+    pub fn get_artifact(&self, artifact_id: &str) -> Option<domain::ArtifactInstance> {
+        self.artifact_store
+            .as_ref()
+            .and_then(|s| s.get_artifact(artifact_id).ok())
+            .flatten()
+    }
+
+    /// Adapter-only `SkyrimArtifactVisualMapper` (P-1: zero Skyrim FormIDs in `domain`).
+    /// Maps game-agnostic `ArtifactCatalog` `template_id`s to verified vanilla `Skyrim.esm` FormIDs.
+    pub fn skyrim_artifact_base_form_id(template_id: &str) -> &'static str {
+        match template_id.trim().to_ascii_lowercase().as_str() {
+            "staff_arcane_link" | "staff_wooden_simple" => "0x000BE121", // Staff of Magelight (non-hostile)
+            "staff_noble_runic" => "0x000BE123",                         // Staff of Mending (non-hostile)
+            "soul_gem_greater" => "0x0002E4F4",                          // SoulGemGreater
+            "soul_gem_petty" => "0x0002E4E2",                            // SoulGemPetty
+            "gem_sapphire_fine" => "0x00063B44",                         // GemSapphire
+            "ring_gold_enchanted" => "0x0001CF2B",                       // GoldRing
+            "amulet_arcane" => "0x000877F1",                             // GoldAmulet
+            "sword_iron_cheap" => "0x00012EB7",                          // IronSword
+            "sword_steel_fine" => "0x00013989",                          // SteelSword
+            "sword_ebony_legendary" => "0x000139B1",                     // EbonySword
+            "axe_steel_standard" => "0x00013983",                        // SteelWarAxe
+            "dagger_silver_fine" => "0x00013986",                        // SteelDagger
+            "scroll_arcane_seal" => "0x000A44AA",                        // Scroll
+            "book_bound_tome" => "0x0001B00B",                           // Book
+            "potion_elixir_fine" => "0x0003EAE3",                        // Potion
+            _ => "0x000BE121",
+        }
+    }
+
+    /// Routes a player utterance through a player-owned `RemoteNpcLink` AI artifact (e.g.
+    /// Communication Staff) directly to `artifact.linked_actor_id` regardless of physical distance,
+    /// injecting remote-link context and returning the target NPC's reply + TTS audio (M65-2).
+    pub async fn handle_remote_artifact_utterance(
+        &self,
+        artifact_id: &str,
+        text: &str,
+        mode: domain::InputMode,
+    ) -> DomainResult<serde_json::Value> {
+        let Some(artifact) = self.get_artifact(artifact_id) else {
+            return Err(domain::DomainError::EntityNotFound(format!(
+                "artifact_not_found:{artifact_id}"
+            )));
+        };
+        if !artifact.owner_actor_id.eq_ignore_ascii_case("player") {
+            return Err(domain::DomainError::ActionRejected(format!(
+                "artifact_not_owned_by_player:{artifact_id} (owner={})",
+                artifact.owner_actor_id
+            )));
+        }
+        if !artifact.has_remote_npc_link() {
+            return Err(domain::DomainError::ActionRejected(format!(
+                "artifact_has_no_remote_npc_link:{artifact_id}"
+            )));
+        }
+        let Some(target_npc_id) = artifact.linked_actor_id.clone() else {
+            return Err(domain::DomainError::ActionRejected(format!(
+                "artifact_not_attuned:{artifact_id} (aim at an NPC and tap cast first)"
+            )));
+        };
+
+        let remote_text = format!(
+            "[УДАЛЁННАЯ МАГИЧЕСКАЯ СВЯЗЬ через зачарованный предмет «{}» — собеседник говорит с тобой на расстоянии]: {}",
+            artifact.display_name,
+            text.trim()
+        );
+        let gt = self.current_game_time();
+        let ev = GameEvent::PlayerUtterance {
+            npc_id: target_npc_id.clone(),
+            text: remote_text,
+            mode,
+            scene: domain::SceneContext {
+                location_id: "remote_arcane_link".into(),
+                weather: Some("Clear".into()),
+                game_time_hours: gt,
+                player_activity: Some(format!("speaking via {}", artifact.display_name)),
+                npc_activity: None,
+                nearby_npcs: vec![],
+                nearby_items: vec![],
+            },
+        };
+        let cmds = self.process_game_event(ev).await?;
+        let mut reply_text = String::new();
+        let mut audio_path: Option<String> = None;
+        for cmd in cmds {
+            if let GameCommand::NpcSpeak {
+                ref text,
+                audio_path: ref ap,
+                ..
+            } = cmd
+            {
+                reply_text = text.clone();
+                if ap.is_some() {
+                    audio_path = ap.clone();
+                }
+            }
+            let _ = self.push_game_command(cmd).await;
+        }
+        if let Some(ref store) = self.artifact_store {
+            let _ = store.decrement_artifact_charges(artifact_id);
+        }
+        self.debug_cb
+            .emit(
+                "artifact:remote_call_routed",
+                serde_json::json!({
+                    "artifact_id": artifact.artifact_id,
+                    "display_name": artifact.display_name,
+                    "target_npc_id": target_npc_id,
+                    "transcript": text.trim(),
+                    "reply_len": reply_text.len(),
+                    "has_audio": audio_path.is_some(),
+                }),
+            )
+            .await;
+        Ok(serde_json::json!({
+            "ok": true,
+            "route": "artifact_remote_link",
+            "artifact_id": artifact.artifact_id,
+            "artifact_name": artifact.display_name,
+            "npc_id": target_npc_id,
+            "transcript": text.trim(),
+            "reply_text": reply_text,
+            "audio_path": audio_path,
+        }))
     }
 
     pub fn with_streaming_voice(mut self, adapter: Arc<dyn domain::StreamingVoicePort>) -> Self {
@@ -2107,13 +2276,28 @@ impl SidecarRuntime {
                         .and_then(|e| e.get_quest(&quest_id).map(|q| q.blueprint.location_id.clone()))
                         .unwrap_or_else(|| "whiterun".into());
                     if let Ok(head) = self.ensure_head(game_time_hours).await {
+                        let local_alias = self
+                            .orchestrator
+                            .acquaintance_store()
+                            .known_alias_for_location(&loc);
+                        let is_ru = self
+                            .orchestrator
+                            .language_tracker()
+                            .effective()
+                            .effective_code
+                            .eq_ignore_ascii_case("ru");
+                        let stamped_summary = domain::stamp_local_alias_in_summary(
+                            &format!("Completed AI Quest '{title}': {}", outcome.aftermath_summary),
+                            local_alias.as_deref(),
+                            is_ru,
+                        );
                         let ev = WorldEvent {
                             id: format!("ev_quest_complete_{quest_id}"),
                             event_kind: "ai_quest_completed".into(),
                             actor_id: "player".into(),
                             location_id: loc.clone(),
                             game_time: game_time_hours,
-                            summary: format!("Completed AI Quest '{title}': {}", outcome.aftermath_summary),
+                            summary: stamped_summary,
                             significance: 0.85,
                             perception_radius_meters: 60.0,
                             perception_channel: PerceptionChannel::Sight,
@@ -4451,6 +4635,22 @@ impl SidecarRuntime {
             metadata,
         };
 
+        let local_alias = self
+            .orchestrator
+            .acquaintance_store()
+            .known_alias_for_location(&origin_location);
+        let is_ru = self
+            .orchestrator
+            .language_tracker()
+            .effective()
+            .effective_code
+            .eq_ignore_ascii_case("ru");
+        let stamped_rumor_summary = domain::stamp_local_alias_in_summary(
+            &format!("{}: {}", req.topic, req.summary),
+            local_alias.as_deref(),
+            is_ru,
+        );
+
         let world_event = domain::WorldEvent {
             id: rumor_id.clone(),
             event_kind: if req.is_bait {
@@ -4461,7 +4661,7 @@ impl SidecarRuntime {
             actor_id: npc_id.to_string(),
             location_id: origin_location.clone(),
             game_time: gt,
-            summary: format!("{}: {}", req.topic, req.summary),
+            summary: stamped_rumor_summary,
             significance: if req.is_bait { 0.85 } else { 0.45 },
             perception_radius_meters: 18.0,
             perception_channel: domain::PerceptionChannel::Hearing,
@@ -6095,6 +6295,7 @@ impl SidecarRuntime {
                 last_approached_target: Mutex::new(None),
                 spawned_child_plans: Mutex::new(Vec::new()),
                 pre_rendered_dialogues: Mutex::new(std::collections::HashMap::new()),
+                live_metadata: Mutex::new(persisted.record.metadata.clone()),
             };
             self.debug_cb
                 .emit(
@@ -6144,10 +6345,11 @@ impl SidecarRuntime {
             runtime: self,
             location_id: location_id.to_string(),
             plan: plan.clone(),
-            commit_id,
+            commit_id: commit_id.clone(),
             last_approached_target: Mutex::new(None),
             spawned_child_plans: Mutex::new(Vec::new()),
             pre_rendered_dialogues: Mutex::new(std::collections::HashMap::new()),
+            live_metadata: Mutex::new(plan.metadata.clone()),
         };
         // Persist & broadcast an immediate `Running` checkpoint BEFORE node 1 starts so
         // Web & Android live SVG Action Graph views show every depth >= 0 segment in real time.
@@ -6213,7 +6415,16 @@ impl SidecarRuntime {
             })
             .await;
 
-        let record = run_result.map_err(|e| DomainError::ActionRejected(e.to_string()))?;
+        let mut record = run_result.map_err(|e| DomainError::ActionRejected(e.to_string()))?;
+        let final_live_meta = adapter
+            .live_metadata
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| plan.metadata.clone());
+        record.metadata = final_live_meta.clone();
+        if let Some(ref store) = self.pipeline_store {
+            let _ = store.save_action_pipeline(&plan, &record, location_id, &commit_id);
+        }
 
         self.upsert_live_behavior_pipeline(record.clone());
         tracing::info!(
@@ -6480,6 +6691,24 @@ impl SidecarRuntime {
                 };
                 let mut full_history = plan.prior_graph_history.clone();
                 full_history.push(prev_segment);
+                let from_auth_snap = self
+                    .orchestrator
+                    .live_perception()
+                    .get_authority_snapshot(&plan.actor_id);
+                let to_auth_snap = self
+                    .orchestrator
+                    .live_perception()
+                    .get_authority_snapshot(&next_npc_id);
+                let from_prof = self.kg.get_npc(&commit_id_now, &plan.actor_id).await.ok().flatten();
+                let to_prof = self.kg.get_npc(&commit_id_now, &next_npc_id).await.ok().flatten();
+                let incoming_auth = domain::resolve_social_authority(
+                    &plan.actor_id,
+                    &next_npc_id,
+                    from_auth_snap.as_ref(),
+                    to_auth_snap.as_ref(),
+                    from_prof.as_ref(),
+                    to_prof.as_ref(),
+                );
                 let handoff_result = self
                     .orchestrator
                     .plan_handoff_continuation(
@@ -6490,7 +6719,9 @@ impl SidecarRuntime {
                         next_depth,
                         &full_history,
                         &handoff_msg,
-                        &plan.metadata,
+                        &final_live_meta,
+                        handoff.expected_artifact.as_ref(),
+                        Some(&incoming_auth),
                     )
                     .await;
                 // Always clear the parent's HandoffReady watch before launching the child plan or exiting
@@ -9645,6 +9876,118 @@ impl SidecarRuntime {
                     .await;
                 Ok(Vec::new())
             }
+            GameEvent::ArtifactBoundTarget {
+                artifact_id,
+                target_actor_id,
+                target_actor_name,
+            } => {
+                let canonical_target = self.resolve_cached_canonical_id(&target_actor_id);
+                let bound = self
+                    .artifact_store
+                    .as_ref()
+                    .and_then(|s| s.bind_artifact_target(&artifact_id, &canonical_target).ok())
+                    .unwrap_or(false);
+                self.debug_cb
+                    .emit(
+                        "artifact:target_bound",
+                        serde_json::json!({
+                            "artifact_id": artifact_id,
+                            "target_actor_id": canonical_target,
+                            "target_actor_name": target_actor_name,
+                            "persisted": bound,
+                        }),
+                    )
+                    .await;
+                Ok(Vec::new())
+            }
+            GameEvent::ArtifactActivated {
+                artifact_id,
+                actor_id,
+                trigger,
+                detail,
+            } => {
+                self.debug_cb
+                    .emit(
+                        "artifact:activated",
+                        serde_json::json!({
+                            "artifact_id": artifact_id,
+                            "actor_id": actor_id,
+                            "trigger": trigger,
+                            "detail": detail,
+                        }),
+                    )
+                    .await;
+                Ok(Vec::new())
+            }
+            GameEvent::NpcInventoryUpdated {
+                npc_id,
+                npc_name,
+                items,
+            } => {
+                let canonical = self.resolve_cached_canonical_id(&npc_id);
+                self.orchestrator
+                    .live_perception()
+                    .update_npc_inventory(&canonical, items.clone());
+                if !canonical.eq_ignore_ascii_case(&npc_id) {
+                    self.orchestrator
+                        .live_perception()
+                        .update_npc_inventory(&npc_id, items.clone());
+                }
+                self.debug_cb
+                    .emit(
+                        "inventory:updated",
+                        serde_json::json!({
+                            "npc_id": canonical,
+                            "npc_name": npc_name,
+                            "items_count": items.len(),
+                            "items": items,
+                        }),
+                    )
+                    .await;
+                Ok(Vec::new())
+            }
+            GameEvent::AuthoritySnapshotsUpdated { mut snapshots } => {
+                for snap in &mut snapshots {
+                    let canonical = self.resolve_cached_canonical_id(&snap.npc_id);
+                    if !canonical.eq_ignore_ascii_case(&snap.npc_id) {
+                        snap.npc_id = canonical;
+                    }
+                    for link in &mut snap.authority_links {
+                        let resolved_target = self.resolve_cached_canonical_id(&link.target_actor_id);
+                        if !resolved_target.eq_ignore_ascii_case(&link.target_actor_id) {
+                            link.target_actor_id = resolved_target;
+                        }
+                    }
+                }
+                self.orchestrator
+                    .live_perception()
+                    .upsert_authority_snapshots(snapshots);
+                Ok(Vec::new())
+            }
+            GameEvent::UiMenuStateChanged { menu_name, is_open } => {
+                let clean = menu_name.trim().to_string();
+                let open_now = if let Ok(mut set) = self.open_ui_menus.lock() {
+                    if is_open {
+                        set.insert(clean.clone());
+                    } else {
+                        set.remove(&clean);
+                    }
+                    set.iter().cloned().collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                self.debug_cb
+                    .emit(
+                        "ui:menu_state_changed",
+                        serde_json::json!({
+                            "menu_name": clean,
+                            "is_open": is_open,
+                            "open_ui_menus": open_now,
+                        }),
+                    )
+                    .await;
+                Ok(Vec::new())
+            }
         }
     }
 }
@@ -9894,16 +10237,23 @@ struct SidecarActionExecutionAdapter<'a> {
             ),
         >,
     >,
+    /// Live graph-scoped `metadata` updated in-flight when `CraftCustomItem` / `TransferItem`
+    /// mutates `crafted_artifacts` (M66-2, journal#1157).
+    live_metadata: Mutex<serde_json::Value>,
 }
 
 #[async_trait::async_trait]
 impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
     async fn on_step_checkpoint(&self, record: &domain::ActionPlanExecutionRecord) {
-        self.runtime.upsert_live_behavior_pipeline(record.clone());
+        let mut enriched = record.clone();
+        if let Ok(meta_guard) = self.live_metadata.lock() {
+            enriched.metadata = meta_guard.clone();
+        }
+        self.runtime.upsert_live_behavior_pipeline(enriched.clone());
         if let Some(ref store) = self.runtime.pipeline_store {
             let _ = store.save_action_pipeline(
                 &self.plan,
-                record,
+                &enriched,
                 &self.location_id,
                 &self.commit_id,
             );
@@ -10197,7 +10547,23 @@ impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
                                 detail: format!("closed within speech range ({d:.1}m <= 5.0m) of {target_id}"),
                             }
                         }
-                        ApproachWaitOutcome::Failed(reason) => ActionStepResult::Failed { reason },
+                        ApproachWaitOutcome::Failed(reason) => {
+                            if reason.contains("target_unreachable") {
+                                self.runtime
+                                    .debug_cb
+                                    .emit(
+                                        "action_graph:target_unreachable",
+                                        serde_json::json!({
+                                            "plan_id": self.plan.plan_id,
+                                            "actor_id": actor_id,
+                                            "target_id": target_id,
+                                            "reason": reason,
+                                        }),
+                                    )
+                                    .await;
+                            }
+                            ActionStepResult::Failed { reason }
+                        }
                         ApproachWaitOutcome::Interrupted(r) => ActionStepResult::Interrupted(r),
                         ApproachWaitOutcome::Timeout => {
                             ActionStepResult::Interrupted(domain::InterruptReason::NavmeshTimeout)
@@ -11226,6 +11592,226 @@ impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
                     detail: format!("dispatched drop_item({item_name}, count={count})"),
                 }
             }
+            ActionKind::OpenNpcInventory { mode } => {
+                let req_id = format!("req_ag_inv_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                let clean_mode = if mode.eq_ignore_ascii_case("container") {
+                    "container".to_string()
+                } else {
+                    "gift".to_string()
+                };
+                self.runtime
+                    .debug_cb
+                    .emit(
+                        "inventory:open_requested",
+                        serde_json::json!({
+                            "request_id": req_id,
+                            "npc_id": actor_id,
+                            "mode": clean_mode,
+                        }),
+                    )
+                    .await;
+                let _ = self
+                    .runtime
+                    .push_game_command(GameCommand::OpenNpcInventory {
+                        request_id: req_id,
+                        npc_id: actor_id.to_string(),
+                        mode: clean_mode.clone(),
+                    })
+                    .await;
+                ActionStepResult::Ok {
+                    outcome: None,
+                    referred_npc: None,
+                    detail: format!("opened_npc_inventory:{actor_id}:{clean_mode}"),
+                }
+            }
+            ActionKind::CraftCustomItem {
+                template_id,
+                display_name,
+                lore_description,
+                triggers,
+                effects,
+                target_actor_id,
+            } => {
+                let catalog = domain::ArtifactCatalog::default_catalog();
+                let actor_name = self
+                    .runtime
+                    .orchestrator
+                    .live_perception()
+                    .list_fresh()
+                    .into_iter()
+                    .find(|o| o.npc_id.eq_ignore_ascii_case(actor_id))
+                    .map(|o| o.npc_name)
+                    .unwrap_or_else(|| actor_id.to_string());
+                let role = domain::npc_crafting_role(actor_id, &actor_name);
+                let spec = domain::CraftCustomItemSpec {
+                    template_id: template_id.clone(),
+                    display_name: display_name.clone(),
+                    lore_description: lore_description.clone(),
+                    triggers: triggers.clone(),
+                    effects: effects.clone(),
+                    target_actor_id: target_actor_id.clone(),
+                };
+                let tpl = match domain::validate_craft_custom_item_against_catalog(
+                    &catalog, role, &spec,
+                ) {
+                    Ok(t) => t,
+                    Err(reason) => {
+                        self.runtime
+                            .debug_cb
+                            .emit(
+                                "artifact:validation_rejected",
+                                serde_json::json!({
+                                    "actor_id": actor_id,
+                                    "template_id": template_id,
+                                    "reason": reason,
+                                }),
+                            )
+                            .await;
+                        return ActionStepResult::Failed { reason };
+                    }
+                };
+                let artifact_id = format!("art_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                let effective_triggers = if triggers.is_empty() {
+                    tpl.supported_triggers.clone()
+                } else {
+                    triggers.clone()
+                };
+                let linked_actor = effects
+                    .iter()
+                    .find_map(|e| match e {
+                        domain::ArtifactEffectKind::RemoteNpcLink {
+                            target_actor_id: t, ..
+                        } => t.clone(),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        target_actor_id
+                            .clone()
+                            .filter(|t| !t.eq_ignore_ascii_case("player"))
+                    });
+                let charges = effects.iter().find_map(|e| match e {
+                    domain::ArtifactEffectKind::RemoteNpcLink { charges: c, .. } => *c,
+                    _ => None,
+                });
+                let created_at_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                let instance = domain::ArtifactInstance {
+                    artifact_id: artifact_id.clone(),
+                    template_id: tpl.template_id.clone(),
+                    display_name: display_name.clone(),
+                    lore_description: lore_description.clone(),
+                    creator_actor_id: actor_id.to_string(),
+                    owner_actor_id: actor_id.to_string(),
+                    linked_actor_id: linked_actor.clone(),
+                    triggers: effective_triggers,
+                    effects: effects.clone(),
+                    non_hostile: tpl.non_hostile,
+                    charges_remaining: charges,
+                    created_at_ms,
+                };
+                if let Some(ref store) = self.runtime.artifact_store {
+                    let _ = store.save_artifact(&instance);
+                }
+                let base_form_id =
+                    SidecarRuntime::skyrim_artifact_base_form_id(&tpl.template_id).to_string();
+                let req_id = format!("req_ag_craft_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                let mut ack_rx = self.runtime.subscribe_acks();
+                let _ = self
+                    .runtime
+                    .push_game_command(GameCommand::SpawnCustomItem {
+                        request_id: req_id.clone(),
+                        item_id: artifact_id.clone(),
+                        base_form_id: base_form_id.clone(),
+                        custom_name: display_name.clone(),
+                        lore_description: lore_description.clone(),
+                        temper_health_mult: 1.0,
+                        value_bonus: 0,
+                        target_actor_id: Some(actor_id.to_string()),
+                        near_actor_id: actor_id.to_string(),
+                        no_random_enchantment: tpl.non_hostile,
+                        supports_mark_target: instance.supports_mark_target(),
+                        supports_hold_mic: instance.supports_hold_mic(),
+                        linked_actor_id: linked_actor.clone(),
+                    })
+                    .await;
+                if self.runtime.connected_ws_clients() > 0 {
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+                    loop {
+                        match tokio::time::timeout_at(deadline, ack_rx.recv()).await {
+                            Ok(Ok(ack))
+                                if ack.request_id == req_id
+                                    && ack.command == "spawn_custom_item" =>
+                            {
+                                if !ack.success {
+                                    return ActionStepResult::Failed {
+                                        reason: format!("craft_custom_item_failed:{}", ack.detail),
+                                    };
+                                }
+                                break;
+                            }
+                            Ok(Ok(_)) => continue,
+                            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                                continue
+                            }
+                            Ok(Err(_)) | Err(_) => {
+                                return ActionStepResult::Failed {
+                                    reason: format!("craft_custom_item_timeout:{display_name}"),
+                                };
+                            }
+                        }
+                    }
+                }
+                if let Ok(mut meta_guard) = self.live_metadata.lock() {
+                    domain::append_crafted_artifact_to_metadata(&mut meta_guard, &instance);
+                }
+                // M70-1 (journal#1199): Sync newly crafted artifact into live NPC inventory cache
+                // so `inspect_my_inventory` & `plan_action` immediately see it for late pickup!
+                self.runtime
+                    .orchestrator
+                    .live_perception()
+                    .upsert_owned_artifact_item(actor_id, &artifact_id, display_name);
+                self.runtime
+                    .debug_cb
+                    .emit(
+                        "action_graph:metadata_artifact_written_back",
+                        serde_json::json!({
+                            "plan_id": self.plan.plan_id,
+                            "root_plan_id": self.plan.root_plan_id,
+                            "artifact_id": artifact_id,
+                            "display_name": display_name,
+                            "template_id": tpl.template_id,
+                            "owner_actor_id": actor_id,
+                            "linked_actor_id": linked_actor,
+                        }),
+                    )
+                    .await;
+                self.runtime
+                    .debug_cb
+                    .emit(
+                        "artifact:created",
+                        serde_json::json!({
+                            "artifact_id": artifact_id,
+                            "template_id": tpl.template_id,
+                            "base_form_id": base_form_id,
+                            "display_name": display_name,
+                            "creator_actor_id": actor_id,
+                            "owner_actor_id": actor_id,
+                            "linked_actor_id": linked_actor,
+                            "non_hostile": tpl.non_hostile,
+                        }),
+                    )
+                    .await;
+                ActionStepResult::Ok {
+                    outcome: None,
+                    referred_npc: None,
+                    detail: format!(
+                        "crafted_artifact:{artifact_id} ({display_name}, template={})",
+                        tpl.template_id
+                    ),
+                }
+            }
             ActionKind::TransferItem {
                 target,
                 item_name,
@@ -11233,19 +11819,61 @@ impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
                 direction,
             } => {
                 let target_lower = target.trim().to_lowercase();
-                let resolved_target = if target_lower == "player" || target_lower == "игрок" {
+                let resolved_target = if target_lower == "player"
+                    || target_lower == "игрок"
+                    || target_lower == "путник"
+                    || target_lower == "traveler"
+                {
                     "player".to_string()
                 } else {
                     self.runtime
-                        .resolve_verification_target_npc(actor_id, target)
+                        .resolve_verification_target_npc(target, actor_id)
                         .await
                         .map(|(id, _)| id)
                         .unwrap_or_else(|| target.clone())
                 };
+                self.runtime
+                    .debug_cb
+                    .emit(
+                        "action_graph:transfer_target_resolved",
+                        serde_json::json!({
+                            "plan_id": self.plan.plan_id,
+                            "actor_id": actor_id,
+                            "raw_target": target,
+                            "resolved_target": resolved_target,
+                            "item_name": item_name,
+                            "direction": format!("{:?}", direction),
+                        }),
+                    )
+                    .await;
                 let dir_str = match direction {
                     domain::TransferDirection::Take | domain::TransferDirection::Request => "take",
                     domain::TransferDirection::Give => "give",
                 };
+                let from_owner = if dir_str == "take" {
+                    resolved_target.as_str()
+                } else {
+                    actor_id
+                };
+                let to_owner = if dir_str == "take" {
+                    actor_id
+                } else {
+                    resolved_target.as_str()
+                };
+                let matched_artifact_id: Option<String> = self
+                    .runtime
+                    .artifact_store
+                    .as_ref()
+                    .and_then(|s| s.list_artifacts_by_owner(from_owner).ok())
+                    .and_then(|list| {
+                        let q = item_name.trim().to_lowercase();
+                        list.into_iter()
+                            .find(|a| {
+                                a.display_name.trim().to_lowercase() == q
+                                    || a.artifact_id.eq_ignore_ascii_case(item_name.trim())
+                            })
+                            .map(|a| a.artifact_id)
+                    });
                 let req_id = format!("req_ag_xfer_{}", &Uuid::new_v4().simple().to_string()[..8]);
                 let mut ack_rx = self.runtime.subscribe_acks();
                 let _ = self
@@ -11257,6 +11885,8 @@ impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
                         item_name: item_name.clone(),
                         count: (*count).max(1),
                         direction: dir_str.to_string(),
+                        artifact_id: matched_artifact_id.clone(),
+                        play_handover_anim: true,
                     })
                     .await;
                 if self.runtime.connected_ws_clients() > 0 {
@@ -11267,6 +11897,46 @@ impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
                                 if ack.request_id == req_id && ack.command == "transfer_item" =>
                             {
                                 if ack.success {
+                                    if let (Some(store), Some(aid)) =
+                                        (&self.runtime.artifact_store, &matched_artifact_id)
+                                    {
+                                        let _ = store.update_artifact_owner(aid, to_owner);
+                                        if let Ok(mut meta_guard) = self.live_metadata.lock() {
+                                            domain::update_crafted_artifact_owner_in_metadata(
+                                                &mut meta_guard,
+                                                aid,
+                                                to_owner,
+                                            );
+                                        }
+                                        self.runtime
+                                            .orchestrator
+                                            .live_perception()
+                                            .remove_owned_artifact_item(
+                                                from_owner,
+                                                Some(aid),
+                                                item_name,
+                                            );
+                                        if !to_owner.eq_ignore_ascii_case("player") {
+                                            self.runtime
+                                                .orchestrator
+                                                .live_perception()
+                                                .upsert_owned_artifact_item(
+                                                    to_owner, aid, item_name,
+                                                );
+                                        }
+                                        self.runtime
+                                            .debug_cb
+                                            .emit(
+                                                "artifact:transferred",
+                                                serde_json::json!({
+                                                    "artifact_id": aid,
+                                                    "from_actor_id": from_owner,
+                                                    "to_actor_id": to_owner,
+                                                    "item_name": item_name,
+                                                }),
+                                            )
+                                            .await;
+                                    }
                                     self.runtime
                                         .debug_cb
                                         .emit(
@@ -11301,6 +11971,40 @@ impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
                             }
                         }
                     }
+                }
+                if let (Some(store), Some(aid)) =
+                    (&self.runtime.artifact_store, &matched_artifact_id)
+                {
+                    let _ = store.update_artifact_owner(aid, to_owner);
+                    if let Ok(mut meta_guard) = self.live_metadata.lock() {
+                        domain::update_crafted_artifact_owner_in_metadata(
+                            &mut meta_guard,
+                            aid,
+                            to_owner,
+                        );
+                    }
+                    self.runtime
+                        .orchestrator
+                        .live_perception()
+                        .remove_owned_artifact_item(from_owner, Some(aid), item_name);
+                    if !to_owner.eq_ignore_ascii_case("player") {
+                        self.runtime
+                            .orchestrator
+                            .live_perception()
+                            .upsert_owned_artifact_item(to_owner, aid, item_name);
+                    }
+                    self.runtime
+                        .debug_cb
+                        .emit(
+                            "artifact:transferred",
+                            serde_json::json!({
+                                "artifact_id": aid,
+                                "from_actor_id": from_owner,
+                                "to_actor_id": to_owner,
+                                "item_name": item_name,
+                            }),
+                        )
+                        .await;
                 }
                 ActionStepResult::Ok {
                     outcome: None,
@@ -11374,6 +12078,91 @@ impl domain::ActionExecutionPort for SidecarActionExecutionAdapter<'_> {
                     outcome: None,
                     referred_npc: None,
                     detail: format!("waited {seconds}s"),
+                }
+            }
+            ActionKind::RecruitCompanion { combat_ally } => {
+                let req_id = format!("req_ag_comp_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                let actor_name = self
+                    .runtime
+                    .world_pack
+                    .npcs
+                    .iter()
+                    .find(|n| n.id.eq_ignore_ascii_case(actor_id))
+                    .map(|n| n.name.clone())
+                    .unwrap_or_else(|| actor_id.to_string());
+                if let Ok(mut set) = self.runtime.active_companions.lock() {
+                    set.insert(actor_id.to_string());
+                }
+                self.runtime
+                    .debug_cb
+                    .emit(
+                        "companion:recruited",
+                        serde_json::json!({
+                            "request_id": req_id,
+                            "actor_id": actor_id,
+                            "actor_name": actor_name,
+                            "combat_ally": combat_ally,
+                        }),
+                    )
+                    .await;
+                let _ = self
+                    .runtime
+                    .push_game_command(GameCommand::SetFollowPlayer {
+                        request_id: req_id,
+                        actor_id: actor_id.to_string(),
+                        actor_name: actor_name.clone(),
+                        enable: true,
+                        destination_location_id: None,
+                        activate_to_follow: false,
+                        combat_ally: *combat_ally,
+                    })
+                    .await;
+                ActionStepResult::Ok {
+                    outcome: Some(domain::DialogueOutcomeTag::Confirmed),
+                    referred_npc: None,
+                    detail: format!("companion_recruited:{actor_id}:combat_ally={combat_ally}"),
+                }
+            }
+            ActionKind::DismissCompanion => {
+                let req_id = format!("req_ag_dism_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                let actor_name = self
+                    .runtime
+                    .world_pack
+                    .npcs
+                    .iter()
+                    .find(|n| n.id.eq_ignore_ascii_case(actor_id))
+                    .map(|n| n.name.clone())
+                    .unwrap_or_else(|| actor_id.to_string());
+                if let Ok(mut set) = self.runtime.active_companions.lock() {
+                    set.remove(actor_id);
+                }
+                self.runtime
+                    .debug_cb
+                    .emit(
+                        "companion:dismissed",
+                        serde_json::json!({
+                            "request_id": req_id,
+                            "actor_id": actor_id,
+                            "actor_name": actor_name,
+                        }),
+                    )
+                    .await;
+                let _ = self
+                    .runtime
+                    .push_game_command(GameCommand::SetFollowPlayer {
+                        request_id: req_id,
+                        actor_id: actor_id.to_string(),
+                        actor_name: actor_name.clone(),
+                        enable: false,
+                        destination_location_id: None,
+                        activate_to_follow: false,
+                        combat_ally: false,
+                    })
+                    .await;
+                ActionStepResult::Ok {
+                    outcome: Some(domain::DialogueOutcomeTag::Confirmed),
+                    referred_npc: None,
+                    detail: format!("companion_dismissed:{actor_id}"),
                 }
             }
         }
@@ -15259,6 +16048,7 @@ mod tests {
                 enable: true,
                 destination_location_id: Some("whiterun".into()),
                 activate_to_follow: true,
+                combat_ally: false,
             },
         ];
         for c in &cmds {
@@ -17865,6 +18655,761 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bounce_rec.status, domain::ActionPlanStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn m65_2_farengar_craft_transfer_bind_and_remote_call() {
+        let wp = Arc::new(load_world_pack());
+        let kg = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone()),
+        );
+        let mcp = Arc::new(PortableWorldMcpAdapter::new(wp.supported_tools.clone()));
+        let orchestrator = Arc::new(AgentOrchestrator::new(
+            wp.clone(),
+            kg.clone(),
+            Arc::new(domain::DailyHopPropagator),
+            Arc::new(MockLlmAdapter),
+            Arc::new(ProfileStubTtsAdapter),
+            mcp,
+        ));
+        let rt = Arc::new(
+            SidecarRuntime::new(
+                wp,
+                kg.clone(),
+                orchestrator,
+                Arc::new(domain::NoopDebugCallback),
+            )
+            .with_pipeline_store(kg.clone())
+            .with_artifact_store(kg.clone()),
+        );
+        let mut cmd_rx = rt.outbound_cmd_tx.subscribe();
+
+        // 1. Farengar executes CraftCustomItem -> TransferItem(player)
+        let plan = domain::ActionGraphPlan {
+            plan_id: "plan_m65_farengar".into(),
+            actor_id: "0x0001A682".into(),
+            trigger_summary: "Craft Communication Staff and hand it to player".into(),
+            entry_node_id: "craft".into(),
+            nodes: vec![
+                domain::ActionNode {
+                    id: "craft".into(),
+                    action: domain::ActionKind::CraftCustomItem {
+                        template_id: "staff_arcane_link".into(),
+                        display_name: "Посох Зова Балгруфа".into(),
+                        lore_description: "Создан Фаренгаром для связи с Ярлом.".into(),
+                        triggers: vec![
+                            domain::ArtifactTriggerKind::OnCastMarkTarget,
+                            domain::ArtifactTriggerKind::OnHoldCastMic,
+                        ],
+                        effects: vec![domain::ArtifactEffectKind::RemoteNpcLink {
+                            target_actor_id: None,
+                            audio_style: "ethereal".into(),
+                            charges: Some(10),
+                        }],
+                        target_actor_id: None,
+                    },
+                    on_ok: Some("give".into()),
+                    on_fail: None,
+                    outcome_branches: std::collections::HashMap::new(),
+                },
+                domain::ActionNode {
+                    id: "give".into(),
+                    action: domain::ActionKind::TransferItem {
+                        target: "player".into(),
+                        item_name: "Посох Зова Балгруфа".into(),
+                        count: 1,
+                        direction: domain::TransferDirection::Give,
+                    },
+                    on_ok: None,
+                    on_fail: None,
+                    outcome_branches: std::collections::HashMap::new(),
+                },
+            ],
+            chain_complete: true,
+            prior_graph_history: Vec::new(),
+            next_responsible: None,
+            cascade_depth: 0,
+            root_plan_id: Some("plan_m65_farengar".into()),
+            metadata: serde_json::Value::Null,
+            obligation_status: None,
+            obligation_reason: None,
+        };
+        let rec = rt
+            .execute_action_pipeline(plan, "whiterun")
+            .await
+            .expect("Farengar craft+transfer pipeline must succeed");
+        assert_eq!(rec.status, domain::ActionPlanStatus::Completed);
+
+        // Verify SpawnCustomItem (non-hostile, no_random_enchantment=true) + TransferItem (play_handover_anim=true)
+        let mut saw_spawn_staff = false;
+        let mut saw_transfer_anim = false;
+        while let Ok(env) = cmd_rx.try_recv() {
+            match env.body {
+                GameCommand::SpawnCustomItem {
+                    custom_name,
+                    no_random_enchantment,
+                    supports_mark_target,
+                    supports_hold_mic,
+                    target_actor_id,
+                    ..
+                } if custom_name == "Посох Зова Балгруфа" => {
+                    assert!(no_random_enchantment, "staff must skip random combat enchantments");
+                    assert!(supports_mark_target);
+                    assert!(supports_hold_mic);
+                    assert_eq!(target_actor_id.as_deref(), Some("0x0001A682"));
+                    saw_spawn_staff = true;
+                }
+                GameCommand::TransferItem {
+                    target_actor_id,
+                    item_name,
+                    play_handover_anim,
+                    artifact_id,
+                    ..
+                } if item_name == "Посох Зова Балгруфа" => {
+                    assert_eq!(target_actor_id, "player");
+                    assert!(play_handover_anim);
+                    assert!(artifact_id.is_some());
+                    saw_transfer_anim = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_spawn_staff, "must emit non-hostile SpawnCustomItem");
+        assert!(saw_transfer_anim, "must emit TransferItem with handover anim");
+
+        // 2. Artifact is now owned by player in SQLite AND written back into rec.metadata.crafted_artifacts (M66-2)!
+        let arts = rt.list_artifacts(10);
+        assert_eq!(arts.len(), 1);
+        let art_id = arts[0].artifact_id.clone();
+        assert_eq!(arts[0].owner_actor_id, "player");
+        assert!(arts[0].linked_actor_id.is_none());
+        assert_eq!(
+            rec.metadata["crafted_artifacts"][0]["artifact_id"],
+            art_id.as_str()
+        );
+        assert_eq!(
+            rec.metadata["crafted_artifacts"][0]["owner_actor_id"],
+            "player"
+        );
+
+        // 3. Player taps staff on Jarl Balgruuf -> ArtifactBoundTarget binds 0x0001A677
+        rt.process_game_event(GameEvent::ArtifactBoundTarget {
+            artifact_id: art_id.clone(),
+            target_actor_id: "0x0001A677".into(),
+            target_actor_name: "Jarl Balgruuf the Greater".into(),
+        })
+        .await
+        .expect("bind target");
+        let bound = rt.get_artifact(&art_id).expect("artifact exists");
+        assert_eq!(bound.linked_actor_id.as_deref(), Some("0x0001A677"));
+
+        // 4. Player holds cast button from afar -> remote voice call routed to Balgruuf
+        let res = rt
+            .handle_remote_artifact_utterance(
+                &art_id,
+                "Ярл Балгруф, слышишь меня через посох Фаренгара?",
+                domain::InputMode::Speech,
+            )
+            .await
+            .expect("remote call must route to Balgruuf");
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["route"], "artifact_remote_link");
+        assert_eq!(res["npc_id"], "0x0001A677");
+        assert!(!res["reply_text"].as_str().unwrap_or("").is_empty());
+        assert_eq!(
+            rt.get_artifact(&art_id).unwrap().charges_remaining,
+            Some(9)
+        );
+    }
+
+    #[tokio::test]
+    async fn m67_1_open_npc_inventory_and_live_inventory_sync() {
+        let wp = Arc::new(load_world_pack());
+        let kg = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone()),
+        );
+        let mcp = Arc::new(PortableWorldMcpAdapter::new(wp.supported_tools.clone()));
+        let orchestrator = Arc::new(AgentOrchestrator::new(
+            wp.clone(),
+            kg.clone(),
+            Arc::new(domain::DailyHopPropagator),
+            Arc::new(MockLlmAdapter),
+            Arc::new(ProfileStubTtsAdapter),
+            mcp,
+        ));
+        let rt = Arc::new(
+            SidecarRuntime::new(
+                wp,
+                kg.clone(),
+                orchestrator.clone(),
+                Arc::new(domain::NoopDebugCallback),
+            )
+            .with_pipeline_store(kg.clone())
+            .with_artifact_store(kg),
+        );
+        let mut cmd_rx = rt.outbound_cmd_tx.subscribe();
+
+        // 1. Execute OpenNpcInventory via ActionGraph
+        let plan = domain::parse_action_graph_plan(
+            "0x00013BBB",
+            &serde_json::json!({
+                "goal": "Open inventory to accept 3 crafting components",
+                "next_responsible": null,
+                "steps": [
+                    { "id": "s1", "kind": "open_npc_inventory", "mode": "gift" }
+                ]
+            }),
+            0,
+        )
+        .expect("open_npc_inventory parses");
+        let rec = rt
+            .execute_action_pipeline(plan, "whiterun")
+            .await
+            .expect("pipeline executes");
+        assert_eq!(rec.status, domain::ActionPlanStatus::Completed);
+
+        let mut saw_open = false;
+        while let Ok(env) = cmd_rx.try_recv() {
+            if let GameCommand::OpenNpcInventory { npc_id, mode, .. } = env.body {
+                assert_eq!(npc_id, "0x00013BBB");
+                assert_eq!(mode, "gift");
+                saw_open = true;
+            }
+        }
+        assert!(saw_open, "must emit GameCommand::OpenNpcInventory");
+
+        // 2. Game adapter sends NpcInventoryUpdated after player places 3 items in GiftMenu
+        rt.process_game_event(GameEvent::NpcInventoryUpdated {
+            npc_id: "0x00013BBB".into(),
+            npc_name: "Farengar Secret-Fire".into(),
+            items: vec![
+                domain::NpcInventoryItem {
+                    form_id: "0x00034CDD".into(),
+                    name: "Bone Meal".into(),
+                    count: 1,
+                },
+                domain::NpcInventoryItem {
+                    form_id: "0x00064B3F".into(),
+                    name: "Cabbage".into(),
+                    count: 1,
+                },
+                domain::NpcInventoryItem {
+                    form_id: "0x00063B44".into(),
+                    name: "Sapphire".into(),
+                    count: 1,
+                },
+            ],
+        })
+        .await
+        .expect("NpcInventoryUpdated processed");
+
+        let inv = orchestrator
+            .live_perception()
+            .get_npc_inventory("0x00013BBB");
+        assert_eq!(inv.len(), 3);
+        let summary = orchestrator
+            .live_perception()
+            .format_npc_inventory_summary("0x00013BBB")
+            .expect("formatted summary");
+        assert!(summary.contains("Bone Meal"));
+        assert!(summary.contains("Sapphire"));
+    }
+
+    #[tokio::test]
+    async fn m69_1_action_graph_only_open_inventory_and_transfer_target_resolution() {
+        use domain::WorldActionMCPPort;
+        let wp = Arc::new(load_world_pack());
+        let kg = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone()),
+        );
+        let head = kg.init_from_world_pack(&wp, 15.0).await.unwrap();
+        let mcp = Arc::new(PortableWorldMcpAdapter::new(wp.supported_tools.clone()));
+        let farengar = kg
+            .get_npc(&head, &"0x00013BBB".into())
+            .await
+            .unwrap()
+            .expect("Farengar in world_pack");
+
+        let dummy_scene = domain::SceneContext {
+            location_id: "whiterun".into(),
+            weather: None,
+            game_time_hours: 15.0,
+            nearby_npcs: vec![],
+            nearby_items: vec![],
+            npc_activity: None,
+            player_activity: None,
+        };
+        // 1. Standalone dialogue tools must NOT expose `open_npc_inventory` (M69-1)
+        let standalone_tools = mcp.eligible_tools(&farengar, &dummy_scene);
+        assert!(
+            !standalone_tools
+                .iter()
+                .any(|t| t.name == domain::TOOL_OPEN_NPC_INVENTORY),
+            "open_npc_inventory must NEVER be exposed as an out-of-band standalone dialogue tool"
+        );
+        let rejected = mcp
+            .validate_and_translate(
+                &farengar,
+                &dummy_scene,
+                &domain::ToolCall {
+                    id: "tc_bad_inv".into(),
+                    name: domain::TOOL_OPEN_NPC_INVENTORY.into(),
+                    arguments: serde_json::json!({ "mode": "gift" }),
+                },
+            )
+            .await;
+        assert!(
+            rejected.is_err(),
+            "out-of-band open_npc_inventory must be rejected outside execute_action_pipeline"
+        );
+
+        // 2. TransferItem in ActionGraph must resolve target NPC (Balgruuf 0x0001A677), NEVER self (Farengar)
+        let orchestrator = Arc::new(AgentOrchestrator::new(
+            wp.clone(),
+            kg.clone(),
+            Arc::new(domain::DailyHopPropagator),
+            Arc::new(MockLlmAdapter),
+            Arc::new(ProfileStubTtsAdapter),
+            mcp,
+        ));
+        let obs_list: Vec<domain::NpcLiveAwareness> = serde_json::from_value(serde_json::json!([
+            {
+                "npc_id": "0x0001A677",
+                "base_form_id": "0x00013BBD",
+                "npc_name": "Balgruuf the Greater",
+                "location_id": "whiterun",
+                "is_interior": true,
+                "can_see_player": true,
+                "can_hear_player": true,
+                "detection_level": 100,
+                "distance_to_player_meters": 2.0,
+                "player_is_sneaking": false,
+                "player_weapon_drawn": false,
+                "player_in_combat": false,
+                "npc_in_combat": false,
+                "npc_weapon_drawn": false,
+                "npc_health_pct": 1.0,
+                "updated_game_time": 15.0
+            },
+            {
+                "npc_id": "0x00013BBB",
+                "base_form_id": "0x00013BBB",
+                "npc_name": "Farengar Secret-Fire",
+                "location_id": "whiterun",
+                "is_interior": true,
+                "can_see_player": true,
+                "can_hear_player": true,
+                "detection_level": 100,
+                "distance_to_player_meters": 4.0,
+                "player_is_sneaking": false,
+                "player_weapon_drawn": false,
+                "player_in_combat": false,
+                "npc_in_combat": false,
+                "npc_weapon_drawn": false,
+                "npc_health_pct": 1.0,
+                "updated_game_time": 15.0
+            }
+        ]))
+        .expect("NpcLiveAwareness json");
+        orchestrator.live_perception().upsert_snapshot(obs_list);
+
+        let rt = Arc::new(
+            SidecarRuntime::new(
+                wp,
+                kg.clone(),
+                orchestrator,
+                Arc::new(domain::NoopDebugCallback),
+            )
+            .with_pipeline_store(kg.clone())
+            .with_artifact_store(kg),
+        );
+        let mut cmd_rx = rt.outbound_cmd_tx.subscribe();
+
+        let plan = domain::parse_action_graph_plan(
+            "0x00013BBB",
+            &serde_json::json!({
+                "goal": "Hand staff to Jarl Balgruuf",
+                "next_responsible": null,
+                "steps": [
+                    {
+                        "id": "s1",
+                        "kind": "transfer_item",
+                        "target": "0x0001A677",
+                        "item_name": "Arcane Link Staff",
+                        "count": 1,
+                        "direction": "give"
+                    }
+                ]
+            }),
+            0,
+        )
+        .expect("transfer_item plan parses");
+        let rec = rt
+            .execute_action_pipeline(plan, "whiterun")
+            .await
+            .expect("pipeline executes");
+        assert_eq!(rec.status, domain::ActionPlanStatus::Completed);
+
+        let mut saw_transfer = false;
+        while let Ok(env) = cmd_rx.try_recv() {
+            if let GameCommand::TransferItem {
+                npc_id,
+                target_actor_id,
+                item_name,
+                ..
+            } = env.body
+            {
+                assert_eq!(npc_id, "0x00013BBB");
+                assert_eq!(
+                    target_actor_id, "0x0001A677",
+                    "TransferItem must resolve target=0x0001A677 (Balgruuf), NEVER self 0x00013BBB"
+                );
+                assert_eq!(item_name, "Arcane Link Staff");
+                saw_transfer = true;
+            }
+        }
+        assert!(saw_transfer, "must emit GameCommand::TransferItem");
+    }
+
+    #[tokio::test]
+    async fn m70_1_inspect_my_inventory_and_late_pickup_awareness() {
+        use domain::WorldActionMCPPort;
+        let wp = Arc::new(load_world_pack());
+        let kg = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone()),
+        );
+        let head = kg.init_from_world_pack(&wp, 15.0).await.unwrap();
+        let mcp = Arc::new(PortableWorldMcpAdapter::new(wp.supported_tools.clone()));
+        let farengar = kg
+            .get_npc(&head, &"0x00013BBB".into())
+            .await
+            .unwrap()
+            .expect("Farengar in world_pack");
+        let dummy_scene = domain::SceneContext {
+            location_id: "whiterun".into(),
+            weather: None,
+            game_time_hours: 15.0,
+            nearby_npcs: vec![],
+            nearby_items: vec![],
+            npc_activity: None,
+            player_activity: None,
+        };
+        assert!(
+            mcp.eligible_tools(&farengar, &dummy_scene)
+                .iter()
+                .any(|t| t.name == domain::TOOL_INSPECT_MY_INVENTORY),
+            "inspect_my_inventory must be exposed as read-only MCP tool"
+        );
+
+        let orchestrator = Arc::new(AgentOrchestrator::new(
+            wp.clone(),
+            kg.clone(),
+            Arc::new(domain::DailyHopPropagator),
+            Arc::new(MockLlmAdapter),
+            Arc::new(ProfileStubTtsAdapter),
+            mcp,
+        ));
+        let rt = Arc::new(
+            SidecarRuntime::new(
+                wp,
+                kg.clone(),
+                orchestrator.clone(),
+                Arc::new(domain::NoopDebugCallback),
+            )
+            .with_pipeline_store(kg.clone())
+            .with_artifact_store(kg),
+        );
+
+        // 1. Craft custom staff -> immediately synced into Farengar's live inventory cache
+        let craft_plan = domain::parse_action_graph_plan(
+            "0x00013BBB",
+            &serde_json::json!({
+                "goal": "Craft communication staff",
+                "next_responsible": null,
+                "steps": [
+                    {
+                        "id": "s1",
+                        "kind": "craft_custom_item",
+                        "template_id": "staff_arcane_link",
+                        "display_name": "Посох связи",
+                        "lore_description": "Посох для связи с ярлом.",
+                        "triggers": ["on_cast_mark_target", "on_hold_cast_mic"],
+                        "effects": [{ "kind": "remote_npc_link", "target_actor_id": "0x0001A677" }]
+                    }
+                ]
+            }),
+            0,
+        )
+        .expect("craft plan parses");
+        let rec = rt
+            .execute_action_pipeline(craft_plan, "whiterun")
+            .await
+            .expect("craft executes");
+        assert_eq!(rec.status, domain::ActionPlanStatus::Completed);
+        let inv_after_craft = orchestrator
+            .live_perception()
+            .get_npc_inventory("0x00013BBB");
+        assert!(
+            inv_after_craft.iter().any(|i| i.name == "Посох связи"),
+            "crafted staff must appear in Farengar's inventory for late pickup"
+        );
+
+        // 2. Player returns later -> transfer_item to player removes it from Farengar's cache
+        let xfer_plan = domain::parse_action_graph_plan(
+            "0x00013BBB",
+            &serde_json::json!({
+                "goal": "Deliver ready staff to returning player",
+                "next_responsible": null,
+                "steps": [
+                    {
+                        "id": "s1",
+                        "kind": "transfer_item",
+                        "target": "player",
+                        "item_name": "Посох связи",
+                        "count": 1,
+                        "direction": "give"
+                    }
+                ]
+            }),
+            0,
+        )
+        .expect("xfer plan parses");
+        let rec2 = rt
+            .execute_action_pipeline(xfer_plan, "whiterun")
+            .await
+            .expect("xfer executes");
+        assert_eq!(rec2.status, domain::ActionPlanStatus::Completed);
+        let inv_after_xfer = orchestrator
+            .live_perception()
+            .get_npc_inventory("0x00013BBB");
+        assert!(
+            !inv_after_xfer.iter().any(|i| i.name == "Посох связи"),
+            "transferred staff must be removed from Farengar's inventory cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn m70_2_ui_menu_callbacks_and_close_menu() {
+        let wp = Arc::new(load_world_pack());
+        let kg = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone()),
+        );
+        let mcp = Arc::new(PortableWorldMcpAdapter::new(wp.supported_tools.clone()));
+        let orchestrator = Arc::new(AgentOrchestrator::new(
+            wp.clone(),
+            kg.clone(),
+            Arc::new(domain::DailyHopPropagator),
+            Arc::new(MockLlmAdapter),
+            Arc::new(ProfileStubTtsAdapter),
+            mcp,
+        ));
+        let rt = Arc::new(SidecarRuntime::new(
+            wp,
+            kg,
+            orchestrator,
+            Arc::new(domain::NoopDebugCallback),
+        ));
+        assert!(rt.open_ui_menus().is_empty());
+
+        rt.process_game_event(GameEvent::UiMenuStateChanged {
+            menu_name: "TweenMenu".into(),
+            is_open: true,
+        })
+        .await
+        .unwrap();
+        rt.process_game_event(GameEvent::UiMenuStateChanged {
+            menu_name: "GiftMenu".into(),
+            is_open: true,
+        })
+        .await
+        .unwrap();
+        assert_eq!(rt.open_ui_menus(), vec!["GiftMenu", "TweenMenu"]);
+
+        rt.process_game_event(GameEvent::UiMenuStateChanged {
+            menu_name: "GiftMenu".into(),
+            is_open: false,
+        })
+        .await
+        .unwrap();
+        assert_eq!(rt.open_ui_menus(), vec!["TweenMenu"]);
+    }
+
+    #[tokio::test]
+    async fn m70_3_reachability_rules_interior_vs_exterior_30m() {
+        let lp = domain::LivePerceptionStore::default();
+        // Absent from live perception -> unreachable (different cell / unloaded)
+        let (r0, _, reason0) = lp.is_player_physically_reachable("0x00013BBB");
+        assert!(!r0);
+        assert_eq!(reason0, "different_cell_or_unloaded");
+
+        // Interior cell -> reachable regardless of hall distance
+        let obs_int: Vec<domain::NpcLiveAwareness> = serde_json::from_value(serde_json::json!([
+            {
+                "npc_id": "0x00013BBB",
+                "npc_name": "Farengar Secret-Fire",
+                "location_id": "whiterun",
+                "is_interior": true,
+                "can_see_player": false,
+                "can_hear_player": false,
+                "detection_level": 0,
+                "distance_to_player_meters": 42.0,
+                "player_is_sneaking": false,
+                "player_weapon_drawn": false,
+                "player_in_combat": false,
+                "npc_in_combat": false,
+                "npc_weapon_drawn": false,
+                "npc_health_pct": 1.0,
+                "updated_game_time": 15.0
+            }
+        ]))
+        .unwrap();
+        lp.upsert_snapshot(obs_int);
+        let (r1, _, reason1) = lp.is_player_physically_reachable("0x00013BBB");
+        assert!(r1);
+        assert_eq!(reason1, "same_interior_cell");
+
+        // Exterior > 30m -> unreachable; <= 30m -> reachable
+        let obs_ext: Vec<domain::NpcLiveAwareness> = serde_json::from_value(serde_json::json!([
+            {
+                "npc_id": "0x00013BB9",
+                "npc_name": "Adrianne Avenicci",
+                "location_id": "whiterun",
+                "is_interior": false,
+                "can_see_player": false,
+                "can_hear_player": false,
+                "detection_level": 0,
+                "distance_to_player_meters": 38.0,
+                "player_is_sneaking": false,
+                "player_weapon_drawn": false,
+                "player_in_combat": false,
+                "npc_in_combat": false,
+                "npc_weapon_drawn": false,
+                "npc_health_pct": 1.0,
+                "updated_game_time": 15.0
+            }
+        ]))
+        .unwrap();
+        lp.upsert_snapshot(obs_ext);
+        let (r2, _, reason2) = lp.is_player_physically_reachable("0x00013BB9");
+        assert!(!r2);
+        assert_eq!(reason2, "exterior_out_of_range_30m");
+    }
+
+    #[tokio::test]
+    async fn m72_1_recruit_and_dismiss_any_npc_companion() {
+        let wp = Arc::new(load_world_pack());
+        let kg = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(wp.clone()),
+        );
+        let mcp = Arc::new(PortableWorldMcpAdapter::new(wp.supported_tools.clone()));
+        let orchestrator = Arc::new(AgentOrchestrator::new(
+            wp.clone(),
+            kg.clone(),
+            Arc::new(domain::DailyHopPropagator),
+            Arc::new(MockLlmAdapter),
+            Arc::new(ProfileStubTtsAdapter),
+            mcp,
+        ));
+        let rt = Arc::new(
+            SidecarRuntime::new(
+                wp,
+                kg.clone(),
+                orchestrator.clone(),
+                Arc::new(EnvHttpDebugCallback::from_env()),
+            )
+            .with_pipeline_store(kg.clone())
+            .with_artifact_store(kg),
+        );
+        let mut cmd_rx = rt.outbound_cmd_tx.subscribe();
+        assert!(rt.active_companions().is_empty());
+
+        // 1. Recruit Farengar (non-vanilla follower) as a combat ally via ActionGraph
+        let recruit_plan = domain::parse_action_graph_plan(
+            "0x00013BBB",
+            &serde_json::json!({
+                "goal": "Join the traveler as an arcane companion",
+                "next_responsible": null,
+                "steps": [
+                    { "id": "s1", "kind": "recruit_companion", "combat_ally": true }
+                ]
+            }),
+            0,
+        )
+        .expect("recruit_companion parses");
+        let rec = rt
+            .execute_action_pipeline(recruit_plan, "whiterun")
+            .await
+            .expect("recruit pipeline executes");
+        assert_eq!(rec.status, domain::ActionPlanStatus::Completed);
+        assert_eq!(rt.active_companions(), vec!["0x00013BBB".to_string()]);
+
+        let mut saw_recruit = false;
+        while let Ok(env) = cmd_rx.try_recv() {
+            if let GameCommand::SetFollowPlayer {
+                actor_id,
+                enable,
+                combat_ally,
+                activate_to_follow,
+                ..
+            } = env.body
+            {
+                assert_eq!(actor_id, "0x00013BBB");
+                assert!(enable);
+                assert!(combat_ally);
+                assert!(!activate_to_follow);
+                saw_recruit = true;
+            }
+        }
+        assert!(saw_recruit, "must dispatch SetFollowPlayer(enable=true, combat_ally=true)");
+
+        // 2. Dismiss Farengar cleanly back to his home schedule
+        let dismiss_plan = domain::parse_action_graph_plan(
+            "0x00013BBB",
+            &serde_json::json!({
+                "goal": "Part ways and return to Dragonsreach",
+                "next_responsible": null,
+                "steps": [
+                    { "id": "s1", "kind": "dismiss_companion" }
+                ]
+            }),
+            0,
+        )
+        .expect("dismiss_companion parses");
+        let rec2 = rt
+            .execute_action_pipeline(dismiss_plan, "whiterun")
+            .await
+            .expect("dismiss pipeline executes");
+        assert_eq!(rec2.status, domain::ActionPlanStatus::Completed);
+        assert!(rt.active_companions().is_empty());
+
+        let mut saw_dismiss = false;
+        while let Ok(env) = cmd_rx.try_recv() {
+            if let GameCommand::SetFollowPlayer {
+                actor_id,
+                enable,
+                combat_ally,
+                ..
+            } = env.body
+            {
+                assert_eq!(actor_id, "0x00013BBB");
+                assert!(!enable);
+                assert!(!combat_ally);
+                saw_dismiss = true;
+            }
+        }
+        assert!(saw_dismiss, "must dispatch SetFollowPlayer(enable=false)");
     }
 
     #[tokio::test]

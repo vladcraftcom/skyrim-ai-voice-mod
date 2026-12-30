@@ -213,6 +213,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
     };
     let pipeline_store: Arc<dyn domain::ActionPipelineStorePort> = sqlite_kg.clone();
+    let artifact_store: Arc<dyn domain::ArtifactStorePort> = sqlite_kg.clone();
+    let acquaintance_store_port: Arc<dyn domain::AcquaintanceStorePort> = sqlite_kg.clone();
     let raw_kg: Arc<dyn KnowledgeGraphPort> = sqlite_kg;
     let audited_kg: Arc<dyn KnowledgeGraphPort> = Arc::new(AuditingKgWrapper::new(
         raw_kg,
@@ -431,6 +433,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         orch_builder = orch_builder.with_live_llm(live_llm);
     }
     let orchestrator = Arc::new(orch_builder);
+    orchestrator.set_acquaintance_persistence(acquaintance_store_port);
 
     let mut runtime_builder = SidecarRuntime::new_with_audit_and_director_llm(
         world_pack,
@@ -441,6 +444,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         director_llm_opt,
     )
     .with_pipeline_store(pipeline_store)
+    .with_artifact_store(artifact_store)
     .with_tts_bridge(tts_bridge)
     .with_kg_activity_bus(kg_activity_bus)
     .with_rumor_propagation_mode(rumor_mode);

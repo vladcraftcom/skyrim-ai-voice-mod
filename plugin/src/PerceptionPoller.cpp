@@ -320,6 +320,49 @@ void PerceptionPoller::PollOnMainThread() {
     std::ostringstream arr;
     arr << std::fixed << std::setprecision(1) << "[";
 
+    // M68-3 (journal#1178, #1179, #1180): Collect live active factions (automatically reflecting
+    // runtime Civil War / guild mutations) + BGSRelationship authority links per living NPC.
+    std::ostringstream authArr;
+    authArr << "[";
+    bool firstAuth = true;
+
+    auto mapKnownAuthorityFactionEdid = [](RE::TESFaction* f) -> std::string {
+        if (!f) return "";
+        switch (f->GetFormID()) {
+            case 0x0003662A: return "GovRuling";
+            case 0x00036629: return "GovExiled";
+            case 0x00050920: return "JobJarlFaction";
+            case 0x00050922: return "JobStewardFaction";
+            case 0x0005091F: return "JobHousecarlFaction";
+            case 0x0005091E: return "JobCourtWizardFaction";
+            case 0x00086EEE: return "IsGuardFaction";
+            case 0x00051596: return "JobMerchantFaction";
+            case 0x0005091D: return "JobBlacksmithFaction";
+            case 0x000C2473: return "WhiterunDragonsreachServants";
+            case 0x00065794: return "DragonsreachOccupants";
+            default: break;
+        }
+        const char* rawEdid = f->GetFormEditorID();
+        if (rawEdid && rawEdid[0] != '\0') return std::string(rawEdid);
+        if (f->TracksCrimes()) {
+            return "CrimeFaction_" + WitnessResolver::FormatFormId(f->GetFormID());
+        }
+        if (f->IsVendor()) {
+            return "Services_" + WitnessResolver::FormatFormId(f->GetFormID());
+        }
+        return "";
+    };
+
+    auto mapAuthorityAssocKind = [](RE::FormID assocFid) -> const char* {
+        switch (assocFid) {
+            case 0x0001E817: return "boss_employee";
+            case 0x0001E75A: return "jarl_steward";
+            case 0x0001E75D: return "jarl_housecarl";
+            case 0x0001E74F: return "master_assistant";
+            default: return nullptr;
+        }
+    };
+
     bool firstObs = true;
     for (const auto& cand : living) {
         RE::Actor* npc = cand.actor;
@@ -495,8 +538,51 @@ void PerceptionPoller::PollOnMainThread() {
         }
         arr << "],\"updated_game_time\":" << std::setprecision(2) << gameHours << ",\"updated_wall_ms\":0}";
         arr << std::setprecision(1);
+
+        // Append live social-authority snapshot for this NPC (M68-3)
+        if (!firstAuth) authArr << ",";
+        firstAuth = false;
+        authArr << "{\"npc_id\":\"" << EscapeJsonStr(npcId) << "\",";
+        if (!baseFormId.empty()) {
+            authArr << "\"base_form_id\":\"" << EscapeJsonStr(baseFormId) << "\",";
+        }
+        authArr << "\"active_factions\":[";
+        bool firstFac = true;
+        npc->VisitFactions([&](RE::TESFaction* f, std::int8_t rank) -> bool {
+            if (!f || rank < 0) return false;
+            std::string ed = mapKnownAuthorityFactionEdid(f);
+            if (ed.empty()) return false;
+            if (!firstFac) authArr << ",";
+            firstFac = false;
+            authArr << "{\"form_id\":\"" << WitnessResolver::FormatFormId(f->GetFormID())
+                    << "\",\"edid\":\"" << EscapeJsonStr(ed)
+                    << "\",\"rank\":" << static_cast<int>(rank)
+                    << ",\"is_vendor\":" << (f->IsVendor() ? "true" : "false") << "}";
+            return false;
+        });
+        authArr << "],\"authority_links\":[";
+        bool firstLink = true;
+        if (auto* actorBase = npc->GetActorBase()) {
+            if (actorBase->relationships) {
+                for (auto* rel : *actorBase->relationships) {
+                    if (!rel || !rel->assocType || !rel->npc1 || !rel->npc2) continue;
+                    const char* kind = mapAuthorityAssocKind(rel->assocType->GetFormID());
+                    if (!kind) continue;
+                    bool isSuperior = (rel->npc1 == actorBase);
+                    RE::TESNPC* other = isSuperior ? rel->npc2 : rel->npc1;
+                    if (!other) continue;
+                    if (!firstLink) authArr << ",";
+                    firstLink = false;
+                    authArr << "{\"target_actor_id\":\"" << WitnessResolver::FormatFormId(other->GetFormID())
+                            << "\",\"assoc_kind\":\"" << kind
+                            << "\",\"is_superior\":" << (isSuperior ? "true" : "false") << "}";
+                }
+            }
+        }
+        authArr << "]}";
     }
     arr << "]";
+    authArr << "]";
 
     const std::string curSig = sig.str();
     const auto now = std::chrono::steady_clock::now();
@@ -507,5 +593,8 @@ void PerceptionPoller::PollOnMainThread() {
         lastSignature_ = curSig;
         lastSendTime_ = now;
         SidecarClient::GetSingleton()->SendPerceptionSnapshotJson(locationId, isInterior, gameHours, arr.str());
+        if (!firstAuth) {
+            SidecarClient::GetSingleton()->SendAuthoritySnapshotsJson(authArr.str());
+        }
     }
 }

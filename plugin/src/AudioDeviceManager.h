@@ -42,7 +42,10 @@ public:
     bool StartPttCapture();
     std::vector<uint8_t> StopPttCaptureAndBuildWav();
     bool IsPttRecording() const;
-    bool PostPttWavToSidecar(const std::vector<uint8_t>& wavBytes, std::string* outResponse = nullptr);
+    bool PostPttWavToSidecar(
+        const std::vector<uint8_t>& wavBytes,
+        std::string* outResponse = nullptr,
+        const std::string& artifactId = "");
 
     // M38-2: Sony DualSense (VID 0x054C, PID 0x0CE6/0x0DF2) Mute/Mic button Raw Input monitor
     void StartDualSenseMicMonitor();

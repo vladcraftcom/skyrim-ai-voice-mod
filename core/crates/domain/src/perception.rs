@@ -162,10 +162,13 @@ impl NpcLiveAwareness {
     }
 }
 
-/// Thread-safe, in-memory, TTL-expiring store for ephemeral per-NPC live awareness (P-5).
+/// Thread-safe, in-memory, TTL-expiring store for ephemeral per-NPC live awareness (P-5)
+/// plus live NPC inventory snapshots (`INV-3`, M67-1, journal#1169).
 pub struct LivePerceptionStore {
     ttl_ms: u64,
     entries: RwLock<HashMap<EntityId, NpcLiveAwareness>>,
+    inventories: RwLock<HashMap<EntityId, Vec<crate::protocol::NpcInventoryItem>>>,
+    authorities: RwLock<HashMap<EntityId, crate::authority::NpcAuthoritySnapshot>>,
 }
 
 impl Default for LivePerceptionStore {
@@ -179,7 +182,162 @@ impl LivePerceptionStore {
         Self {
             ttl_ms,
             entries: RwLock::new(HashMap::new()),
+            inventories: RwLock::new(HashMap::new()),
+            authorities: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Upserts live social-authority snapshots (factions + directed authority links) for NPCs
+    /// (`M68-1`, `journal#1179`). Automatically reflects runtime faction mutations.
+    pub fn upsert_authority_snapshots(
+        &self,
+        snapshots: Vec<crate::authority::NpcAuthoritySnapshot>,
+    ) {
+        let Ok(mut map) = self.authorities.write() else {
+            return;
+        };
+        for snap in snapshots {
+            let key = snap.npc_id.trim().to_ascii_lowercase();
+            if let Some(ref base) = snap.base_form_id {
+                let bkey = base.trim().to_ascii_lowercase();
+                if !bkey.is_empty() && bkey != key {
+                    map.insert(bkey, snap.clone());
+                }
+            }
+            map.insert(key, snap);
+        }
+    }
+
+    /// Returns the last observed live social-authority snapshot for `npc_id` (`M68-1`).
+    pub fn get_authority_snapshot(
+        &self,
+        npc_id: &str,
+    ) -> Option<crate::authority::NpcAuthoritySnapshot> {
+        self.authorities
+            .read()
+            .ok()
+            .and_then(|map| map.get(&npc_id.trim().to_ascii_lowercase()).cloned())
+    }
+
+    /// Updates the live observed inventory items for `npc_id` (M67-1, INV-3).
+    pub fn update_npc_inventory(
+        &self,
+        npc_id: &str,
+        items: Vec<crate::protocol::NpcInventoryItem>,
+    ) {
+        if let Ok(mut map) = self.inventories.write() {
+            map.insert(npc_id.trim().to_ascii_lowercase(), items);
+        }
+    }
+
+    /// Returns the last observed live inventory items for `npc_id` (M67-1, INV-3).
+    pub fn get_npc_inventory(&self, npc_id: &str) -> Vec<crate::protocol::NpcInventoryItem> {
+        self.inventories
+            .read()
+            .ok()
+            .and_then(|map| map.get(&npc_id.trim().to_ascii_lowercase()).cloned())
+            .unwrap_or_default()
+    }
+
+    /// M70-1 (journal#1199): Ensures a newly crafted or received custom artifact is immediately
+    /// visible in the NPC's verified inventory cache for late-pickup / `inspect_my_inventory`.
+    pub fn upsert_owned_artifact_item(
+        &self,
+        npc_id: &str,
+        artifact_id: &str,
+        display_name: &str,
+    ) {
+        let key = npc_id.trim().to_ascii_lowercase();
+        if key.is_empty() || key == "player" {
+            return;
+        }
+        if let Ok(mut map) = self.inventories.write() {
+            let entry = map.entry(key).or_default();
+            if let Some(existing) = entry.iter_mut().find(|it| {
+                it.form_id.eq_ignore_ascii_case(artifact_id)
+                    || it.name.eq_ignore_ascii_case(display_name)
+            }) {
+                existing.count = existing.count.max(1);
+                existing.name = display_name.to_string();
+            } else {
+                entry.push(crate::protocol::NpcInventoryItem {
+                    form_id: artifact_id.to_string(),
+                    name: display_name.to_string(),
+                    count: 1,
+                });
+            }
+        }
+    }
+
+    /// M70-1 (journal#1199): Removes a transferred custom artifact from `npc_id`'s cached inventory.
+    pub fn remove_owned_artifact_item(
+        &self,
+        npc_id: &str,
+        artifact_id: Option<&str>,
+        display_name: &str,
+    ) {
+        let key = npc_id.trim().to_ascii_lowercase();
+        if key.is_empty() || key == "player" {
+            return;
+        }
+        if let Ok(mut map) = self.inventories.write() {
+            if let Some(items) = map.get_mut(&key) {
+                items.retain(|it| {
+                    let match_id = artifact_id
+                        .map(|aid| it.form_id.eq_ignore_ascii_case(aid))
+                        .unwrap_or(false);
+                    let match_name = it.name.eq_ignore_ascii_case(display_name.trim());
+                    !(match_id || match_name)
+                });
+            }
+        }
+    }
+
+    /// M70-1 (journal#1199): Evaluates whether the player is physically reachable on foot by
+    /// `npc_id` (same interior cell for interiors, or <= 30.0m in exteriors).
+    pub fn is_player_physically_reachable(
+        &self,
+        npc_id: &str,
+    ) -> (bool, Option<f32>, &'static str) {
+        let now = Self::now_wall_ms();
+        let Ok(map) = self.entries.read() else {
+            return (false, None, "perception_unavailable");
+        };
+        let obs = map.values().find(|o| {
+            o.npc_id.eq_ignore_ascii_case(npc_id)
+                || o.base_form_id
+                    .as_deref()
+                    .map(|b| b.eq_ignore_ascii_case(npc_id))
+                    .unwrap_or(false)
+        });
+        let Some(obs) = obs else {
+            return (false, None, "different_cell_or_unloaded");
+        };
+        if now.saturating_sub(obs.updated_wall_ms) > self.ttl_ms {
+            return (false, Some(obs.distance_to_player_meters), "stale_perception");
+        }
+        if obs.is_interior {
+            return (true, Some(obs.distance_to_player_meters), "same_interior_cell");
+        }
+        if obs.distance_to_player_meters <= 30.0 {
+            (true, Some(obs.distance_to_player_meters), "exterior_within_30m")
+        } else {
+            (false, Some(obs.distance_to_player_meters), "exterior_out_of_range_30m")
+        }
+    }
+
+    /// Formats a compact, game-agnostic summary of the NPC's live inventory for prompt injection.
+    pub fn format_npc_inventory_summary(&self, npc_id: &str) -> Option<String> {
+        let items = self.get_npc_inventory(npc_id);
+        if items.is_empty() {
+            return None;
+        }
+        let summary: Vec<String> = items
+            .iter()
+            .take(24)
+            .map(|it| format!("{}x {}", it.count, it.name))
+            .collect();
+        Some(summary.join(", "))
     }
 
     pub fn ttl_ms(&self) -> u64 {

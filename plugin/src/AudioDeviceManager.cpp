@@ -531,7 +531,10 @@ bool AudioDeviceManager::IsPttRecording() const {
     return g_pttRecording.load();
 }
 
-bool AudioDeviceManager::PostPttWavToSidecar(const std::vector<uint8_t>& wavBytes, std::string* outResponse) {
+bool AudioDeviceManager::PostPttWavToSidecar(
+    const std::vector<uint8_t>& wavBytes,
+    std::string* outResponse,
+    const std::string& artifactId) {
     if (wavBytes.size() <= 44) return false;
     HINTERNET hSession = WinHttpOpen(L"SkyrimAIVoiceMod-PTT/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
     if (!hSession) return false;
@@ -545,8 +548,14 @@ bool AudioDeviceManager::PostPttWavToSidecar(const std::vector<uint8_t>& wavByte
         return false;
     }
 
+    std::wstring endpoint = L"/api/dialogue/voice_audio";
+    if (!artifactId.empty()) {
+        std::wstring wideId(artifactId.begin(), artifactId.end());
+        endpoint += L"?artifact_id=" + wideId;
+    }
+
     HINTERNET hRequest = WinHttpOpenRequest(
-        hConnect, L"POST", L"/api/dialogue/voice_audio", nullptr,
+        hConnect, L"POST", endpoint.c_str(), nullptr,
         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0
     );
     if (!hRequest) {
@@ -842,7 +851,7 @@ void AudioDeviceManager::SetMicHudOverlayVisible(bool visible) {
 bool AudioDeviceManager::StartPttCapture() { return false; }
 std::vector<uint8_t> AudioDeviceManager::StopPttCaptureAndBuildWav() { return {}; }
 bool AudioDeviceManager::IsPttRecording() const { return false; }
-bool AudioDeviceManager::PostPttWavToSidecar(const std::vector<uint8_t>&, std::string*) { return false; }
+bool AudioDeviceManager::PostPttWavToSidecar(const std::vector<uint8_t>&, std::string*, const std::string&) { return false; }
 void AudioDeviceManager::StartDualSenseMicMonitor() {}
 bool AudioDeviceManager::IsDualSenseMicHeld() const { return false; }
 void AudioDeviceManager::PlayPttCue(bool) {}

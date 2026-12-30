@@ -1,5 +1,8 @@
+pub mod acquaintance;
 pub mod action_graph;
+pub mod artifacts;
 pub mod audit;
+pub mod authority;
 pub mod behavior_protocols;
 pub mod consolidation;
 pub mod contract;
@@ -33,10 +36,22 @@ pub mod triggers;
 pub mod world_pack;
 pub mod worldview;
 
+pub use artifacts::{
+    ArtifactBehaviorDescriptor, ArtifactCatalog, ArtifactEffectKind, ArtifactInstance,
+    ArtifactStorePort, ArtifactTriggerKind, CraftCustomItemSpec, CraftingRole, ItemQualityTier,
+    ItemTemplateCategory, ItemVisualTemplate, RoleCatalogView,
+    validate_action_pipeline_craft_steps, validate_craft_custom_item_against_catalog,
+};
 pub use audit::{
     AuditStreamKind, AuditingKgWrapper, AuditingLlmWrapper, NewAuditRecord, NoopSessionAuditPort,
     SessionAuditInfo, SessionAuditPage, SessionAuditPort, SessionAuditQuery, SessionAuditRecord,
     SessionAuditStep,
+};
+pub use acquaintance::{
+    AcquaintanceSnapshot, AcquaintanceStore, AcquaintanceStorePort, AliasSource,
+    HEARING_RADIUS_METERS, NpcAcquaintanceRecord, RumoredAlias, SocialStanceTier,
+    extract_self_introduction_alias, extract_stamped_alias_from_summary,
+    introduction_propagation_policy, stamp_local_alias_in_summary,
 };
 pub use action_graph::{
     ActionExecutionPort, ActionGraphGuardrails, ActionGraphPlan, ActionGraphRunner,
@@ -44,19 +59,30 @@ pub use action_graph::{
     ActionPlanStatus, ActionPipelineStorePort, ActionStepResult, ConditionExpr,
     DEFAULT_MAX_ACTION_GRAPH_NODES, DEFAULT_MAX_CASCADE_DEPTH, DialogueOutcomeTag,
     ExecutedNodeTrace, HandoffEntityType, HandoffTarget, InterruptReason,
-    MAX_ACTION_GRAPH_METADATA_BYTES, MovementPace, PersistedActionPipeline, PriorGraphSegment,
-    TransferDirection, is_handoff_ping_pong, lower_social_verification_to_plan,
+    MAX_ACTION_GRAPH_METADATA_BYTES, MAX_EXPECTED_ARTIFACT_BYTES, MovementPace,
+    PersistedActionPipeline, PriorGraphSegment, TransferDirection,
+    append_crafted_artifact_to_metadata, is_handoff_ping_pong, lower_social_verification_to_plan,
     merge_action_graph_metadata, parse_action_graph_plan, sanitize_action_graph_metadata,
+    sanitize_expected_artifact, update_crafted_artifact_owner_in_metadata,
     validate_action_pipeline_handoff_contract, validate_action_pipeline_known_ids,
+};
+pub use authority::{
+    ActorAuthorityLink, ActorFactionEntry, AuthorityAssessment, AuthorityRelation,
+    NpcAuthoritySnapshot, resolve_social_authority,
 };
 pub use behavior_protocols::{
     ACTION_GRAPH_PASM_MANUAL, BEHAVIORAL_PIPELINE_PROTOCOL_DIRECTIVE,
     COGNITIVE_CLAIM_VERIFICATION_PROTOCOL_DIRECTIVE, SocialVerificationOutcome,
-    SocialVerificationRequest, TOOL_EXECUTE_ACTION_PIPELINE, TOOL_PLAN_ACTION,
-    TOOL_SCAN_NEARBY_ACTORS, TOOL_SCAN_NEARBY_ITEMS, TOOL_VERIFY_CLAIM_WITH_NPC,
-    execute_action_pipeline_tool_definition, parse_social_verification_request,
-    plan_action_tool_definition, scan_nearby_actors_tool_definition,
-    scan_nearby_items_tool_definition, social_verification_tool_definition,
+    SocialVerificationRequest, TOOL_EXECUTE_ACTION_PIPELINE, TOOL_INSPECT_ITEM_CATALOG,
+    TOOL_INSPECT_MY_INVENTORY, TOOL_OPEN_NPC_INVENTORY, TOOL_PLAN_ACTION,
+    TOOL_RECORD_PROTAGONIST_INTRODUCTION, TOOL_SCAN_NEARBY_ACTORS,
+    TOOL_SCAN_NEARBY_ITEMS, TOOL_VERIFY_CLAIM_WITH_NPC, execute_action_pipeline_tool_definition,
+    inspect_item_catalog_tool_definition, inspect_my_inventory_tool_definition,
+    open_npc_inventory_tool_definition,
+    parse_social_verification_request, plan_action_tool_definition,
+    record_protagonist_introduction_tool_definition,
+    scan_nearby_actors_tool_definition, scan_nearby_items_tool_definition,
+    social_verification_tool_definition,
 };
 pub use consolidation::{
     ConsolidationConfig, ConsolidationPromotion, DEFAULT_CONSOLIDATION_COOLDOWN_HOURS,
@@ -95,15 +121,16 @@ pub use npc_session::{
     NpcConversationStore, NpcConversationThread, NpcConversationTurn, NpcSessionCompactionOutcome,
 };
 pub use orchestrator::{
-    AgentOrchestrator, BanterOutcome, LlmLane, PrewarmedContext, TurnOutcome,
-    WorldviewSynthesisOutcome, parse_interact_narration,
+    AMBIENT_EVENT_DEDUP_MS, AgentOrchestrator, AmbientTopicLedger, BanterOutcome, LlmLane,
+    PrewarmedContext, TurnOutcome, WorldviewSynthesisOutcome, parse_interact_narration,
 };
 pub use perception::{
     DEFAULT_PERCEPTION_TTL_MS, HeardSignal, LivePerceptionStore, NearbyGroundItem,
     NpcLiveAwareness, SeenEntity,
 };
 pub use personas::{
-    FLAGSHIP_SKYRIM_PERSONAS, NpcPersonaCard, ResolvedNpcPersona, resolve_npc_persona,
+    FLAGSHIP_SKYRIM_PERSONAS, NpcPersonaCard, ResolvedNpcPersona, npc_crafting_role,
+    resolve_npc_persona,
 };
 pub use ports::*;
 pub use prompt_engine::{
@@ -115,7 +142,7 @@ pub use prompt_engine::{
 };
 pub use protocol::{
     BranchingDialogueTree, DialogueBranchChoice, DialogueBranchNode, Envelope, GameCommand,
-    GameEvent, InputMode, WatchPhase, WatchedActorEventKind,
+    GameEvent, InputMode, NpcInventoryItem, WatchPhase, WatchedActorEventKind,
 };
 pub use quest_dag::{
     QuestBlueprintContract, QuestDagPatternKind, QuestTriageContract, instantiate_dag_pattern,
@@ -4166,6 +4193,8 @@ mod tests {
                 &prior,
                 "Герда: Я всё убрала, пол чистый.",
                 &serde_json::Value::Null,
+                None,
+                None,
             )
             .await
             .unwrap()
@@ -4361,6 +4390,8 @@ mod tests {
                 &prior,
                 "Убери капусту и сладкий рулет в тронном зале.",
                 &parent_plan.metadata,
+                None,
+                None,
             )
             .await
             .unwrap()
@@ -5005,6 +5036,8 @@ mod tests {
                 &[],
                 "Убери капусту и сладкий рулет.",
                 &serde_json::Value::Null,
+                None,
+                None,
             )
             .await
             .unwrap()
@@ -5020,5 +5053,769 @@ mod tests {
         );
         let feedback = llm.seen_tool_feedback.lock().unwrap();
         assert!(feedback.iter().any(|f| f.contains("PASM EXIT SELF-CHECK") && f.contains("social role & authority")));
+    }
+
+    #[tokio::test]
+    async fn m66_2_pasm_artifact_obligation_gate_reminds_and_preserves_agency() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        let wp = Arc::new(sample_skyrim_world());
+        let kg = Arc::new(InMemoryKg::new(wp.clone()));
+        let head = kg
+            .init_from_world_pack(&wp, 12.0)
+            .await
+            .expect("init world pack");
+        let head = kg
+            .append_commit(
+                &head,
+                12.0,
+                "seed Farengar for M66-2".into(),
+                None,
+                vec![GraphDelta::UpsertNpc(NpcProfile {
+                    id: "0x00013BBB".into(),
+                    name: "Farengar Secret-Fire".into(),
+                    race: "Nord".into(),
+                    gender: "Male".into(),
+                    current_location: "whiterun".into(),
+                    factions: vec!["whiterun_court".into()],
+                    traits: vec!["scholarly".into(), "skeptical".into()],
+                    base_lore: "Court Wizard of Whiterun.".into(),
+                    player_relationship: 0.0,
+                    capabilities: vec![],
+                    voice_profile: None,
+                    backstory: String::new(),
+                    motivations: vec![],
+                    values_and_taboos: vec![],
+                    speech_style: "dry".into(),
+                    social_links: vec![],
+                    knowledge_boundaries: vec![],
+                    quest_archetypes: vec![],
+                    is_dead: false,
+                    birthsign: None,
+                    mood_score: 50,
+                })],
+            )
+            .await
+            .unwrap();
+
+        struct RecordingCb(Arc<Mutex<Vec<(String, serde_json::Value)>>>);
+        #[async_trait]
+        impl DebugCallbackPort for RecordingCb {
+            async fn emit(&self, label: &str, payload: serde_json::Value) {
+                self.0.lock().unwrap().push((label.to_string(), payload));
+            }
+        }
+
+        // Case A: Attempt 1 omits craft_custom_item -> PASM triggers gate -> Attempt 2 crafts staff!
+        struct RemindThenCraftLlm {
+            calls: AtomicUsize,
+            seen_feedback: Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl LLMPort for RemindThenCraftLlm {
+            async fn generate(&self, req: LlmRequest) -> DomainResult<LlmResponse> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                for m in &req.turn_messages {
+                    if let LlmMessage::Tool { content, .. } = m {
+                        self.seen_feedback.lock().unwrap().push(content.clone());
+                    }
+                }
+                if n == 1 {
+                    Ok(LlmResponse {
+                        reply_text: String::new(),
+                        relationship_delta: None,
+                        new_trait: None,
+                        tool_calls: vec![ToolCall {
+                            id: "tc_1".into(),
+                            name: TOOL_EXECUTE_ACTION_PIPELINE.into(),
+                            arguments: serde_json::json!({
+                                "goal": "Walk to player without crafting yet",
+                                "next_responsible": null,
+                                "steps": [
+                                    { "id": "s1", "kind": "approach_actor", "target": "player" }
+                                ]
+                            }),
+                        }],
+                        usage: None,
+                    })
+                } else {
+                    Ok(LlmResponse {
+                        reply_text: String::new(),
+                        relationship_delta: None,
+                        new_trait: None,
+                        tool_calls: vec![ToolCall {
+                            id: "tc_2".into(),
+                            name: TOOL_EXECUTE_ACTION_PIPELINE.into(),
+                            arguments: serde_json::json!({
+                                "goal": "Craft communication staff and give to player",
+                                "next_responsible": null,
+                                "steps": [
+                                    {
+                                        "id": "s1",
+                                        "kind": "craft_custom_item",
+                                        "template_id": "staff_arcane_link",
+                                        "display_name": "Посох Зова",
+                                        "lore_description": "Посох для связи с ярлом.",
+                                        "triggers": ["on_cast_mark_target", "on_hold_cast_mic"],
+                                        "effects": [{ "kind": "remote_npc_link", "target_actor_id": "0x0001A677" }]
+                                    },
+                                    { "id": "s2", "kind": "approach_actor", "target": "player" },
+                                    { "id": "s3", "kind": "transfer_item", "target": "player", "item_name": "Посох Зова", "count": 1, "direction": "give" }
+                                ]
+                            }),
+                        }],
+                        usage: None,
+                    })
+                }
+            }
+        }
+
+        let cb_log = Arc::new(Mutex::new(Vec::new()));
+        let llm_a = Arc::new(RemindThenCraftLlm {
+            calls: AtomicUsize::new(0),
+            seen_feedback: Mutex::new(Vec::new()),
+        });
+        let orch_a = AgentOrchestrator::new(
+            wp.clone(),
+            kg.clone(),
+            Arc::new(DailyHopPropagator),
+            llm_a.clone(),
+            Arc::new(MockTts),
+            Arc::new(MockMcp),
+        )
+        .with_debug_callback(Arc::new(RecordingCb(cb_log.clone())));
+
+        let scene = SceneContext {
+            location_id: "whiterun".into(),
+            weather: Some("Clear".into()),
+            game_time_hours: 12.0,
+            nearby_npcs: vec!["Jarl Balgruuf the Greater (entity_id: 0x0001A677, 4.0m)".into()],
+            nearby_items: vec![],
+            npc_activity: None,
+            player_activity: None,
+        };
+        let expected_art = serde_json::json!({
+            "purpose": "remote communication staff for Jarl",
+            "recipient": "player",
+            "non_hostile": true
+        });
+        let plan_a = orch_a
+            .plan_handoff_continuation(
+                &head,
+                &"0x00013BBB".into(),
+                &scene,
+                "root_m66",
+                1,
+                &[],
+                "Сделай посох связи для гостя.",
+                &serde_json::Value::Null,
+                Some(&expected_art),
+                None,
+            )
+            .await
+            .expect("handoff ok")
+            .expect("plan returned");
+        assert_eq!(llm_a.calls.load(Ordering::SeqCst), 2);
+        assert!(plan_a
+            .nodes
+            .iter()
+            .any(|n| matches!(n.action, ActionKind::CraftCustomItem { .. })));
+        {
+            let cbs = cb_log.lock().unwrap();
+            assert!(cbs
+                .iter()
+                .any(|(l, _)| l == "action_graph:artifact_obligation_gate_triggered"));
+            assert!(cbs
+                .iter()
+                .any(|(l, _)| l == "action_graph:artifact_obligation_fulfilled"));
+        }
+
+        // Case B: Agency preservation — crafter explicitly declines absurd god-sword on attempt 1!
+        struct RefuseAbsurdLlm;
+        #[async_trait]
+        impl LLMPort for RefuseAbsurdLlm {
+            async fn generate(&self, _req: LlmRequest) -> DomainResult<LlmResponse> {
+                Ok(LlmResponse {
+                    reply_text: String::new(),
+                    relationship_delta: None,
+                    new_trait: None,
+                    tool_calls: vec![ToolCall {
+                        id: "tc_refuse".into(),
+                        name: TOOL_EXECUTE_ACTION_PIPELINE.into(),
+                        arguments: serde_json::json!({
+                            "goal": "Refuse absurd Armageddon sword request",
+                            "obligation_status": "refused",
+                            "obligation_reason": "Impossible by lore and outside my craft.",
+                            "next_responsible": null,
+                            "steps": [
+                                { "id": "s1", "kind": "speak_ambient", "line": "Такого оружия не существует, не трать моё время." }
+                            ]
+                        }),
+                    }],
+                    usage: None,
+                })
+            }
+        }
+        let cb_log_b = Arc::new(Mutex::new(Vec::new()));
+        let orch_b = AgentOrchestrator::new(
+            wp,
+            kg,
+            Arc::new(DailyHopPropagator),
+            Arc::new(RefuseAbsurdLlm),
+            Arc::new(MockTts),
+            Arc::new(MockMcp),
+        )
+        .with_debug_callback(Arc::new(RecordingCb(cb_log_b.clone())));
+        let absurd_art = serde_json::json!({ "item": "Sword of Armageddon that one-shots Alduin" });
+        let plan_b = orch_b
+            .plan_handoff_continuation(
+                &head,
+                &"0x00013BBB".into(),
+                &scene,
+                "root_m66_absurd",
+                1,
+                &[],
+                "Сделай мне меч Армагеддона против Алдуина с одного удара!",
+                &serde_json::Value::Null,
+                Some(&absurd_art),
+                None,
+            )
+            .await
+            .expect("refusal ok")
+            .expect("refusal plan returned");
+        assert_eq!(plan_b.obligation_status.as_deref(), Some("refused"));
+        let cbs_b = cb_log_b.lock().unwrap();
+        assert!(
+            !cbs_b
+                .iter()
+                .any(|(l, _)| l == "action_graph:artifact_obligation_gate_triggered"),
+            "explicit refusal must exit cleanly on attempt 1 without nagging"
+        );
+        assert!(cbs_b
+            .iter()
+            .any(|(l, _)| l == "action_graph:artifact_obligation_declined"));
+    }
+
+    #[tokio::test]
+    async fn m68_2_binding_vs_non_binding_artifact_obligation_gate() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        let wp = Arc::new(sample_skyrim_world());
+        let kg = Arc::new(InMemoryKg::new(wp.clone()));
+        let head = kg.init_from_world_pack(&wp, 12.0).await.unwrap();
+        let head = kg
+            .append_commit(
+                &head,
+                12.0,
+                "seed Farengar & Adrianne M68-2".into(),
+                None,
+                vec![
+                    GraphDelta::UpsertNpc(NpcProfile {
+                        id: "0x00013BBB".into(),
+                        name: "Farengar Secret-Fire".into(),
+                        race: "Nord".into(),
+                        gender: "Male".into(),
+                        current_location: "whiterun".into(),
+                        factions: vec!["JobCourtWizardFaction".into()],
+                        traits: vec!["scholarly".into()],
+                        base_lore: "Court Wizard".into(),
+                        player_relationship: 0.0,
+                        capabilities: vec![],
+                        voice_profile: None,
+                        backstory: String::new(),
+                        motivations: vec![],
+                        values_and_taboos: vec![],
+                        speech_style: "dry".into(),
+                        social_links: vec![],
+                        knowledge_boundaries: vec![],
+                        quest_archetypes: vec![],
+                        is_dead: false,
+                        birthsign: None,
+                        mood_score: 50,
+                    }),
+                    GraphDelta::UpsertNpc(NpcProfile {
+                        id: "0x00013BB9".into(),
+                        name: "Adrianne Avenicci".into(),
+                        race: "Imperial".into(),
+                        gender: "Female".into(),
+                        current_location: "whiterun".into(),
+                        factions: vec!["JobBlacksmithFaction".into(), "JobMerchantFaction".into()],
+                        traits: vec!["pragmatic".into()],
+                        base_lore: "Whiterun Blacksmith".into(),
+                        player_relationship: 0.0,
+                        capabilities: vec![],
+                        voice_profile: None,
+                        backstory: String::new(),
+                        motivations: vec![],
+                        values_and_taboos: vec![],
+                        speech_style: "direct".into(),
+                        social_links: vec![],
+                        knowledge_boundaries: vec![],
+                        quest_archetypes: vec![],
+                        is_dead: false,
+                        birthsign: None,
+                        mood_score: 50,
+                    }),
+                ],
+            )
+            .await
+            .unwrap();
+
+        struct RecCb(Arc<Mutex<Vec<(String, serde_json::Value)>>>);
+        #[async_trait]
+        impl DebugCallbackPort for RecCb {
+            async fn emit(&self, label: &str, payload: serde_json::Value) {
+                self.0.lock().unwrap().push((label.to_string(), payload));
+            }
+        }
+
+        // Case A: DirectSuperior (Balgruuf -> Farengar) blocks casual `deferred` on attempt 1 ->
+        // enforces `artifact_obligation_binding_enforced` -> Farengar crafts on attempt 2!
+        struct DeferThenCraftLlm(AtomicUsize);
+        #[async_trait]
+        impl LLMPort for DeferThenCraftLlm {
+            async fn generate(&self, _req: LlmRequest) -> DomainResult<LlmResponse> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    Ok(LlmResponse {
+                        reply_text: String::new(),
+                        relationship_delta: None,
+                        new_trait: None,
+                        tool_calls: vec![ToolCall {
+                            id: "b1".into(),
+                            name: TOOL_EXECUTE_ACTION_PIPELINE.into(),
+                            arguments: serde_json::json!({
+                                "goal": "Try to defer superior order",
+                                "obligation_status": "deferred",
+                                "obligation_reason": "Busy reading.",
+                                "next_responsible": null,
+                                "steps": [
+                                    { "id": "s1", "kind": "speak_ambient", "line": "Позже." }
+                                ]
+                            }),
+                        }],
+                        usage: None,
+                    })
+                } else {
+                    Ok(LlmResponse {
+                        reply_text: String::new(),
+                        relationship_delta: None,
+                        new_trait: None,
+                        tool_calls: vec![ToolCall {
+                            id: "b2".into(),
+                            name: TOOL_EXECUTE_ACTION_PIPELINE.into(),
+                            arguments: serde_json::json!({
+                                "goal": "Obey Jarl and craft communication staff",
+                                "next_responsible": null,
+                                "steps": [
+                                    {
+                                        "id": "s1",
+                                        "kind": "craft_custom_item",
+                                        "template_id": "staff_arcane_link",
+                                        "display_name": "Посох Ярла",
+                                        "lore_description": "По приказу ярла.",
+                                        "triggers": ["on_cast_mark_target", "on_hold_cast_mic"],
+                                        "effects": [{ "kind": "remote_npc_link", "target_actor_id": "0x0001A677" }]
+                                    }
+                                ]
+                            }),
+                        }],
+                        usage: None,
+                    })
+                }
+            }
+        }
+
+        let cb_a = Arc::new(Mutex::new(Vec::new()));
+        let llm_a = Arc::new(DeferThenCraftLlm(AtomicUsize::new(0)));
+        let orch_a = AgentOrchestrator::new(
+            wp.clone(),
+            kg.clone(),
+            Arc::new(DailyHopPropagator),
+            llm_a.clone(),
+            Arc::new(MockTts),
+            Arc::new(MockMcp),
+        )
+        .with_debug_callback(Arc::new(RecCb(cb_a.clone())));
+
+        let scene = SceneContext {
+            location_id: "whiterun".into(),
+            weather: Some("Clear".into()),
+            game_time_hours: 12.0,
+            nearby_npcs: vec![],
+            nearby_items: vec![],
+            npc_activity: None,
+            player_activity: None,
+        };
+        let exp = serde_json::json!({ "purpose": "remote communication staff" });
+        let binding_auth = AuthorityAssessment {
+            relation: AuthorityRelation::DirectSuperior,
+            can_bind_artifact_obligation: true,
+            reason: "direct_link:boss_employee".into(),
+        };
+        let plan_a = orch_a
+            .plan_handoff_continuation(
+                &head,
+                &"0x00013BBB".into(),
+                &scene,
+                "root_m68_a",
+                1,
+                &[],
+                "Сделай посох связи.",
+                &serde_json::Value::Null,
+                Some(&exp),
+                Some(&binding_auth),
+            )
+            .await
+            .unwrap()
+            .expect("plan must succeed on attempt 2");
+        assert_eq!(llm_a.0.load(Ordering::SeqCst), 2);
+        assert!(plan_a
+            .nodes
+            .iter()
+            .any(|n| matches!(n.action, ActionKind::CraftCustomItem { .. })));
+        {
+            let cbs = cb_a.lock().unwrap();
+            assert!(cbs.iter().any(|(l, _)| l == "authority:assessed"));
+            assert!(cbs
+                .iter()
+                .any(|(l, _)| l == "action_graph:artifact_obligation_binding_enforced"));
+            assert!(cbs
+                .iter()
+                .any(|(l, _)| l == "action_graph:artifact_obligation_fulfilled"));
+        }
+
+        // Case B: CommercialPeer (Guard -> Adrianne) allows immediate refusal without binding lock!
+        struct RefuseCommercialLlm;
+        #[async_trait]
+        impl LLMPort for RefuseCommercialLlm {
+            async fn generate(&self, _req: LlmRequest) -> DomainResult<LlmResponse> {
+                Ok(LlmResponse {
+                    reply_text: String::new(),
+                    relationship_delta: None,
+                    new_trait: None,
+                    tool_calls: vec![ToolCall {
+                        id: "c1".into(),
+                        name: TOOL_EXECUTE_ACTION_PIPELINE.into(),
+                        arguments: serde_json::json!({
+                            "goal": "Decline unpaid smithing request",
+                            "obligation_status": "refused",
+                            "obligation_reason": "Pay 200 septims first.",
+                            "next_responsible": null,
+                            "steps": [
+                                { "id": "s1", "kind": "speak_ambient", "line": "Сначала золото — потом меч." }
+                            ]
+                        }),
+                    }],
+                    usage: None,
+                })
+            }
+        }
+        let cb_b = Arc::new(Mutex::new(Vec::new()));
+        let orch_b = AgentOrchestrator::new(
+            wp,
+            kg,
+            Arc::new(DailyHopPropagator),
+            Arc::new(RefuseCommercialLlm),
+            Arc::new(MockTts),
+            Arc::new(MockMcp),
+        )
+        .with_debug_callback(Arc::new(RecCb(cb_b.clone())));
+        let peer_auth = AuthorityAssessment {
+            relation: AuthorityRelation::CommercialPeer,
+            can_bind_artifact_obligation: false,
+            reason: "independent_merchant_commercial_peer".into(),
+        };
+        let plan_b = orch_b
+            .plan_handoff_continuation(
+                &head,
+                &"0x00013BB9".into(),
+                &scene,
+                "root_m68_b",
+                1,
+                &[],
+                "Выкуй мне стальной меч бесплатно.",
+                &serde_json::Value::Null,
+                Some(&exp),
+                Some(&peer_auth),
+            )
+            .await
+            .unwrap()
+            .expect("commercial peer must exit cleanly on attempt 1");
+        assert_eq!(plan_b.obligation_status.as_deref(), Some("refused"));
+        let cbs_b = cb_b.lock().unwrap();
+        assert!(
+            !cbs_b
+                .iter()
+                .any(|(l, _)| l == "action_graph:artifact_obligation_binding_enforced"),
+            "CommercialPeer must NEVER trigger binding obligation gate"
+        );
+        assert!(cbs_b
+            .iter()
+            .any(|(l, _)| l == "action_graph:artifact_obligation_declined"));
+    }
+
+    #[tokio::test]
+    async fn m71_2_orchestrator_epistemic_name_isolation_and_introduction() {
+        use std::sync::Mutex;
+
+        let wp = Arc::new(sample_skyrim_world());
+        let kg = Arc::new(InMemoryKg::new(wp.clone()));
+        let head = kg.init_from_world_pack(&wp, 12.0).await.unwrap();
+        let head = kg
+            .append_commit(
+                &head,
+                12.0,
+                "seed Balgruuf & Farengar M71-2".into(),
+                None,
+                vec![
+                    GraphDelta::UpsertNpc(NpcProfile {
+                        id: "0x0001A677".into(),
+                        name: "Balgruuf the Greater".into(),
+                        race: "Nord".into(),
+                        gender: "Male".into(),
+                        current_location: "whiterun".into(),
+                        factions: vec!["JobJarlFaction".into()],
+                        traits: vec!["noble".into()],
+                        base_lore: "Jarl of Whiterun".into(),
+                        player_relationship: 0.0,
+                        capabilities: vec![],
+                        voice_profile: None,
+                        backstory: String::new(),
+                        motivations: vec![],
+                        values_and_taboos: vec![],
+                        speech_style: "firm".into(),
+                        social_links: vec![],
+                        knowledge_boundaries: vec![],
+                        quest_archetypes: vec![],
+                        is_dead: false,
+                        birthsign: None,
+                        mood_score: 50,
+                    }),
+                    GraphDelta::UpsertNpc(NpcProfile {
+                        id: "0x00013BBB".into(),
+                        name: "Farengar Secret-Fire".into(),
+                        race: "Nord".into(),
+                        gender: "Male".into(),
+                        current_location: "whiterun".into(),
+                        factions: vec!["JobCourtWizardFaction".into()],
+                        traits: vec!["scholarly".into()],
+                        base_lore: "Court Wizard".into(),
+                        player_relationship: 0.0,
+                        capabilities: vec![],
+                        voice_profile: None,
+                        backstory: String::new(),
+                        motivations: vec![],
+                        values_and_taboos: vec![],
+                        speech_style: "dry".into(),
+                        social_links: vec![],
+                        knowledge_boundaries: vec![],
+                        quest_archetypes: vec![],
+                        is_dead: false,
+                        birthsign: None,
+                        mood_score: 50,
+                    }),
+                ],
+            )
+            .await
+            .unwrap();
+
+        struct CapturePromptLlm(Arc<Mutex<Vec<(String, String)>>>);
+        #[async_trait]
+        impl LLMPort for CapturePromptLlm {
+            async fn generate(&self, req: LlmRequest) -> DomainResult<LlmResponse> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((req.npc.id.clone(), req.system_directives.clone()));
+                Ok(LlmResponse {
+                    reply_text: "Приветствую.".into(),
+                    relationship_delta: None,
+                    new_trait: None,
+                    tool_calls: vec![],
+                    usage: None,
+                })
+            }
+        }
+
+        struct RecCb(Arc<Mutex<Vec<(String, serde_json::Value)>>>);
+        #[async_trait]
+        impl DebugCallbackPort for RecCb {
+            async fn emit(&self, label: &str, payload: serde_json::Value) {
+                self.0.lock().unwrap().push((label.to_string(), payload));
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let cbs = Arc::new(Mutex::new(Vec::new()));
+        let orch = AgentOrchestrator::new(
+            wp,
+            kg,
+            Arc::new(DailyHopPropagator),
+            Arc::new(CapturePromptLlm(captured.clone())),
+            Arc::new(MockTts),
+            Arc::new(MockMcp),
+        )
+        .with_debug_callback(Arc::new(RecCb(cbs.clone())));
+        orch.language_tracker().set_override(Some("ru"));
+        // Even if the game save name is "James", unintroduced NPCs MUST NEVER see "James"!
+        orch.set_protagonist_name(Some("James".into()));
+
+        let scene = SceneContext {
+            location_id: "whiterun".into(),
+            weather: Some("Clear".into()),
+            game_time_hours: 12.0,
+            nearby_npcs: vec![],
+            nearby_items: vec![],
+            npc_activity: None,
+            player_activity: None,
+        };
+
+        // 1. Before introduction: Balgruuf prompt must NOT contain "James", must show stranger stance
+        let out1 = orch
+            .handle_player_input(
+                &head,
+                &"0x0001A677".into(),
+                "Приветствую, ярл.",
+                InputMode::Speech,
+                &scene,
+            )
+            .await
+            .unwrap();
+        {
+            let prompts = captured.lock().unwrap();
+            let (_, p1) = &prompts[0];
+            assert!(!p1.contains("James"), "unintroduced Balgruuf must NOT see save name 'James'");
+            assert!(p1.contains("НЕИЗВЕСТНО") || p1.contains("stranger"));
+        }
+
+        // 2. Introduce as "Эрик" to Balgruuf -> Balgruuf learns "Эрик" and emits epistemic:acquaintance_updated
+        let out2 = orch
+            .handle_player_input(
+                &out1.new_commit_id,
+                &"0x0001A677".into(),
+                "Меня зовут Эрик, я пришёл с новостями.",
+                InputMode::Speech,
+                &scene,
+            )
+            .await
+            .unwrap();
+        {
+            let prompts = captured.lock().unwrap();
+            let (_, p2) = &prompts[1];
+            assert!(p2.contains("Эрик"), "Balgruuf prompt must include introduced alias 'Эрик'");
+            assert!(!p2.contains("James"), "Balgruuf must still NOT see save name 'James'");
+        }
+        assert!(cbs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(l, _)| l == "epistemic:acquaintance_updated"));
+
+        // 3. Farengar (unintroduced) must STILL NOT know "James" OR "Эрик"!
+        let _ = orch
+            .handle_player_input(
+                &out2.new_commit_id,
+                &"0x00013BBB".into(),
+                "Здравствуй, маг.",
+                InputMode::Speech,
+                &scene,
+            )
+            .await
+            .unwrap();
+        {
+            let prompts = captured.lock().unwrap();
+            let (_, p3) = &prompts[2];
+            assert!(!p3.contains("James"), "Farengar must NOT see save name 'James'");
+            assert!(!p3.contains("Эрик"), "Unintroduced Farengar must NOT know Balgruuf's alias 'Эрик'");
+        }
+    }
+
+    #[test]
+    fn m75_1_ambient_topic_ledger_dedup_and_ring_buffer() {
+        let ledger = AmbientTopicLedger::new();
+        assert!(ledger.claim_spoken_event("whiterun", "ev_dragon_1", 10_000, AMBIENT_EVENT_DEDUP_MS));
+        assert!(!ledger.claim_spoken_event("whiterun", "ev_dragon_1", 20_000, AMBIENT_EVENT_DEDUP_MS));
+        assert!(ledger.is_event_recently_spoken("whiterun", "ev_dragon_1", 20_000, AMBIENT_EVENT_DEDUP_MS));
+        assert!(ledger.claim_spoken_event("riften", "ev_dragon_1", 20_000, AMBIENT_EVENT_DEDUP_MS));
+        assert!(ledger.claim_spoken_event(
+            "whiterun",
+            "ev_dragon_1",
+            10_000 + AMBIENT_EVENT_DEDUP_MS + 1,
+            AMBIENT_EVENT_DEDUP_MS
+        ));
+        for i in 0..12 {
+            ledger.record_banter_line("whiterun", "Olfrid", &format!("Line {i}"));
+        }
+        let lines = ledger.recent_banter_lines("whiterun");
+        assert_eq!(lines.len(), 8);
+        assert!(lines[0].contains("Line 4"));
+        assert!(lines[7].contains("Line 11"));
+        assert_eq!(ledger.next_banter_angle_index("whiterun"), 0);
+        assert_eq!(ledger.next_banter_angle_index("whiterun"), 1);
+        assert_eq!(ledger.next_banter_angle_index("whiterun"), 2);
+    }
+
+    #[tokio::test]
+    async fn m75_2_radiant_banter_anti_slop_and_rotation() {
+        let wp = Arc::new(sample_skyrim_world());
+        let kg = Arc::new(InMemoryKg::new(wp.clone()));
+        let root = kg.init_from_world_pack(&wp, 10.0).await.unwrap();
+
+        let captured: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        struct BanterCaptureLlm(Arc<Mutex<Vec<(String, String, String)>>>);
+        #[async_trait]
+        impl LLMPort for BanterCaptureLlm {
+            async fn generate(&self, req: LlmRequest) -> DomainResult<LlmResponse> {
+                self.0.lock().unwrap().push((
+                    req.user_message.clone(),
+                    req.system_directives.clone(),
+                    req.state_augmentation.clone(),
+                ));
+                Ok(LlmResponse {
+                    reply_text: format!("Реплика от {} без штампов.", req.npc.name),
+                    tool_calls: vec![],
+                    relationship_delta: None,
+                    new_trait: None,
+                    usage: None,
+                })
+            }
+        }
+
+        let orch = AgentOrchestrator::new(
+            wp.clone(),
+            kg.clone(),
+            Arc::new(GraphDistancePropagator),
+            Arc::new(BanterCaptureLlm(captured.clone())),
+            Arc::new(MockTts),
+            Arc::new(MockMcp),
+        );
+        orch.language_tracker().set_override(Some("ru"));
+
+        let npc_a = wp.npcs[0].id.clone();
+        let npc_b = wp.npcs[1].id.clone();
+        let out1 = orch
+            .handle_radiant_banter(&root, &npc_a, &npc_b, &"whiterun".into(), &[], 12.0)
+            .await
+            .unwrap();
+        let _out2 = orch
+            .handle_radiant_banter(&out1.new_commit_id, &npc_a, &npc_b, &"whiterun".into(), &[], 13.0)
+            .await
+            .unwrap();
+
+        let calls = captured.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        assert!(!calls[0].0.contains("Greet "));
+        assert!(calls[0].1.contains("ЖЁСТКИЙ ЗАПРЕТ НА AI-ШТАМПЫ"));
+        assert!(calls[0].1.contains("суеты хватает"));
+        assert!(calls[1].1.contains("АНТИ-ЭХО"));
+        assert_ne!(calls[0].0, calls[2].0, "Consecutive banter rounds must rotate scene angles");
+        assert!(
+            calls[2].2.contains("ЗАПРЕТ ПОВТОРОВ"),
+            "Second banter round must include recent banter anti-repetition ledger"
+        );
+        assert_eq!(orch.ambient_topic_ledger().recent_banter_lines("whiterun").len(), 4);
     }
 }

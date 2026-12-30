@@ -23,6 +23,22 @@ use serde_json::json;
 /// and mandatory typed `next_responsible` handoff contract fresh at the end of its context.
 pub const TOOL_PLAN_ACTION: &str = "plan_action";
 
+/// On-demand progressive-disclosure tool returning role-scoped pre-registered item visual templates,
+/// triggers, and effects from `ArtifactCatalog` before calling `craft_custom_item` (M65, journal#1146).
+pub const TOOL_INSPECT_ITEM_CATALOG: &str = "inspect_item_catalog";
+
+/// Universal game-agnostic tool allowing an NPC to open their native gift/handover inventory UI
+/// so the protagonist can physically place items into the NPC's inventory (M67-1, journal#1169).
+pub const TOOL_OPEN_NPC_INVENTORY: &str = "open_npc_inventory";
+
+/// M70-1 (journal#1199): Read-only MCP tool letting an NPC inspect their own verified inventory
+/// (including crafted artifacts awaiting handover when the player returns later).
+pub const TOOL_INSPECT_MY_INVENTORY: &str = "inspect_my_inventory";
+
+/// M71-2 (journal#1132, #1208): Epistemic memory tool letting an NPC record the name/alias
+/// a stranger just introduced themselves with (`INV-1`).
+pub const TOOL_RECORD_PROTAGONIST_INTRODUCTION: &str = "record_protagonist_introduction";
+
 /// Universal game-agnostic MCP tool for composing and executing a bounded multi-step
 /// NPC action pipeline (DAG of physical, social, and world primitives).
 pub const TOOL_EXECUTE_ACTION_PIPELINE: &str = "execute_action_pipeline";
@@ -46,14 +62,14 @@ pub const TOOL_VERIFY_CLAIM_WITH_NPC: &str = "verify_claim_with_npc";
 pub const BEHAVIORAL_PIPELINE_PROTOCOL_DIRECTIVE: &str = "\
 WORLD ACTIONS (ON-DEMAND PASM TOOL):
 - You are a living person in this world, not a static chatbot. For ordinary conversation, simply speak naturally in-character.
-- Whenever you genuinely decide to ACT in the world (walk to someone, delegate/relay an order, verify a claim, search/pick up/drop items, trade/pay gold, flee, fight), call `plan_action` first to receive the available action primitives, exact nearby NPC/item IDs, and handoff contract, then compose your steps with `execute_action_pipeline`.
+- Whenever you genuinely decide to ACT in the world (walk to someone, delegate/relay an order, verify a claim AND follow up with crafting/handing over an item, search/pick up/drop items, trade/pay gold, flee, fight), call `plan_action` first (and `inspect_item_catalog` if crafting a custom item) to receive exact nearby NPC/item IDs and rules, then compose your steps with `execute_action_pipeline`.
 - If you trigger an action, say 1 brief natural in-character sentence and NEVER narrate tool names, steps, or mechanics aloud.";
 
 /// Native Russian single-language version of `BEHAVIORAL_PIPELINE_PROTOCOL_DIRECTIVE` (M61-1, journal#1103).
 pub const BEHAVIORAL_PIPELINE_PROTOCOL_DIRECTIVE_RU: &str = "\
 ДЕЙСТВИЯ В МИРЕ (ИНСТРУМЕНТ ПО ЗАПРОСУ):
 - Ты живой человек в этом мире, а не чат-бот. В обычной беседе просто говори естественно от лица персонажа.
-- Когда ты действительно решаешь ДЕЙСТВОВАТЬ в мире (подойти к кому-то, передать приказ, проверить слух, найти/подобрать/бросить предмет, передать золото, убежать или вступить в бой), сначала вызови `plan_action`, чтобы получить точные ID ближайших персонажей/предметов и правила цепочки действий, а затем составь шаги через `execute_action_pipeline`.
+- Когда ты действительно решаешь ДЕЙСТВОВАТЬ в мире (подойти к кому-то, передать приказ, проверить слова у другого NPC и затем создать/передать предмет, найти/подобрать/бросить предмет, передать золото, убежать или вступить в бой), сначала вызови `plan_action` (и `inspect_item_catalog`, если нужно создать кастомный предмет), а затем составь шаги через `execute_action_pipeline`.
 - Запуская действие, скажи 1 короткую живую реплику в образе и НИКОГДА не озвучивай вслух названия инструментов, шагов или игровых механик.";
 
 /// Returns the world-action directive in the active launcher/session language (`ru` vs `en`).
@@ -76,12 +92,15 @@ ACTION GRAPH FRAMEWORK & MANDATORY HANDOFF CONTRACT (PASM AUGMENTATION):
    - `scan_nearby_items` { query?, radius_m } — find loose ground items (omit `query` for general clutter/trash; binds `$found_item_ref_id` & `$found_item_name`).
    - `approach_object` { item_ref_id, item_name, pace } — walk to a loose item (ALWAYS place before `pickup_item`).
    - `pickup_item` { item_ref_id, item_name } — pick up the loose item into your inventory.
-   - `drop_item` { item_name, count } | `transfer_item` { target, item_name, count, direction: give|take } | `transfer_currency` { target, amount, direction: give|request }.
+   - `drop_item` { item_name, count } | `transfer_item` { target, item_name, count, direction: give|take } | `open_npc_inventory` { mode?: gift|container } | `transfer_currency` { target, amount, direction: give|request }.
+   - `craft_custom_item` { template_id, display_name, lore_description?, triggers, effects, target_actor_id? } — (authorized crafters only: call `inspect_item_catalog` FIRST to get exact `template_id`, supported `triggers`, and allowed `effects`; spawns item in YOUR inventory, then follow with `approach_actor('player')` + `transfer_item` to hand it over!).
+   - `recruit_companion` { combat_ally?: true } | `dismiss_companion` {} — join the player's party as a traveling/combat companion (ONLY if it fits your character, lore, and trust/relationship!) or leave the party and return to your home schedule.
    - `branch_condition` { expr, on_true, on_false } | `confront_player` | `report_to_authority` | `flee_from` | `attack_target` | `speak_ambient`.
 3. MANDATORY MULTI-AGENT HANDOFF CONTRACT (`next_responsible`):
    - ALWAYS use PURE GAME ENTITY IDs (e.g. `\"0x000D0FF5\"` copied verbatim from `nearby_actors` below) for BOTH `steps[*].target` AND `next_responsible.entity_id` — NEVER pass display names like `\"Whiterun Guard\"` or `\"Герда\"`!
    - Whenever another NPC must act, relay, clean up, or verify next after your steps, pass BOTH fields:
      `\"next_responsible\": {\"entity_type\": \"npc\", \"entity_id\": \"<exact hex ID like 0x000D0FF5>\"}`.
+     If you are requesting, commissioning, or expecting that next NPC to create a custom item or artifact, you may ALSO include an optional free-form JSON `\"expected_artifact\": { ... }` inside `next_responsible` describing the desired item characteristics (the recipient evaluates it in character according to their lore, craft limits, and relationship).
    - When NO further NPC needs to act after your steps, simply OMIT `next_responsible` (or set it to `null`) — the graph terminates automatically!
    - NEVER put `scan_nearby_actors` or meta markers inside `steps`.
    - `nearby_actors` and `nearby_items` are sorted NEAREST-FIRST from YOU (`distance_meters` = distance from YOUR current position). When calling over or delegating to a generic role (e.g. a guard), prefer the closest one unless you have a specific reason to walk across the room.
@@ -124,6 +143,25 @@ pub struct SocialVerificationOutcome {
     pub fact_node_id: EntityId,
 }
 
+/// Returns the on-demand progressive-disclosure `ToolDefinition` for `inspect_item_catalog` (M65).
+pub fn inspect_item_catalog_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: TOOL_INSPECT_ITEM_CATALOG.into(),
+        description: "Call this BEFORE using `craft_custom_item` in an action pipeline. Returns the exact pre-registered item visual templates (staffs, soul gems, rings, scrolls, weapons with quality tiers), supported triggers, and behavior effects authorized for your profession. Never invent template_ids or effect kinds.".into(),
+        kind: ToolKind::Query,
+        parameters_schema: json!({
+            "type": "object",
+            "properties": {
+                "category": {
+                    "type": "string",
+                    "description": "Optional category filter (e.g. 'staff', 'soul_gem', 'ring', 'scroll', 'sword'). Omit to inspect all templates available to your role."
+                }
+            },
+            "required": []
+        }),
+    }
+}
+
 /// Returns the on-demand PASM progressive-disclosure query `ToolDefinition` for `plan_action` (`journal#1052`).
 pub fn plan_action_tool_definition() -> ToolDefinition {
     ToolDefinition {
@@ -157,6 +195,13 @@ pub fn execute_action_pipeline_tool_definition() -> ToolDefinition {
             "entity_id": {
                 "type": "string",
                 "description": "Required PURE game entity ID (e.g. '0x000D0FF5' from nearby_actors — NEVER a display name) of the next responsible NPC."
+            },
+            "expected_artifact": {
+                "anyOf": [
+                    { "type": "object", "additionalProperties": true },
+                    { "type": "null" }
+                ],
+                "description": "Optional free-form JSON describing an item/artifact you expect or request the next responsible NPC to create (e.g. {\"purpose\": \"remote communication\", \"recipient\": \"player\", \"notes\": \"non-hostile staff\"}). The recipient NPC evaluates this in character according to their lore, skills, and relationship."
             }
         },
         "required": ["entity_type", "entity_id"]
@@ -175,6 +220,8 @@ pub fn execute_action_pipeline_tool_definition() -> ToolDefinition {
                     "pickup_item",
                     "drop_item",
                     "transfer_item",
+                    "open_npc_inventory",
+                    "craft_custom_item",
                     "transfer_currency",
                     "branch_condition",
                     "call_actor_over",
@@ -183,14 +230,23 @@ pub fn execute_action_pipeline_tool_definition() -> ToolDefinition {
                     "flee_from",
                     "attack_target",
                     "speak_ambient",
-                    "wait_seconds"
+                    "wait_seconds",
+                    "recruit_companion",
+                    "dismiss_companion"
                 ]
             },
+            "combat_ally": { "type": "boolean", "description": "For recruit_companion: whether to fight alongside the player as a combat ally (default true)." },
             "target": { "type": "string", "description": "Target NPC name, title, FormID, 'player', or '$referred_npc'." },
             "query": { "type": "string", "description": "Optional English keyword filter for scan_nearby_items (omit when scanning for general clutter/trash; binds $found_item_ref_id and $found_item_name)." },
             "radius_m": { "type": "number", "description": "Search radius in meters for scan_nearby_items (default 15)." },
             "item_ref_id": { "type": "string", "description": "Exact ref_id from scan_nearby_items or '$found_item_ref_id' for approach_object / pickup_item." },
             "item_name": { "type": "string", "description": "Human-readable item name or '$found_item_name' for approach_object / pickup_item / drop_item / transfer_item." },
+            "template_id": { "type": "string", "description": "Exact pre-registered template_id from `inspect_item_catalog` for `craft_custom_item` (e.g. 'staff_arcane_link')." },
+            "display_name": { "type": "string", "description": "Custom in-world display name for `craft_custom_item`." },
+            "lore_description": { "type": "string", "description": "Short in-world description for `craft_custom_item`." },
+            "triggers": { "type": "array", "items": { "type": "string" }, "description": "Supported trigger kinds from `inspect_item_catalog` (e.g. ['on_cast_mark_target', 'on_hold_cast_mic'])." },
+            "effects": { "type": "array", "items": { "type": "object" }, "description": "Authorized behavior effect objects from `inspect_item_catalog` (e.g. [{'kind': 'remote_npc_link', 'target_actor_id': '0x0001A677'}])." },
+            "target_actor_id": { "type": "string", "description": "Optional pre-bound target NPC entity ID for `craft_custom_item`." },
             "count": { "type": "integer", "description": "Item quantity for drop_item / transfer_item (default 1)." },
             "amount": { "type": "integer", "description": "Currency amount for transfer_currency." },
             "direction": {
@@ -248,6 +304,15 @@ pub fn execute_action_pipeline_tool_definition() -> ToolDefinition {
                     ],
                     "description": "Optional free-form JSON buffer for DESCRIPTIVE WORLD OBJECTS ONLY (items, locations, notes) passed along `next_responsible` handoffs. NEVER put subjects/NPCs or routing fields (`target_cleaner`, `messenger`, `assignee`, `next_actor`) here — `next_responsible` is the sole routing field. Always include `name` + `description`/`purpose` alongside any item `ref_id` (e.g. {\"target_items\": [{\"ref_id\": \"0xFF000DD9\", \"name\": \"Cabbage\", \"purpose\": \"remove from throne hall floor\"}]})."
                 },
+                "obligation_status": {
+                    "type": ["string", "null"],
+                    "enum": ["refused", "deferred", "impossible_by_lore", null],
+                    "description": "Optional: when an incoming handoff included `expected_artifact` and you choose in character NOT to craft it, set to 'refused' or 'deferred' (non-binding requests) or 'impossible_by_lore' (genuinely lore-impossible demands even from a superior) along with `obligation_reason`."
+                },
+                "obligation_reason": {
+                    "type": ["string", "null"],
+                    "description": "Optional brief in-character explanation when `obligation_status` is 'refused' or 'deferred'."
+                },
                 "steps": {
                     "type": "array",
                     "maxItems": 16,
@@ -256,6 +321,59 @@ pub fn execute_action_pipeline_tool_definition() -> ToolDefinition {
                 }
             },
             "required": ["goal", "steps", "next_responsible"]
+        }),
+    }
+}
+
+/// Returns the universal game-agnostic MCP `ToolDefinition` for `open_npc_inventory` (M67-1, journal#1169).
+pub fn open_npc_inventory_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: TOOL_OPEN_NPC_INVENTORY.into(),
+        description: "Open YOUR OWN inventory/gift handover menu so the person speaking to you can physically place items (such as crafting ingredients, gifts, or quest items) into your inventory. Call this whenever they ask to hand items over to you. Never mention this tool aloud.".into(),
+        kind: ToolKind::Action,
+        parameters_schema: json!({
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["gift", "container"],
+                    "description": "Handover UI mode: 'gift' (default, player gives items to you) or 'container' (full bag exchange)."
+                }
+            },
+            "required": []
+        }),
+    }
+}
+
+/// Returns the universal game-agnostic MCP `ToolDefinition` for `inspect_my_inventory` (M70-1, journal#1199).
+pub fn inspect_my_inventory_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: TOOL_INSPECT_MY_INVENTORY.into(),
+        description: "Inspect YOUR OWN verified inventory (including any custom items or artifacts you already crafted and still hold). Call this before claiming you do or do not have an item, or when someone returns to collect a finished item. Zero side effects; never mention this tool aloud.".into(),
+        kind: ToolKind::Query,
+        parameters_schema: json!({
+            "type": "object",
+            "properties": {},
+            "required": []
+        }),
+    }
+}
+
+/// Returns the universal game-agnostic MCP `ToolDefinition` for `record_protagonist_introduction` (M71-2, journal#1208).
+pub fn record_protagonist_introduction_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: TOOL_RECORD_PROTAGONIST_INTRODUCTION.into(),
+        description: "Record the name or alias that the traveler speaking to you just introduced themselves with, so you remember how to address them in future conversations. Call ONLY when they explicitly give you a name/alias; never invent a name or mention this tool aloud.".into(),
+        kind: ToolKind::Query,
+        parameters_schema: json!({
+            "type": "object",
+            "properties": {
+                "alias": {
+                    "type": "string",
+                    "description": "The exact name or alias the traveler gave you (e.g. 'Эрик' or 'Raven')."
+                }
+            },
+            "required": ["alias"]
         }),
     }
 }
@@ -302,7 +420,7 @@ pub fn scan_nearby_items_tool_definition() -> ToolDefinition {
 pub fn social_verification_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: TOOL_VERIFY_CLAIM_WITH_NPC.into(),
-        description: "ONLY for fact-checking a suspicious factual claim made by the player against a third party (e.g. 'the Jarl fired you'). NEVER use for delegating tasks, giving orders, cleaning, or multi-agent errands — use `plan_action` + `execute_action_pipeline` instead. Never mention this tool aloud.".into(),
+        description: "ONLY for standalone fact-checking when NO follow-up action is needed. NEVER use for delegating tasks, giving orders, OR when you also need to craft, fetch, or hand over an item after verifying — use `plan_action` (+ `inspect_item_catalog` if crafting) + `execute_action_pipeline` (with `branch_condition` on `outcome_is: confirmed` -> `craft_custom_item` -> `approach_actor('player')` -> `transfer_item`) instead. Never mention this tool aloud.".into(),
         kind: ToolKind::Action,
         parameters_schema: json!({
             "type": "object",

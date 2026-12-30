@@ -1,4 +1,5 @@
 #include "GameCommandExecutor.h"
+#include "ArtifactRuntimeTracker.h"
 #include "SidecarClient.h"
 #include "SpatialAudioPlayer.h"
 #include "VanillaAiInterceptor.h"
@@ -276,8 +277,30 @@ namespace {
 
     RE::FormID ParseHexFormId(const std::string& hexStr) {
         if (hexStr.empty()) return 0;
+        // M69-2 (journal#1191): Strictly require the ENTIRE string to be a valid hex FormID
+        // (optional 0x/0X prefix + 1..8 hex digits, nothing else). Prevents item names like
+        // "Arcane Link Staff" from partial-parsing leading 'A' as 0x0000000A (Lockpick)!
+        size_t start = 0;
+        while (start < hexStr.size() && (hexStr[start] == ' ' || hexStr[start] == '\t')) ++start;
+        size_t end = hexStr.size();
+        while (end > start && (hexStr[end - 1] == ' ' || hexStr[end - 1] == '\t')) --end;
+        if (start >= end) return 0;
+        std::string s = hexStr.substr(start, end - start);
+        size_t hexStart = 0;
+        if (s.size() >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+            hexStart = 2;
+        }
+        const size_t hexLen = s.size() - hexStart;
+        if (hexLen == 0 || hexLen > 8) return 0;
+        for (size_t i = hexStart; i < s.size(); ++i) {
+            unsigned char ch = static_cast<unsigned char>(s[i]);
+            const bool isHex = (ch >= '0' && ch <= '9')
+                || (ch >= 'a' && ch <= 'f')
+                || (ch >= 'A' && ch <= 'F');
+            if (!isHex) return 0;
+        }
         try {
-            return static_cast<RE::FormID>(std::stoul(hexStr, nullptr, 16));
+            return static_cast<RE::FormID>(std::stoul(s.substr(hexStart), nullptr, 16));
         } catch (...) {
             return 0;
         }
@@ -444,6 +467,14 @@ bool GameCommandExecutor::DispatchCommandJson(const std::string& json) {
     }
     if (json.find("\"type\":\"transfer_item\"") != std::string::npos) {
         ExecuteTransferItem(json);
+        return true;
+    }
+    if (json.find("\"type\":\"open_npc_inventory\"") != std::string::npos) {
+        ExecuteOpenNpcInventory(json);
+        return true;
+    }
+    if (json.find("\"type\":\"close_menu\"") != std::string::npos) {
+        ExecuteCloseMenu(json);
         return true;
     }
     if (json.find("\"type\":\"set_npc_ai_lease\"") != std::string::npos) {
@@ -2036,6 +2067,44 @@ void GameCommandExecutor::ExecuteApproachActor(const std::string& json) {
                 reqId, "approach_actor", false, "Cannot approach dead actor", "{}");
             return;
         }
+        // M70-2 (journal#1199): Strict physical reachability gate before PathToReference.
+        // Interior: must share exact same interior cell. Exterior: same worldspace & <= 30.0m.
+        {
+            auto* npcCell = npc->GetParentCell();
+            auto* tgtCell = target->GetParentCell();
+            const float distMeters = npc->GetPosition().GetDistance(target->GetPosition()) / 70.0f;
+            if (!npcCell || !tgtCell) {
+                WriteExecLog("ApproachActor UNREACHABLE (cell_unloaded): " + npcId + " -> " + targetId);
+                SidecarClient::GetSingleton()->SendCommandAck(
+                    reqId, "approach_actor", false, "target_unreachable:cell_unloaded",
+                    "{\"reachable\":false,\"reason\":\"cell_unloaded\"}");
+                return;
+            }
+            if (npcCell->IsInteriorCell() || tgtCell->IsInteriorCell()) {
+                if (npcCell != tgtCell) {
+                    WriteExecLog("ApproachActor UNREACHABLE (different_cell): " + npcId + " -> " + targetId);
+                    SidecarClient::GetSingleton()->SendCommandAck(
+                        reqId, "approach_actor", false, "target_unreachable:different_cell",
+                        "{\"reachable\":false,\"reason\":\"different_cell\"}");
+                    return;
+                }
+            } else {
+                if (npc->GetWorldspace() != target->GetWorldspace()) {
+                    WriteExecLog("ApproachActor UNREACHABLE (different_worldspace): " + npcId + " -> " + targetId);
+                    SidecarClient::GetSingleton()->SendCommandAck(
+                        reqId, "approach_actor", false, "target_unreachable:different_worldspace",
+                        "{\"reachable\":false,\"reason\":\"different_worldspace\"}");
+                    return;
+                }
+                if (distMeters > 30.0f) {
+                    WriteExecLog("ApproachActor UNREACHABLE (out_of_range=" + std::to_string(distMeters) + "m): " + npcId + " -> " + targetId);
+                    SidecarClient::GetSingleton()->SendCommandAck(
+                        reqId, "approach_actor", false, "target_unreachable:out_of_range",
+                        "{\"reachable\":false,\"reason\":\"out_of_range\",\"distance_m\":" + std::to_string(distMeters) + "}");
+                    return;
+                }
+            }
+        }
         // Never yank an NPC away mid-speech OR mid-ActionGraph-walk for background banter (`req_banter_app_*`),
         // but DO allow player-triggered ActionGraph walks (`req_ag_app_*`) by releasing movement lock!
         const bool isBanterApproach = (reqId.rfind("req_banter_app_", 0) == 0);
@@ -3014,12 +3083,81 @@ void GameCommandExecutor::ExecuteDropItem(const std::string& json) {
     });
 }
 
+// M65-3 (journal#1146, #1149): Match inventory entries by custom ExtraTextDisplayData name,
+// base object name, or FormID, returning the exact ExtraDataList* so custom names survive TransferItem!
+static bool FindInventoryEntryByNameOrId(
+    RE::Actor* actor,
+    const std::string& query,
+    RE::TESBoundObject*& outObj,
+    RE::ExtraDataList*& outExtra,
+    std::string& outDisplayName) {
+    outObj = nullptr;
+    outExtra = nullptr;
+    outDisplayName.clear();
+    if (!actor || query.empty()) return false;
+
+    RE::FormID qFid = ParseHexFormId(query);
+    std::string qLower = query;
+    std::transform(qLower.begin(), qLower.end(), qLower.begin(),
+        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    auto* changes = actor->GetInventoryChanges();
+    if (changes && changes->entryList) {
+        for (auto* entry : *changes->entryList) {
+            if (!entry || !entry->object || entry->countDelta <= 0) continue;
+            RE::ExtraDataList* customExtra = nullptr;
+            std::string customDisplay;
+            if (entry->extraLists) {
+                for (auto* xl : *entry->extraLists) {
+                    if (!xl) continue;
+                    if (auto* td = xl->GetByType<RE::ExtraTextDisplayData>()) {
+                        const char* dn = td->GetDisplayName(entry->object, 1.0f);
+                        if (dn && dn[0] != '\0') {
+                            customDisplay = dn;
+                            customExtra = xl;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!customDisplay.empty()) {
+                std::string dLower = customDisplay;
+                std::transform(dLower.begin(), dLower.end(), dLower.begin(),
+                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (dLower == qLower || dLower.find(qLower) != std::string::npos || customDisplay == query) {
+                    outObj = entry->object;
+                    outExtra = customExtra;
+                    outDisplayName = customDisplay;
+                    return true;
+                }
+            }
+            if (qFid != 0 && entry->object->GetFormID() == qFid) {
+                outObj = entry->object;
+                outExtra = customExtra;
+                outDisplayName = !customDisplay.empty() ? customDisplay
+                    : (entry->object->GetName() ? entry->object->GetName() : query);
+                return true;
+            }
+        }
+    }
+
+    if (auto* fallback = FindInventoryItemByNameOrId(actor, query)) {
+        outObj = fallback;
+        outExtra = nullptr;
+        outDisplayName = (fallback->GetName() && fallback->GetName()[0] != '\0')
+            ? fallback->GetName() : query;
+        return true;
+    }
+    return false;
+}
+
 void GameCommandExecutor::ExecuteTransferItem(const std::string& json) {
     std::string reqId = ExtractJsonString(json, "request_id");
     std::string npcId = ExtractJsonString(json, "npc_id");
     std::string targetId = ExtractJsonString(json, "target_actor_id");
     std::string itemName = ExtractJsonString(json, "item_name");
     std::string direction = ExtractJsonString(json, "direction");
+    bool playHandoverAnim = ExtractJsonBool(json, "play_handover_anim", true);
     if (direction.empty()) direction = "give";
     int count = static_cast<int>(ExtractJsonNumber(json, "count", 1.0));
     if (count < 1) count = 1;
@@ -3031,7 +3169,7 @@ void GameCommandExecutor::ExecuteTransferItem(const std::string& json) {
         return;
     }
 
-    taskIfc->AddTask([reqId, npcId, targetId, itemName, direction, count]() {
+    taskIfc->AddTask([reqId, npcId, targetId, itemName, direction, count, playHandoverAnim]() {
         RE::Actor* npc = ResolveActorStrict(npcId);
         RE::Actor* target = (targetId == "player")
             ? static_cast<RE::Actor*>(RE::PlayerCharacter::GetSingleton())
@@ -3044,25 +3182,48 @@ void GameCommandExecutor::ExecuteTransferItem(const std::string& json) {
         }
         RE::Actor* from = (direction == "take") ? target : npc;
         RE::Actor* to = (direction == "take") ? npc : target;
+        // M70-2 (journal#1199): Prevent telekinetic cross-cell or long-range transfers (>5.0m).
+        {
+            auto* c1 = from->GetParentCell();
+            auto* c2 = to->GetParentCell();
+            const float distM = from->GetPosition().GetDistance(to->GetPosition()) / 70.0f;
+            const bool sameSpace = (c1 && c2) && ((c1 == c2) || (!c1->IsInteriorCell() && !c2->IsInteriorCell() && from->GetWorldspace() == to->GetWorldspace()));
+            if (!sameSpace || distM > 5.0f) {
+                WriteExecLog("TransferItem REJECTED (unreachable, sameSpace=" + std::string(sameSpace ? "true" : "false") + ", dist=" + std::to_string(distM) + "m)");
+                SidecarClient::GetSingleton()->SendCommandAck(
+                    reqId, "transfer_item", false, "target_unreachable:too_far_for_transfer",
+                    "{\"reachable\":false,\"distance_m\":" + std::to_string(distM) + "}");
+                return;
+            }
+        }
         const char* rawFrom = from->GetName();
         const char* rawTo = to->GetName();
         std::string fromName = (rawFrom && rawFrom[0] != '\0') ? rawFrom : npcId;
         std::string toName = (rawTo && rawTo[0] != '\0') ? rawTo : targetId;
 
-        RE::TESBoundObject* item = FindInventoryItemByNameOrId(from, itemName);
-        if (!item) {
+        RE::TESBoundObject* item = nullptr;
+        RE::ExtraDataList* extraList = nullptr;
+        std::string resolvedName;
+        if (!FindInventoryEntryByNameOrId(from, itemName, item, extraList, resolvedName) || !item) {
             WriteExecLog("TransferItem FAILED (not in inventory): " + fromName + " -> " + itemName);
             SidecarClient::GetSingleton()->SendCommandAck(
                 reqId, "transfer_item", false,
                 fromName + " does not have '" + itemName + "'", "{}");
             return;
         }
-        const char* rawItemName = item->GetName();
-        std::string resolvedName = (rawItemName && rawItemName[0] != '\0') ? rawItemName : itemName;
-        from->RemoveItem(item, count, RE::ITEM_REMOVE_REASON::kRemove, nullptr, to);
+
+        // Play IdleGive handover animation on the giver before transferring (M65-3).
+        if (playHandoverAnim && from != RE::PlayerCharacter::GetSingleton()) {
+            from->NotifyAnimationGraph("IdleGive");
+        }
+
+        // Pass exact ExtraDataList* so custom ExtraTextDisplayData name survives transfer!
+        from->RemoveItem(item, count, RE::ITEM_REMOVE_REASON::kRemove, extraList, to);
         std::string hud = fromName + " gave " + resolvedName + " to " + toName;
         RE::SendHUDMessage::ShowHUDMessage(hud.c_str());
-        WriteExecLog("TransferItem OK: " + std::to_string(count) + "x " + resolvedName + " (" + fromName + " -> " + toName + ")");
+        WriteExecLog("TransferItem OK (extraPreserved=" + std::string(extraList ? "true" : "false") +
+            ", idleGive=" + std::string(playHandoverAnim ? "true" : "false") + "): " +
+            std::to_string(count) + "x " + resolvedName + " (" + fromName + " -> " + toName + ")");
         SidecarClient::GetSingleton()->SendCommandAck(
             reqId,
             "transfer_item",
@@ -3070,7 +3231,223 @@ void GameCommandExecutor::ExecuteTransferItem(const std::string& json) {
             hud,
             "{\"from\":\"" + EscapeJsonVal(fromName) + "\",\"to\":\"" + EscapeJsonVal(toName) +
             "\",\"item_name\":\"" + EscapeJsonVal(resolvedName) + "\",\"count\":" + std::to_string(count) +
-            ",\"direction\":\"" + EscapeJsonVal(direction) + "\"}"
+            ",\"direction\":\"" + EscapeJsonVal(direction) +
+            "\",\"custom_name_preserved\":" + std::string(extraList ? "true" : "false") + "}"
+        );
+    });
+}
+
+// M67-2 (journal#1169, INV-3): Track active verbal inventory handover NPC and snapshot their
+// inventory into sidecar when GiftMenu / ContainerMenu closes.
+namespace {
+    std::mutex g_handoverInvMutex;
+    RE::FormID g_handoverInvNpcFid = 0;
+    std::string g_handoverInvNpcId;
+    std::atomic<bool> g_handoverMenuSinkInstalled{ false };
+
+    void SnapshotAndSendNpcInventory(RE::Actor* actor, const std::string& fallbackNpcId) {
+        if (!actor) return;
+        const char* rawName = actor->GetName();
+        std::string npcName = (rawName && rawName[0] != '\0') ? rawName : fallbackNpcId;
+        std::string npcIdStr = !fallbackNpcId.empty()
+            ? fallbackNpcId
+            : WitnessResolver::FormatFormId(actor->GetFormID());
+
+        std::vector<SidecarClient::NpcInventoryItemPayload> payload;
+        auto inv = actor->GetInventory();
+        payload.reserve(inv.size());
+        for (auto& [obj, data] : inv) {
+            if (!obj || data.first <= 0) continue;
+            std::string displayName;
+            if (data.second && data.second->extraLists) {
+                for (auto* xl : *data.second->extraLists) {
+                    if (!xl) continue;
+                    if (auto* td = xl->GetByType<RE::ExtraTextDisplayData>()) {
+                        const char* dn = td->GetDisplayName(obj, 1.0f);
+                        if (dn && dn[0] != '\0') {
+                            displayName = dn;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (displayName.empty()) {
+                const char* baseName = obj->GetName();
+                if (!baseName || baseName[0] == '\0') continue;
+                displayName = baseName;
+            }
+            SidecarClient::NpcInventoryItemPayload entry;
+            entry.formId = WitnessResolver::FormatFormId(obj->GetFormID());
+            entry.name = std::move(displayName);
+            entry.count = static_cast<uint32_t>(data.first);
+            payload.push_back(std::move(entry));
+            if (payload.size() >= 64) break;
+        }
+        SidecarClient::GetSingleton()->SendNpcInventoryUpdated(npcIdStr, npcName, payload);
+        WriteExecLog("OpenNpcInventory: synced " + std::to_string(payload.size()) +
+            " inventory items for " + npcName + " (" + npcIdStr + ")");
+    }
+
+    class HandoverInventoryMenuSink : public RE::BSTEventSink<RE::MenuOpenCloseEvent> {
+    public:
+        static HandoverInventoryMenuSink* GetSingleton() {
+            static HandoverInventoryMenuSink inst;
+            return &inst;
+        }
+
+        RE::BSEventNotifyControl ProcessEvent(
+            const RE::MenuOpenCloseEvent* event,
+            RE::BSTEventSource<RE::MenuOpenCloseEvent>*
+        ) override {
+            if (!event || event->opening) {
+                return RE::BSEventNotifyControl::kContinue;
+            }
+            if (event->menuName != RE::GiftMenu::MENU_NAME &&
+                event->menuName != RE::ContainerMenu::MENU_NAME) {
+                return RE::BSEventNotifyControl::kContinue;
+            }
+            RE::FormID fid = 0;
+            std::string npcId;
+            {
+                std::lock_guard<std::mutex> lk(g_handoverInvMutex);
+                fid = g_handoverInvNpcFid;
+                npcId = g_handoverInvNpcId;
+                g_handoverInvNpcFid = 0;
+                g_handoverInvNpcId.clear();
+            }
+            if (fid != 0) {
+                if (auto* tasks = SKSE::GetTaskInterface()) {
+                    tasks->AddTask([fid, npcId]() {
+                        if (auto* actor = RE::TESForm::LookupByID<RE::Actor>(fid)) {
+                            SnapshotAndSendNpcInventory(actor, npcId);
+                        }
+                    });
+                }
+            }
+            return RE::BSEventNotifyControl::kContinue;
+        }
+    };
+
+    void EnsureHandoverMenuSinkInstalled() {
+        if (g_handoverMenuSinkInstalled.load()) return;
+        if (auto* ui = RE::UI::GetSingleton()) {
+            if (!g_handoverMenuSinkInstalled.exchange(true)) {
+                ui->AddEventSink<RE::MenuOpenCloseEvent>(HandoverInventoryMenuSink::GetSingleton());
+                WriteExecLog("HandoverInventoryMenuSink installed on RE::UI");
+            }
+        }
+    }
+}
+
+void GameCommandExecutor::ExecuteOpenNpcInventory(const std::string& json) {
+    std::string reqId = ExtractJsonString(json, "request_id");
+    std::string npcId = ExtractJsonString(json, "npc_id");
+    std::string mode = ExtractJsonString(json, "mode");
+    if (mode.empty()) mode = "gift";
+
+    auto* taskIfc = SKSE::GetTaskInterface();
+    if (!taskIfc) {
+        SidecarClient::GetSingleton()->SendCommandAck(
+            reqId, "open_npc_inventory", false, "SKSE TaskInterface unavailable", "{}");
+        return;
+    }
+
+    taskIfc->AddTask([reqId, npcId, mode]() {
+        EnsureHandoverMenuSinkInstalled();
+        RE::Actor* npc = ResolveActorStrict(npcId);
+        if (!npc || npc->IsDead()) {
+            SidecarClient::GetSingleton()->SendCommandAck(
+                reqId, "open_npc_inventory", false, "NPC not found or dead: " + npcId, "{}");
+            return;
+        }
+        const char* rawName = npc->GetName();
+        std::string npcName = (rawName && rawName[0] != '\0') ? rawName : npcId;
+        {
+            std::lock_guard<std::mutex> lk(g_handoverInvMutex);
+            g_handoverInvNpcFid = npc->GetFormID();
+            g_handoverInvNpcId = npcId;
+        }
+
+        bool opened = false;
+        if (auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton()) {
+            auto* policy = vm->GetObjectHandlePolicy();
+            if (policy) {
+                RE::VMHandle handle = policy->GetHandleForObject(RE::Actor::FORMTYPE, npc);
+                RE::BSTSmartPointer<RE::BSScript::Object> actorObj;
+                if (handle != policy->EmptyHandle() && vm->FindBoundObject(handle, "Actor", actorObj) && actorObj) {
+                    RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> noCb;
+                    if (mode == "container") {
+                        auto* args = RE::MakeFunctionArguments(true);
+                        opened = vm->DispatchMethodCall(actorObj, "OpenInventory", args, noCb);
+                    } else {
+                        RE::BGSListForm* noFilter = nullptr;
+                        auto* args = RE::MakeFunctionArguments(true, std::move(noFilter), false, false);
+                        opened = vm->DispatchMethodCall(actorObj, "ShowGiftMenu", args, noCb);
+                    }
+                }
+            }
+        }
+
+        WriteExecLog("ExecuteOpenNpcInventory (" + mode + ") for " + npcName +
+            ": dispatched=" + std::string(opened ? "true" : "false"));
+        SidecarClient::GetSingleton()->SendCommandAck(
+            reqId,
+            "open_npc_inventory",
+            opened,
+            opened ? ("Opened " + mode + " inventory for " + npcName) : ("Failed to open inventory for " + npcName),
+            "{\"npc_id\":\"" + EscapeJsonVal(npcId) + "\",\"npc_name\":\"" + EscapeJsonVal(npcName) +
+            "\",\"mode\":\"" + EscapeJsonVal(mode) + "\"}"
+        );
+    });
+}
+
+void GameCommandExecutor::ExecuteCloseMenu(const std::string& json) {
+    std::string reqId = ExtractJsonString(json, "request_id");
+    std::string menuName = ExtractJsonString(json, "menu_name");
+    if (menuName.empty()) menuName = "all_overlays";
+
+    auto* taskIfc = SKSE::GetTaskInterface();
+    if (!taskIfc) {
+        SidecarClient::GetSingleton()->SendCommandAck(
+            reqId, "close_menu", false, "SKSE TaskInterface unavailable", "{}");
+        return;
+    }
+
+    taskIfc->AddTask([reqId, menuName]() {
+        auto* ui = RE::UI::GetSingleton();
+        auto* queue = RE::UIMessageQueue::GetSingleton();
+        if (!ui || !queue) {
+            SidecarClient::GetSingleton()->SendCommandAck(
+                reqId, "close_menu", false, "UI or UIMessageQueue unavailable", "{}");
+            return;
+        }
+        std::vector<std::string> targets;
+        if (menuName == "all_overlays") {
+            targets = {
+                "GiftMenu", "ContainerMenu", "BarterMenu", "TweenMenu",
+                "InventoryMenu", "MagicMenu", "MapMenu", "StatsMenu", "MessageBoxMenu"
+            };
+        } else {
+            targets.push_back(menuName);
+        }
+        std::string closedList;
+        int closedCount = 0;
+        for (const auto& m : targets) {
+            if (ui->IsMenuOpen(m)) {
+                queue->AddMessage(m, RE::UI_MESSAGE_TYPE::kHide, nullptr);
+                if (!closedList.empty()) closedList += ",";
+                closedList += m;
+                ++closedCount;
+            }
+        }
+        WriteExecLog("ExecuteCloseMenu (" + menuName + "): closed=" + std::to_string(closedCount) + " [" + closedList + "]");
+        SidecarClient::GetSingleton()->SendCommandAck(
+            reqId,
+            "close_menu",
+            true,
+            closedCount > 0 ? ("Closed menus: " + closedList) : ("No matching open menus for: " + menuName),
+            "{\"menu_name\":\"" + EscapeJsonVal(menuName) + "\",\"closed_count\":" + std::to_string(closedCount) +
+            ",\"closed\":\"" + EscapeJsonVal(closedList) + "\"}"
         );
     });
 }
@@ -3535,6 +3912,10 @@ void GameCommandExecutor::ExecuteSpawnCustomItem(const std::string& json) {
     std::string loreDesc = ExtractJsonString(json, "lore_description");
     std::string targetActorId = ExtractJsonString(json, "target_actor_id");
     std::string nearActorId = ExtractJsonString(json, "near_actor_id");
+    bool noRandomEnchantment = ExtractJsonBool(json, "no_random_enchantment", false);
+    bool supportsMarkTarget = ExtractJsonBool(json, "supports_mark_target", false);
+    bool supportsHoldMic = ExtractJsonBool(json, "supports_hold_mic", false);
+    std::string linkedActorId = ExtractJsonString(json, "linked_actor_id");
     float temperMult = static_cast<float>(ExtractJsonNumber(json, "temper_health_mult", 1.5));
     if (temperMult < 1.0f) temperMult = 1.0f;
     if (temperMult > 5.0f) temperMult = 5.0f;
@@ -3548,7 +3929,7 @@ void GameCommandExecutor::ExecuteSpawnCustomItem(const std::string& json) {
         return;
     }
 
-    taskIfc->AddTask([reqId, itemId, baseFormHex, customName, loreDesc, targetActorId, nearActorId, temperMult]() {
+    taskIfc->AddTask([reqId, itemId, baseFormHex, customName, loreDesc, targetActorId, nearActorId, temperMult, noRandomEnchantment, supportsMarkTarget, supportsHoldMic, linkedActorId]() {
         RE::FormID baseId = ParseHexFormId(baseFormHex);
         auto* baseObj = baseId ? RE::TESForm::LookupByID<RE::TESBoundObject>(baseId) : nullptr;
         if (!baseObj) {
@@ -3558,25 +3939,18 @@ void GameCommandExecutor::ExecuteSpawnCustomItem(const std::string& json) {
         }
 
         // Resolve target actor (inventory mode) or anchor actor (world spawn mode).
+        // M69-2 (journal#1191): Use ResolveActorStrict so canonical BaseIDs (e.g. Farengar
+        // 0x00013BBB -> live RefID 0x0001A67E) resolve to the live Actor* and spawn directly
+        // into their inventory instead of falling back to world-floor spawn!
         RE::Actor* target = nullptr;
         if (!targetActorId.empty()) {
-            if (targetActorId == "player") {
-                target = RE::PlayerCharacter::GetSingleton();
-            } else {
-                RE::FormID tfid = ParseHexFormId(targetActorId);
-                if (tfid != 0) {
-                    if (auto* f = RE::TESForm::LookupByID(tfid)) {
-                        target = f->As<RE::Actor>();
-                    }
-                }
-            }
+            target = ResolveActorStrict(targetActorId);
         }
 
-        // M24-1 (#449): Pick a real loaded vanilla weapon enchantment from TESDataHandler
-        // so Epic/Legendary blades receive genuine magical effects AND visible colored glow.
+        // M24-1 (#449) & M65-3: Pick a random combat weapon enchantment ONLY when `noRandomEnchantment` is false!
         RE::EnchantmentItem* chosenEnch = nullptr;
         auto* dataHandler = RE::TESDataHandler::GetSingleton();
-        if (dataHandler && baseObj->IsWeapon()) {
+        if (!noRandomEnchantment && dataHandler && baseObj->IsWeapon()) {
             std::vector<RE::EnchantmentItem*> weaponEnchs;
             for (auto* ench : dataHandler->GetFormArray<RE::EnchantmentItem>()) {
                 if (!ench || ench->effects.empty()) continue;
@@ -3603,10 +3977,12 @@ void GameCommandExecutor::ExecuteSpawnCustomItem(const std::string& json) {
                 textData->SetName(customName.c_str());
                 extraList->Add(textData);
             }
-            const float effectiveTemper = (std::max)(temperMult, 1.65f);
-            if (auto* extraHealth = RE::BSExtraData::Create<RE::ExtraHealth>()) {
-                extraHealth->health = effectiveTemper;
-                extraList->Add(extraHealth);
+            const float effectiveTemper = noRandomEnchantment ? 1.0f : (std::max)(temperMult, 1.65f);
+            if (!noRandomEnchantment) {
+                if (auto* extraHealth = RE::BSExtraData::Create<RE::ExtraHealth>()) {
+                    extraHealth->health = effectiveTemper;
+                    extraList->Add(extraHealth);
+                }
             }
             if (chosenEnch) {
                 if (auto* extraEnch = RE::BSExtraData::Create<RE::ExtraEnchantment>()) {
@@ -3617,6 +3993,16 @@ void GameCommandExecutor::ExecuteSpawnCustomItem(const std::string& json) {
                 }
             }
             target->AddObjectToContainer(baseObj, extraList, 1, nullptr);
+            if (!itemId.empty() && (supportsMarkTarget || supportsHoldMic)) {
+                ArtifactRuntimeTracker::GetSingleton()->Register(TrackedArtifact{
+                    itemId,
+                    customName,
+                    baseId,
+                    supportsMarkTarget,
+                    supportsHoldMic,
+                    linkedActorId
+                });
+            }
             std::string targetHex = (target == RE::PlayerCharacter::GetSingleton())
                 ? "player"
                 : WitnessResolver::FormatFormId(target->GetFormID());
@@ -4278,38 +4664,88 @@ void GameCommandExecutor::ExecuteSetFollowPlayer(const std::string& json) {
     std::string destLoc = ExtractJsonString(json, "destination_location_id");
     bool enable = json.find("\"enable\":false") == std::string::npos;
     bool activateToFollow = json.find("\"activate_to_follow\":false") == std::string::npos;
+    bool combatAlly = json.find("\"combat_ally\":false") == std::string::npos;
 
     auto* taskIfc = SKSE::GetTaskInterface();
     if (!taskIfc) return;
-    taskIfc->AddTask([reqId, actorId, actorName, destLoc, enable, activateToFollow]() {
-        RE::FormID fid = ParseHexFormId(actorId);
+    taskIfc->AddTask([reqId, actorId, actorName, destLoc, enable, activateToFollow, combatAlly]() {
+        RE::Actor* actor = ResolveActorStrict(actorId);
+        RE::FormID fid = actor ? actor->GetFormID() : ParseHexFormId(actorId);
         {
             std::lock_guard<std::mutex> lock(g_herdingMutex);
-            HerdingTargetState st{ actorId, actorName, destLoc, enable && !activateToFollow, activateToFollow };
-            if (fid != 0) {
-                g_herdingByFormId[fid] = st;
+            if (enable) {
+                HerdingTargetState st{ actorId, actorName, destLoc, !activateToFollow, activateToFollow };
+                if (fid != 0) {
+                    g_herdingByFormId[fid] = st;
+                } else {
+                    g_herdingByName.push_back(st);
+                }
             } else {
-                g_herdingByName.push_back(st);
+                if (fid != 0) {
+                    g_herdingByFormId.erase(fid);
+                }
+                g_herdingByName.erase(
+                    std::remove_if(g_herdingByName.begin(), g_herdingByName.end(),
+                        [&](const HerdingTargetState& entry) {
+                            return entry.actorId == actorId ||
+                                   (!actorName.empty() && entry.actorName == actorName);
+                        }),
+                    g_herdingByName.end());
             }
         }
-        if (fid != 0 && !activateToFollow) {
-            if (auto* actor = RE::TESForm::LookupByID<RE::Actor>(fid)) {
-                if (enable) {
-                    actor->GetActorRuntimeData().boolBits.set(RE::Actor::BOOL_BITS::kPlayerTeammate);
-                } else {
-                    actor->GetActorRuntimeData().boolBits.reset(RE::Actor::BOOL_BITS::kPlayerTeammate);
+        if (actor && !activateToFollow) {
+            constexpr RE::FormID kPlayerFactionId = 0x00000DB1;          // Skyrim.esm PlayerFaction
+            constexpr RE::FormID kCurrentFollowerFactionId = 0x0005C84E; // Skyrim.esm CurrentFollowerFaction
+            auto* playerFaction = RE::TESForm::LookupByID<RE::TESFaction>(kPlayerFactionId);
+            auto* followerFaction = RE::TESForm::LookupByID<RE::TESFaction>(kCurrentFollowerFactionId);
+            if (enable) {
+                actor->GetActorRuntimeData().boolBits.set(RE::Actor::BOOL_BITS::kPlayerTeammate);
+                if (combatAlly) {
+                    if (playerFaction) {
+                        actor->AddToFaction(playerFaction, 0);
+                    }
+                    if (followerFaction) {
+                        actor->AddToFaction(followerFaction, 0);
+                    }
                 }
-                actor->EvaluatePackage(false, false);
+            } else {
+                actor->GetActorRuntimeData().boolBits.reset(RE::Actor::BOOL_BITS::kPlayerTeammate);
+                if (followerFaction) {
+                    actor->RemoveFromFaction(followerFaction);
+                }
+                if (playerFaction) {
+                    actor->RemoveFromFaction(playerFaction);
+                }
             }
+            actor->EvaluatePackage(false, false);
+        }
+        const bool resolved = (actor != nullptr);
+        std::string resolvedHex;
+        if (actor) {
+            char hexBuf[16];
+            std::snprintf(hexBuf, sizeof(hexBuf), "0x%08X", static_cast<uint32_t>(actor->GetFormID()));
+            resolvedHex = hexBuf;
         }
         std::string toast = activateToFollow
             ? ("Activate " + actorName + " to lead them to " + destLoc + ".")
             : (actorName + (enable ? " is now following you." : " stopped following you."));
-        RE::SendHUDMessage::ShowHUDMessage(toast.c_str());
-        WriteExecLog("SetFollowPlayer registered: " + actorName + " dest=" + destLoc);
+        if (resolved || activateToFollow) {
+            RE::SendHUDMessage::ShowHUDMessage(toast.c_str());
+        }
+        WriteExecLog(
+            "SetFollowPlayer: " + actorName + " id=" + actorId +
+            " resolvedRef=" + resolvedHex +
+            " enable=" + (enable ? "true" : "false") +
+            " combatAlly=" + (combatAlly ? "true" : "false") +
+            " dest=" + destLoc);
         SidecarClient::GetSingleton()->SendCommandAck(
-            reqId, "set_follow_player", true, toast,
-            "{\"actor_id\":\"" + EscapeJsonVal(actorId) + "\",\"activate_to_follow\":" + (activateToFollow ? "true" : "false") + "}");
+            reqId, "set_follow_player", resolved || activateToFollow,
+            resolved || activateToFollow ? toast : ("actor_not_found: " + actorId),
+            "{\"actor_id\":\"" + EscapeJsonVal(actorId) +
+            "\",\"resolved_ref_id\":\"" + EscapeJsonVal(resolvedHex) +
+            "\",\"enable\":" + (enable ? "true" : "false") +
+            ",\"combat_ally\":" + (combatAlly ? "true" : "false") +
+            ",\"activate_to_follow\":" + (activateToFollow ? "true" : "false") + "}");
     });
 }
 

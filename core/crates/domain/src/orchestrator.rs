@@ -125,6 +125,120 @@ impl LlmLane {
     }
 }
 
+/// M75-1 (journal#1247, #1248): Default 15-minute cell-wide cooldown so at most ONE NPC per
+/// settlement speaks aloud (`NpcSpeakAmbient`) about a given KG `WorldEvent`.
+pub const AMBIENT_EVENT_DEDUP_MS: u64 = 15 * 60 * 1000;
+
+const MAX_RECENT_BANTER_PER_LOCATION: usize = 8;
+
+#[derive(Default)]
+struct AmbientTopicState {
+    spoken_events: HashMap<(String, String), u64>,
+    recent_banter: HashMap<String, std::collections::VecDeque<String>>,
+    angle_counters: HashMap<String, usize>,
+}
+
+/// Thread-safe cell-wide topic deduplication & banter diversity ledger (`M75-1`, `journal#1247`, `#1248`).
+#[derive(Default)]
+pub struct AmbientTopicLedger {
+    state: RwLock<AmbientTopicState>,
+}
+
+impl AmbientTopicLedger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Attempts to claim the right to speak aloud about `event_id` in `location_id`.
+    /// Returns `true` if nobody in `location_id` spoke aloud about `event_id` within `cooldown_ms`,
+    /// or `false` if it was already spoken aloud recently (caller should stay silent).
+    pub fn claim_spoken_event(
+        &self,
+        location_id: &str,
+        event_id: &str,
+        now_wall_ms: u64,
+        cooldown_ms: u64,
+    ) -> bool {
+        let loc_key = location_id.trim().to_ascii_lowercase();
+        let ev_key = event_id.trim().to_string();
+        if loc_key.is_empty() || ev_key.is_empty() {
+            return true;
+        }
+        let Ok(mut st) = self.state.write() else {
+            return true;
+        };
+        let key = (loc_key, ev_key);
+        if let Some(&prev_ms) = st.spoken_events.get(&key)
+            && now_wall_ms.saturating_sub(prev_ms) < cooldown_ms
+        {
+            return false;
+        }
+        st.spoken_events.insert(key, now_wall_ms);
+        true
+    }
+
+    /// Returns `true` if `event_id` was already spoken aloud in `location_id` within `cooldown_ms`.
+    pub fn is_event_recently_spoken(
+        &self,
+        location_id: &str,
+        event_id: &str,
+        now_wall_ms: u64,
+        cooldown_ms: u64,
+    ) -> bool {
+        let loc_key = location_id.trim().to_ascii_lowercase();
+        let ev_key = event_id.trim().to_string();
+        if loc_key.is_empty() || ev_key.is_empty() {
+            return false;
+        }
+        self.state
+            .read()
+            .ok()
+            .and_then(|st| st.spoken_events.get(&(loc_key, ev_key)).copied())
+            .is_some_and(|prev_ms| now_wall_ms.saturating_sub(prev_ms) < cooldown_ms)
+    }
+
+    /// Appends a spoken banter line to the bounded per-location ring buffer (max 8 lines).
+    pub fn record_banter_line(&self, location_id: &str, speaker: &str, text: &str) {
+        let loc_key = location_id.trim().to_ascii_lowercase();
+        let trimmed = text.trim();
+        if loc_key.is_empty() || trimmed.is_empty() {
+            return;
+        }
+        let excerpt: String = trimmed.chars().take(120).collect();
+        let entry = format!("{}: {}", speaker.trim(), excerpt);
+        if let Ok(mut st) = self.state.write() {
+            let q = st.recent_banter.entry(loc_key).or_default();
+            q.push_back(entry);
+            while q.len() > MAX_RECENT_BANTER_PER_LOCATION {
+                q.pop_front();
+            }
+        }
+    }
+
+    /// Returns recent spoken banter lines for `location_id` (oldest -> newest).
+    pub fn recent_banter_lines(&self, location_id: &str) -> Vec<String> {
+        let loc_key = location_id.trim().to_ascii_lowercase();
+        self.state
+            .read()
+            .ok()
+            .and_then(|st| st.recent_banter.get(&loc_key).map(|q| q.iter().cloned().collect()))
+            .unwrap_or_default()
+    }
+
+    /// Returns and increments the rotating banter scene-angle counter for `location_id`.
+    pub fn next_banter_angle_index(&self, location_id: &str) -> usize {
+        let loc_key = location_id.trim().to_ascii_lowercase();
+        if let Ok(mut st) = self.state.write() {
+            let counter = st.angle_counters.entry(loc_key).or_insert(0);
+            let idx = *counter;
+            *counter = counter.wrapping_add(1);
+            idx
+        } else {
+            0
+        }
+    }
+}
+
 pub struct AgentOrchestrator {
     world_pack: Arc<WorldPack>,
     kg: Arc<dyn KnowledgeGraphPort>,
@@ -149,6 +263,13 @@ pub struct AgentOrchestrator {
     language_tracker: Arc<crate::language::LanguageTracker>,
     npc_sessions: Arc<NpcConversationStore>,
     protagonist_name: Arc<RwLock<Option<String>>>,
+    /// M71-2 (journal#1132, #1134, #1208): Epistemic per-NPC & per-city acquaintance/alias store
+    /// enforcing INV-1 (zero default save-name leak to unintroduced NPCs).
+    acquaintance: Arc<crate::acquaintance::AcquaintanceStore>,
+    /// M73-2 (journal#1223, #1225): Optional SQLite persistence port for `NpcAcquaintanceRecord`.
+    acquaintance_persistence: Arc<RwLock<Option<Arc<dyn crate::acquaintance::AcquaintanceStorePort>>>>,
+    /// M75-1 (journal#1247, #1248): Cell-wide ambient & banter topic deduplication ledger.
+    ambient_topics: Arc<AmbientTopicLedger>,
     prewarm_cache: RwLock<HashMap<EntityId, PrewarmedContext>>,
     summarize_every_turns: u32,
     turn_counters: RwLock<HashMap<EntityId, u32>>,
@@ -186,6 +307,9 @@ impl AgentOrchestrator {
             language_tracker: Arc::new(crate::language::LanguageTracker::default()),
             npc_sessions: Arc::new(NpcConversationStore::default()),
             protagonist_name: Arc::new(RwLock::new(None)),
+            acquaintance: Arc::new(crate::acquaintance::AcquaintanceStore::new()),
+            acquaintance_persistence: Arc::new(RwLock::new(None)),
+            ambient_topics: Arc::new(AmbientTopicLedger::new()),
             prewarm_cache: RwLock::new(HashMap::new()),
             summarize_every_turns: 4,
             turn_counters: RwLock::new(HashMap::new()),
@@ -279,6 +403,442 @@ impl AgentOrchestrator {
             .and_then(|g| g.clone())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "this traveler".to_string())
+    }
+
+    /// M71-2 (journal#1132, #1208, INV-1): Returns the epistemic store isolating per-NPC & per-city aliases.
+    pub fn acquaintance_store(&self) -> Arc<crate::acquaintance::AcquaintanceStore> {
+        Arc::clone(&self.acquaintance)
+    }
+
+    /// M75-1 (journal#1247, #1248): Returns the cell-wide ambient & banter topic deduplication ledger.
+    pub fn ambient_topic_ledger(&self) -> Arc<AmbientTopicLedger> {
+        Arc::clone(&self.ambient_topics)
+    }
+
+    /// M73-2 (journal#1223, #1225): Attaches durable persistence for `AcquaintanceStore` and
+    /// immediately hydrates any previously saved records from SQLite.
+    pub fn set_acquaintance_persistence(
+        &self,
+        port: Arc<dyn crate::acquaintance::AcquaintanceStorePort>,
+    ) {
+        if let Ok(records) = port.load_all_npc_acquaintances()
+            && !records.is_empty()
+        {
+            self.acquaintance.hydrate_records(records);
+        }
+        if let Ok(mut guard) = self.acquaintance_persistence.write() {
+            *guard = Some(port);
+        }
+    }
+
+    /// M73-2: Persists one `NpcAcquaintanceRecord` if a persistence port is attached.
+    async fn persist_acquaintance_record(&self, rec: &crate::acquaintance::NpcAcquaintanceRecord) {
+        let port_opt = self
+            .acquaintance_persistence
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(port) = port_opt
+            && port.upsert_npc_acquaintance(rec).is_ok()
+        {
+            self.debug_cb
+                .emit(
+                    "acquaintance:persisted",
+                    serde_json::json!({
+                        "npc_id": rec.npc_id,
+                        "known_alias": rec.known_alias,
+                        "acquainted": rec.acquainted,
+                        "rumor_aliases_count": rec.heard_rumor_aliases.len(),
+                        "conflicting_aliases_count": rec.conflicting_aliases.len(),
+                    }),
+                )
+                .await;
+        }
+    }
+
+    /// M73-2 (journal#1222, #1223, #1225): Unified 3-tier epistemic introduction pipeline:
+    /// 1. Records direct introduction & detects personal alias conflicts (`conflicting_aliases`).
+    /// 2. Scans `LivePerceptionStore::list_fresh_relative_to` within `HEARING_RADIUS_METERS`
+    ///    (`10.0m`) so nearby bystanders overhear the alias (`AliasSource::Overheard`, `Stranger`).
+    /// 3. Applies `introduction_propagation_policy(SettlementTier, notoriety)`:
+    ///    - `RemoteVillage` (or high-notoriety `Town`/`MajorCity`): emits local-only `MaxHops(0)`
+    ///      `local_introduction` `WorldEvent` (zero inter-city spread).
+    ///    - `MajorCity` nobody / `Wilderness`: emits ZERO city-wide events (`WitnessesOnly`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn process_protagonist_introduction(
+        &self,
+        primary_npc_id: &str,
+        primary_npc_name: &str,
+        alias: &str,
+        location_id: &str,
+        game_time: f64,
+        commit_id_opt: Option<&CommitId>,
+        protagonist_notoriety: f32,
+        source_label: &str,
+    ) -> Option<crate::acquaintance::NpcAcquaintanceRecord> {
+        let rec = self.acquaintance.record_introduction(
+            primary_npc_id,
+            alias,
+            location_id,
+            crate::acquaintance::AliasSource::DirectIntroduction,
+            game_time,
+        )?;
+        self.persist_acquaintance_record(&rec).await;
+        self.debug_cb
+            .emit(
+                "epistemic:acquaintance_updated",
+                serde_json::json!({
+                    "npc_id": primary_npc_id,
+                    "npc_name": primary_npc_name,
+                    "alias": rec.known_alias,
+                    "location_id": rec.location_id,
+                    "source": source_label,
+                }),
+            )
+            .await;
+
+        if !rec.conflicting_aliases.is_empty() {
+            self.debug_cb
+                .emit(
+                    "acquaintance:alias_conflict",
+                    serde_json::json!({
+                        "npc_id": primary_npc_id,
+                        "new_alias": rec.known_alias,
+                        "conflicting_aliases": rec.conflicting_aliases,
+                        "location_id": rec.location_id,
+                    }),
+                )
+                .await;
+        }
+
+        // Layer 1: Physical hearing-radius eavesdropping (<= HEARING_RADIUS_METERS = 10.0m).
+        // Each unacquainted bystander within 10m records `AliasSource::Overheard` (keeping
+        // `acquainted = false` / `Stranger`) AND receives a private Knowledge Graph node
+        // (`AclScope::Npc(bystander)` + `EpistemicProvenance::HeardNearby`) explicitly marking
+        // that they accidentally overheard the name in someone else's conversation and are NOT
+        // personally acquainted with the protagonist.
+        let is_ru = self
+            .language_tracker
+            .effective()
+            .effective_code
+            .eq_ignore_ascii_case("ru");
+        let mut witnesses = vec![primary_npc_id.to_string()];
+        let mut intro_kg_deltas: Vec<GraphDelta> = Vec::new();
+
+        // Primary NPC KG fact: protagonist personally introduced themselves (`personally_acquainted = true`).
+        if let Some(clean_alias) = rec.known_alias.as_deref() {
+            let primary_node_id = format!(
+                "direct_intro_{}_{}",
+                primary_npc_id.trim().to_ascii_lowercase(),
+                (game_time * 100.0) as i64
+            );
+            let mut primary_meta = HashMap::new();
+            primary_meta.insert(
+                "epistemic_source".into(),
+                serde_json::json!("direct_introduction"),
+            );
+            primary_meta.insert("personally_acquainted".into(), serde_json::json!(true));
+            primary_meta.insert("known_alias".into(), serde_json::json!(clean_alias));
+            primary_meta.insert("location_id".into(), serde_json::json!(location_id));
+            let (p_label, p_summary) = if is_ru {
+                (
+                    format!("Личное знакомство с путником: {clean_alias}"),
+                    format!(
+                        "Путник лично представился тебе в разговоре под именем «{clean_alias}». Вы знакомы лично."
+                    ),
+                )
+            } else {
+                (
+                    format!("Personal introduction with traveler: {clean_alias}"),
+                    format!(
+                        "The traveler personally introduced themselves to you in conversation as \"{clean_alias}\". You are personally acquainted."
+                    ),
+                )
+            };
+            intro_kg_deltas.push(GraphDelta::UpsertNode(GraphNode {
+                id: primary_node_id.clone(),
+                kind: NodeKind::PersonalFact,
+                label: p_label,
+                summary: p_summary,
+                game_time,
+                metadata: primary_meta,
+            }));
+            intro_kg_deltas.push(GraphDelta::GrantAcl(AclGrant {
+                node_id: primary_node_id,
+                scope: AclScope::Npc(primary_npc_id.to_string()),
+                known_since_game_time: game_time,
+                certainty: 1.0,
+                distortion_note: None,
+                provenance: Some(crate::model::EpistemicProvenance::SawFirsthand),
+            }));
+        }
+
+        let nearby = self.live_perception.list_fresh_relative_to(primary_npc_id);
+        for (actor, dist_m) in nearby {
+            if actor.npc_id.eq_ignore_ascii_case(primary_npc_id)
+                || actor.npc_id.eq_ignore_ascii_case("player")
+            {
+                continue;
+            }
+            let was_already_acquainted = self
+                .acquaintance
+                .get_for_npc(&actor.npc_id)
+                .map(|r| r.acquainted)
+                .unwrap_or(false);
+            if dist_m <= crate::acquaintance::HEARING_RADIUS_METERS
+                && let Some(clean_alias) = rec.known_alias.as_deref()
+                && let Some(overheard_rec) = self.acquaintance.record_overheard_alias(
+                    &actor.npc_id,
+                    clean_alias,
+                    location_id,
+                    game_time,
+                    Some(primary_npc_name),
+                )
+            {
+                witnesses.push(actor.npc_id.clone());
+                self.persist_acquaintance_record(&overheard_rec).await;
+                if !was_already_acquainted && !overheard_rec.acquainted {
+                    let node_id = format!(
+                        "overheard_name_{}_{}",
+                        actor.npc_id.trim().to_ascii_lowercase(),
+                        (game_time * 100.0) as i64
+                    );
+                    let mut metadata = HashMap::new();
+                    metadata.insert(
+                        "epistemic_source".into(),
+                        serde_json::json!("overheard_conversation"),
+                    );
+                    metadata.insert("personally_acquainted".into(), serde_json::json!(false));
+                    metadata.insert("overheard_alias".into(), serde_json::json!(clean_alias));
+                    metadata.insert("addressed_npc_id".into(), serde_json::json!(primary_npc_id));
+                    metadata.insert(
+                        "addressed_npc_name".into(),
+                        serde_json::json!(primary_npc_name),
+                    );
+                    metadata.insert("distance_m".into(), serde_json::json!(dist_m));
+                    metadata.insert("location_id".into(), serde_json::json!(location_id));
+
+                    let (label, summary) = if is_ru {
+                        (
+                            format!("Случайно услышанное имя путника: {clean_alias}"),
+                            format!(
+                                "Случайно услышал(а) в чужом разговоре (на расстоянии {dist_m:.1} м), как незнакомый путник представился «{primary_npc_name}» под именем «{clean_alias}». Лично с этим путником не знаком(а)."
+                            ),
+                        )
+                    } else {
+                        (
+                            format!("Accidentally overheard traveler's name: {clean_alias}"),
+                            format!(
+                                "Accidentally overheard in someone else's conversation ({dist_m:.1}m away) a stranger introduce themselves to {primary_npc_name} as \"{clean_alias}\". Not personally acquainted with this traveler."
+                            ),
+                        )
+                    };
+
+                    intro_kg_deltas.push(GraphDelta::UpsertNode(GraphNode {
+                        id: node_id.clone(),
+                        kind: NodeKind::PersonalFact,
+                        label,
+                        summary,
+                        game_time,
+                        metadata,
+                    }));
+                    intro_kg_deltas.push(GraphDelta::GrantAcl(AclGrant {
+                        node_id,
+                        scope: AclScope::Npc(actor.npc_id.clone()),
+                        known_since_game_time: game_time,
+                        certainty: 0.85,
+                        distortion_note: Some(if is_ru {
+                            "Услышано случайно в чужом разговоре (лично не знакомы)".into()
+                        } else {
+                            "Overheard accidentally in someone else's conversation (not personally acquainted)".into()
+                        }),
+                        provenance: Some(crate::model::EpistemicProvenance::HeardNearby {
+                            muffled_by_wall: false,
+                        }),
+                    }));
+                }
+                self.debug_cb
+                    .emit(
+                        "acquaintance:eavesdropped",
+                        serde_json::json!({
+                            "speaker_npc_id": primary_npc_id,
+                            "speaker_npc_name": primary_npc_name,
+                            "bystander_npc_id": actor.npc_id,
+                            "bystander_name": actor.npc_name,
+                            "distance_m": dist_m,
+                            "alias": clean_alias,
+                            "location_id": location_id,
+                            "kg_overheard_fact_recorded": !was_already_acquainted && !overheard_rec.acquainted,
+                        }),
+                    )
+                    .await;
+            }
+        }
+
+        let mut latest_head = commit_id_opt.cloned();
+        if !intro_kg_deltas.is_empty()
+            && let Some(parent) = latest_head.as_ref()
+            && let Ok(next_head) = self
+                .kg
+                .append_commit(
+                    parent,
+                    game_time,
+                    format!(
+                        "Protagonist introduction ({}) with {} (+ overheard bystanders)",
+                        rec.known_alias.as_deref().unwrap_or("?"),
+                        primary_npc_name
+                    ),
+                    None,
+                    intro_kg_deltas,
+                )
+                .await
+        {
+            latest_head = Some(next_head);
+        }
+
+        // Layer 2: SettlementTier gating (MaxHops(0) local talk vs WitnessesOnly).
+        let tier = self
+            .world_pack
+            .locations
+            .iter()
+            .find(|l| l.id.eq_ignore_ascii_case(location_id))
+            .map(|l| l.tier.clone())
+            .unwrap_or(crate::model::SettlementTier::MajorCity);
+        let radius = crate::acquaintance::introduction_propagation_policy(
+            tier,
+            protagonist_notoriety,
+        );
+        if radius == crate::model::PropagationRadius::MaxHops(0)
+            && let Some(head) = latest_head.as_ref()
+            && let Some(clean_alias) = rec.known_alias.as_deref()
+        {
+            let base_summary = if is_ru {
+                format!("Новый путник представился как {clean_alias} в разговоре с {primary_npc_name}.")
+            } else {
+                format!("A traveler introduced themselves as {clean_alias} while speaking with {primary_npc_name}.")
+            };
+            let stamped = crate::acquaintance::stamp_local_alias_in_summary(
+                &base_summary,
+                Some(clean_alias),
+                is_ru,
+            );
+            let ev = WorldEvent {
+                id: format!(
+                    "ev_intro_{}_{}",
+                    location_id.to_ascii_lowercase(),
+                    (game_time * 100.0) as i64
+                ),
+                event_kind: "local_introduction".to_string(),
+                actor_id: "player".to_string(),
+                location_id: location_id.to_string(),
+                game_time,
+                summary: stamped,
+                significance: 0.25,
+                perception_radius_meters: crate::acquaintance::HEARING_RADIUS_METERS,
+                perception_channel: crate::model::PerceptionChannel::Hearing,
+                propagation_radius: crate::model::PropagationRadius::MaxHops(0),
+                reputation_delta: 0.0,
+                witnesses,
+                involved_factions: Vec::new(),
+            };
+            let _ = self.record_world_event(head, ev).await;
+        }
+
+        Some(rec)
+    }
+
+    /// M73-2 (journal#1133, #1223, INV-1): Scans BlastRadius rumor nodes visible to `npc_id`
+    /// and hydrates distinct secondhand `RumoredAlias` entries without ever collapsing different
+    /// aliases into one identity.
+    pub async fn hydrate_rumored_aliases_from_knowledge(
+        &self,
+        npc_id: &str,
+        knowledge: &SubgraphView,
+        current_game_time: f64,
+    ) {
+        let grants_by_node: HashMap<&str, &AclGrant> = knowledge
+            .grants
+            .iter()
+            .map(|g| (g.node_id.as_str(), g))
+            .collect();
+
+        for node in &knowledge.nodes {
+            let Some(alias) =
+                crate::acquaintance::extract_stamped_alias_from_summary(&node.summary)
+            else {
+                continue;
+            };
+            let Some(grant) = grants_by_node.get(node.id.as_str()) else {
+                continue;
+            };
+            let (origin_location, hops) = match &grant.provenance {
+                Some(crate::model::EpistemicProvenance::RumorViaRoad {
+                    origin_location,
+                    hops,
+                    ..
+                }) => (origin_location.clone(), *hops),
+                Some(crate::model::EpistemicProvenance::RumorViaFaction { faction_id }) => {
+                    let loc = node
+                        .metadata
+                        .get("origin_location")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| node.metadata.get("location_id").and_then(|v| v.as_str()))
+                        .unwrap_or(faction_id.as_str())
+                        .to_string();
+                    (loc, 1)
+                }
+                _ => continue,
+            };
+
+            let rumor = crate::acquaintance::RumoredAlias {
+                alias: alias.clone(),
+                origin_location: origin_location.clone(),
+                event_id: node.id.clone(),
+                hops,
+                certainty: grant.certainty,
+                heard_at_game_time: current_game_time,
+            };
+            if let Some(updated) = self.acquaintance.record_rumor_alias(npc_id, rumor) {
+                self.persist_acquaintance_record(&updated).await;
+                self.debug_cb
+                    .emit(
+                        "acquaintance:rumor_alias_heard",
+                        serde_json::json!({
+                            "npc_id": npc_id,
+                            "alias": alias,
+                            "origin_location": origin_location,
+                            "event_id": node.id,
+                            "hops": hops,
+                            "certainty": grant.certainty,
+                            "total_heard_aliases": updated.heard_rumor_aliases.len(),
+                        }),
+                    )
+                    .await;
+            }
+        }
+    }
+
+    /// M71-2 (journal#1132, #1208, INV-1): Returns ONLY the alias known by `npc_id`, or a natural
+    /// stranger label if unintroduced — NEVER leaks the save file's character name!
+    pub fn protagonist_name_for_npc(&self, npc_id: &str) -> String {
+        let is_ru = self
+            .language_tracker
+            .effective()
+            .effective_code
+            .eq_ignore_ascii_case("ru");
+        self.acquaintance.protagonist_label_for_npc(npc_id, is_ru)
+    }
+
+    /// M71-2 (journal#1133, INV-1): Returns the protagonist alias known in `location_id` for
+    /// local rumor propagation (or stranger label if never introduced there).
+    pub fn protagonist_name_for_location(&self, location_id: &str) -> String {
+        let is_ru = self
+            .language_tracker
+            .effective()
+            .effective_code
+            .eq_ignore_ascii_case("ru");
+        self.acquaintance
+            .protagonist_label_for_location(location_id, is_ru)
     }
 
     pub fn with_vision(mut self, vision: Arc<dyn VisionPort>) -> Self {
@@ -613,6 +1173,7 @@ impl AgentOrchestrator {
             let mut ambient_emitted = false;
             if let Some(ref thought) = opinion.spoken_thought {
                 let mut suppress_reason: Option<String> = None;
+                let mut deduplicated = false;
                 if let Some(obs) = self.live_perception.get_fresh(&npc.id) {
                     if obs.npc_in_combat || obs.player_in_combat {
                         suppress_reason = Some("in_combat".into());
@@ -623,8 +1184,35 @@ impl AgentOrchestrator {
                         ));
                     }
                 }
+                // M75-1 (journal#1247, #1248): Cell-wide deduplication — at most ONE NPC per
+                // location speaks aloud about a given WorldEvent within AMBIENT_EVENT_DEDUP_MS
+                // (15 min). Other NPCs still store their private worldview opinion silently!
+                if suppress_reason.is_none()
+                    && !self.ambient_topics.claim_spoken_event(
+                        &npc.current_location,
+                        &opinion.event_id,
+                        current_wall_ms(),
+                        AMBIENT_EVENT_DEDUP_MS,
+                    )
+                {
+                    deduplicated = true;
+                    suppress_reason = Some("cell_topic_already_spoken".into());
+                }
 
                 if let Some(reason) = suppress_reason {
+                    if deduplicated {
+                        self.debug_cb
+                            .emit(
+                                "ambient:monologue_deduplicated",
+                                serde_json::json!({
+                                    "npc_id": npc.id,
+                                    "npc_name": npc.name,
+                                    "location_id": npc.current_location,
+                                    "event_id": opinion.event_id,
+                                }),
+                            )
+                            .await;
+                    }
                     self.debug_cb
                         .emit(
                             "ambient:monologue_suppressed",
@@ -1543,22 +2131,127 @@ impl AgentOrchestrator {
 
         let spoken_a = crate::spoken_npc_name(&npc_a.name);
         let spoken_b = crate::spoken_npc_name(&npc_b.name);
-        let gossip_prompt = if shareable_gossip.is_empty() {
-            format!("Greet {} casually in {}.", spoken_b, location_id)
-        } else {
+        let active_lang = self.language_tracker.effective().effective_code;
+        let is_ru = active_lang.eq_ignore_ascii_case("ru");
+        let now_wall = current_wall_ms();
+        let angle_idx = self.ambient_topics.next_banter_angle_index(location_id);
+        let recent_banter = self.ambient_topics.recent_banter_lines(location_id);
+
+        // M75-2 (journal#1247, #1248): Pick an organic, rotating conversation angle instead of
+        // the robotic "Greet X casually" prompt that caused repetitive greetings & news recaps.
+        let fresh_event_for_a: Option<(&str, &str)> = view_a
+            .nodes
+            .iter()
+            .rev()
+            .find(|n| {
+                n.kind == NodeKind::Event
+                    && !self.ambient_topics.is_event_recently_spoken(
+                        location_id,
+                        &n.id,
+                        now_wall,
+                        AMBIENT_EVENT_DEDUP_MS,
+                    )
+            })
+            .map(|n| (n.id.as_str(), n.summary.as_str()));
+
+        let gossip_prompt = if !shareable_gossip.is_empty() {
             let summaries: Vec<&str> = shareable_gossip
                 .iter()
                 .map(|(n, _)| n.summary.as_str())
                 .collect();
-            format!(
-                "Share this news with {}: {}",
-                spoken_b,
-                summaries.join(" | ")
-            )
+            if is_ru {
+                format!(
+                    "Расскажи {} по секрету или с живой эмоцией: {}",
+                    spoken_b,
+                    summaries.join(" | ")
+                )
+            } else {
+                format!(
+                    "Share this with {} in a vivid, personal way: {}",
+                    spoken_b,
+                    summaries.join(" | ")
+                )
+            }
+        } else if is_ru {
+            match angle_idx % 5 {
+                0 => format!(
+                    "Брось {} короткую бытовую реплику прямо с середины мысли — о своей работе, усталости, ценах на рынке, погоде, сломанной вещи, прокисшем эле или долге в таверне. НЕ здоровайся и НЕ пересказывай городские новости.",
+                    spoken_b
+                ),
+                1 => format!(
+                    "Обратись к {} исходя из ваших личных отношений: уколи, подколи, предъяви мелкую претензию, попроси простое одолжение или поспорь по-житейски. Без дежурного «Добрый день».",
+                    spoken_b
+                ),
+                2 => format!(
+                    "Поделись с {} колким или ироничным наблюдением о ком-то из местных жителей, торговцев, стражников или странных нравах в этом месте — как настоящий живой человек, а не диктор новостей.",
+                    spoken_b
+                ),
+                3 => format!(
+                    "Скажи {} что-нибудь с сухим юмором, ворчанием или неожиданной бытовой мыслью (о еде, сне, начальстве, сапогах, соседях, планах на вечер). Начинай сразу с сути, без приветствия.",
+                    spoken_b
+                ),
+                _ => {
+                    if let Some((ev_id, ev_summary)) = fresh_event_for_a {
+                        let _ = self.ambient_topics.claim_spoken_event(
+                            location_id,
+                            ev_id,
+                            now_wall,
+                            AMBIENT_EVENT_DEDUP_MS,
+                        );
+                        format!(
+                            "Упомяни в разговоре с {} свежую новость ({}) — но через личный интерес (как это ударит по твоему кошельку, делам или семье), а не как глашатай.",
+                            spoken_b, ev_summary
+                        )
+                    } else {
+                        format!(
+                            "Завяжи с {} короткий житейский разговор о деньгах, еде, семье, планах на вечер или раздражающей мелочи дня. Без приветствия и без сводки новостей.",
+                            spoken_b
+                        )
+                    }
+                }
+            }
+        } else {
+            match angle_idx % 5 {
+                0 => format!(
+                    "Start mid-thought with {} about everyday craft, sore feet, market prices, bad ale, weather, or a petty work gripe. Do NOT open with a greeting or news recap.",
+                    spoken_b
+                ),
+                1 => format!(
+                    "Speak to {} based on your personal relationship: tease, needle, ask a small favor, or start a minor personal disagreement. Skip generic greetings.",
+                    spoken_b
+                ),
+                2 => format!(
+                    "Share a sharp, ironic local observation or personal gossip with {} about another local, merchant, or guard — never sound like a town crier.",
+                    spoken_b
+                ),
+                3 => format!(
+                    "Drop a dry-humored or grumbling everyday remark to {} about food, sleep, bosses, boots, neighbors, or evening plans. Jump straight in with no greeting.",
+                    spoken_b
+                ),
+                _ => {
+                    if let Some((ev_id, ev_summary)) = fresh_event_for_a {
+                        let _ = self.ambient_topics.claim_spoken_event(
+                            location_id,
+                            ev_id,
+                            now_wall,
+                            AMBIENT_EVENT_DEDUP_MS,
+                        );
+                        format!(
+                            "Bring up a fresh event ({}) to {} strictly through your own selfish/personal angle (wallet, family, daily hassle) — not like a news bulletin.",
+                            ev_summary, spoken_b
+                        )
+                    } else {
+                        format!(
+                            "Start a brief, grounded everyday remark with {} about coin, dinner, family, or an annoying chore. No greeting, no news recap.",
+                            spoken_b
+                        )
+                    }
+                }
+            }
         };
 
-        // M14-1 (journal#300): Ground radiant NPC-to-NPC banter in each NPC's own per-NPC ACL
-        // Knowledge Graph, directed relationship edge toward their partner, and worldview opinions.
+        // M14-1 + M75-2: Ground radiant banter in per-NPC ACL KG, directed relationship,
+        // non-duplicate fresh events, and recent-banter anti-repetition ledger.
         let rel_a_to_b = self
             .kg
             .get_relationship(commit_id, npc_a_id, npc_b_id)
@@ -1580,7 +2273,7 @@ impl AgentOrchestrator {
                         String::new()
                     } else {
                         format!(
-                            " (reasons: {})",
+                            " ({})",
                             edge.reasons
                                 .iter()
                                 .rev()
@@ -1590,54 +2283,84 @@ impl AgentOrchestrator {
                                 .join("; ")
                         )
                     };
-                    lines.push(format!(
-                        "- Relationship with {partner_name}: {} (score {:.0}){reasons}",
-                        edge.tier.as_str(),
-                        edge.score
-                    ));
+                    lines.push(if is_ru {
+                        format!(
+                            "- Отношения с {partner_name}: {} (счёт {:.0}){reasons}",
+                            edge.tier.as_str(),
+                            edge.score
+                        )
+                    } else {
+                        format!(
+                            "- Relationship with {partner_name}: {} (score {:.0}){reasons}",
+                            edge.tier.as_str(),
+                            edge.score
+                        )
+                    });
                 }
-                let opinions: Vec<&str> = view
+                let fresh_events: Vec<&str> = view
                     .nodes
                     .iter()
                     .filter(|n| {
-                        n.kind == NodeKind::PersonalFact
-                            && n.metadata
-                                .get("kind")
-                                .and_then(|v| v.as_str())
-                                == Some("worldview_opinion")
+                        n.kind == NodeKind::Event
+                            && !self.ambient_topics.is_event_recently_spoken(
+                                location_id,
+                                &n.id,
+                                now_wall,
+                                AMBIENT_EVENT_DEDUP_MS,
+                            )
                     })
                     .rev()
-                    .take(3)
+                    .take(1)
                     .map(|n| n.summary.as_str())
                     .collect();
-                if !opinions.is_empty() {
-                    lines.push(format!(
-                        "- Your worldview opinions: {}",
-                        opinions.join(" | ")
-                    ));
+                if !fresh_events.is_empty() {
+                    lines.push(if is_ru {
+                        format!("- Свежая ещё не обсуждённая новость: {}", fresh_events[0])
+                    } else {
+                        format!("- Fresh undiscussed event: {}", fresh_events[0])
+                    });
                 }
-                let recent_events: Vec<&str> = view
-                    .nodes
-                    .iter()
-                    .filter(|n| n.kind == NodeKind::Event)
-                    .rev()
-                    .take(3)
-                    .map(|n| n.summary.as_str())
-                    .collect();
-                if !recent_events.is_empty() {
-                    lines.push(format!(
-                        "- Recent world events you know: {}",
-                        recent_events.join(" | ")
-                    ));
+                if !recent_banter.is_empty() {
+                    if is_ru {
+                        lines.push(format!(
+                            "- ЗАПРЕТ ПОВТОРОВ (уже звучало рядом — НЕ повторяй эти темы, образы и слова):\n  • {}",
+                            recent_banter.join("\n  • ")
+                        ));
+                    } else {
+                        lines.push(format!(
+                            "- ANTI-REPETITION (already spoken nearby — DO NOT repeat these topics or phrases):\n  • {}",
+                            recent_banter.join("\n  • ")
+                        ));
+                    }
                 }
                 if lines.is_empty() {
                     String::new()
+                } else if is_ru {
+                    format!("[КОНТЕКСТ ЖИВОГО РАЗГОВОРА NPC]\n{}", lines.join("\n"))
                 } else {
-                    format!("[RADIANT BANTER KG CONTEXT]\n{}", lines.join("\n"))
+                    format!("[RADIANT BANTER CONTEXT]\n{}", lines.join("\n"))
                 }
             };
         let aug_a = build_banter_context(&view_a, &spoken_b, rel_a_to_b.as_ref());
         let aug_b = build_banter_context(&view_b, &spoken_a, rel_b_to_a.as_ref());
+
+        let turn1_directives = if is_ru {
+            format!(
+                "1–2 коротких живых разговорных предложения (до 22 слов) в адрес {spoken_b} в локации {location_id}. \
+                 Говори строго из своего возраста, ремесла и характера (ребёнок говорит как ребёнок, торговец о деньгах и клиентах, кузнец о деле, стражник как уставший человек на смене). \
+                 ЖЁСТКИЙ ЗАПРЕТ НА AI-ШТАМПЫ: НИКОГДА не начинай с «Добрый день», «Здрав будь», «Приветствую», «Хм.», «Эх.». \
+                 НИКОГДА не используй избитые фразы «суеты хватает», «без лишней болтовни», «на вес золота», «покоя не видать», «не до скуки», «это уже не слухи, а беда», «как на пороховой бочке». \
+                 Если собеседник безымянный стражник, обращайся естественно («стражник», «приятель», без цифр и ID). Никаких *действий в звёздочках* и игровых терминов."
+            )
+        } else {
+            format!(
+                "1-2 short, vivid spoken sentences (max 22 words) to {spoken_b} in {location_id}. \
+                 Speak strictly from your actual age, trade, and temperament (a child sounds like a child, a smith like a smith, a tired guard like a real guard). \
+                 STRICT ANTI-SLOP BAN: NEVER open with 'Good day', 'Greetings', 'Hmm', 'Hmph', or 'Ah'. \
+                 NEVER use clichés like 'no rest for the wicked', 'worth its weight in gold', 'enough commotion already', 'without idle chatter', or 'that's no rumor, it's trouble'. \
+                 Address unnamed guards naturally by role only (never numbers/IDs). Zero *stage directions*, zero meta/game words."
+            )
+        };
 
         // Turn 1: NPC A speaks to NPC B
         let resp_a = self
@@ -1647,14 +2370,7 @@ impl AgentOrchestrator {
                     knowledge: view_a.clone(),
                     scene: scene.clone(),
                     user_message: gossip_prompt,
-                    system_directives: format!(
-                        "Lively, natural 1-2 sentence spoken in-world banter with {} in {}. \
-                         Sound like a real living person with emotion, warmth, humor, grumbling, or curiosity — NOT stiff or monotone. \
-                         If you know a local rumor or world event, bring it up naturally; otherwise chat about the weather, prices, your craft or shift, boredom, or wider Skyrim politics & history (the Thalmor, the Empire, the Civil War, dragons, trade). \
-                         If your partner is an unnamed guard or soldier, address them naturally by title/role only (never invent or speak numeric/hex IDs). \
-                         Zero AI-slop, zero meta/game words, no *stage directions*.",
-                        spoken_b, location_id
-                    ),
+                    system_directives: turn1_directives,
                     available_tools: vec![],
                     vision_context: None,
                     history_messages: vec![],
@@ -1671,6 +2387,27 @@ impl AgentOrchestrator {
             .await?;
         let line_a = self.sanitize_and_normalize_spoken(&resp_a.reply_text);
 
+        let turn2_user_msg = if is_ru {
+            format!("{spoken_a} говорит тебе: «{line_a}»")
+        } else {
+            format!("{spoken_a} says to you: \"{line_a}\"")
+        };
+        let turn2_directives = if is_ru {
+            format!(
+                "1–2 коротких живых разговорных предложения (до 22 слов) в ответ {spoken_a} в локации {location_id}. \
+                 ЖЁСТКОЕ ПРАВИЛО АНТИ-ЭХО: НИКОГДА не повторяй начало или формулировки реплики {spoken_a} и не поддакивай вежливо — возрази, подколи, буркни, отшутись, задай колкий вопрос или переведи разговор на свою заботу. \
+                 ЗАПРЕТ НА ШТАМПЫ: никаких «Добрый день», «Верно говоришь», «суеты хватает», «без лишней болтовни», «на вес золота», «покоя не видать», «тишина сейчас...». \
+                 Говори строго по своему возрасту и ремеслу, без *действий в звёздочках* и без цифр/ID."
+            )
+        } else {
+            format!(
+                "1-2 short, sharp spoken sentences (max 22 words) replying to {spoken_a} in {location_id}. \
+                 STRICT ANTI-ECHO RULE: NEVER mirror {spoken_a}'s opening words or politely agree — disagree, tease, grumble, deflect, crack a dry joke, or pivot to your own concern. \
+                 ANTI-SLOP BAN: never say 'Good day', 'True enough', 'worth its weight in gold', 'enough commotion', or 'without idle chatter'. \
+                 Stay true to your age/trade, zero *stage directions*, zero numeric IDs."
+            )
+        };
+
         // Turn 2: NPC B replies to NPC A
         let resp_b = self
             .invoke_llm(
@@ -1678,14 +2415,8 @@ impl AgentOrchestrator {
                     npc: npc_b.clone(),
                     knowledge: view_b.clone(),
                     scene: scene.clone(),
-                    user_message: format!("{} says: \"{}\"", spoken_a, line_a),
-                    system_directives: format!(
-                        "Lively, natural 1-2 sentence spoken in-world reply to {} in {}. \
-                         React genuinely with personality (agree, tease, complain, or add a thought) to what {} just said. \
-                         If your partner is an unnamed guard or soldier, address them naturally by title/role only (never speak numeric/hex IDs). \
-                         Zero AI-slop, zero meta/game words, no *stage directions*.",
-                        spoken_a, location_id, spoken_a
-                    ),
+                    user_message: turn2_user_msg,
+                    system_directives: turn2_directives,
                     available_tools: vec![],
                     vision_context: None,
                     history_messages: vec![],
@@ -1700,6 +2431,11 @@ impl AgentOrchestrator {
                 &npc_b.id,
             )
             .await?;
+        let line_b_clean = self.sanitize_and_normalize_spoken(&resp_b.reply_text);
+        self.ambient_topics
+            .record_banter_line(location_id, &spoken_a, &line_a);
+        self.ambient_topics
+            .record_banter_line(location_id, &spoken_b, &line_b_clean);
 
         let mut deltas = Vec::new();
 
@@ -1988,7 +2724,7 @@ impl AgentOrchestrator {
         let active_lang = self.language_tracker.effective().effective_code;
         let is_ru = active_lang.eq_ignore_ascii_case("ru");
         let lang_directive = self.language_tracker.prompt_directive();
-        let protagonist_name = self.protagonist_display_name();
+        let protagonist_name = self.protagonist_name_for_npc(&asker.id);
         let spoken_asker = crate::spoken_npc_name_for_lang(&asker.name, &active_lang);
         let spoken_target = crate::spoken_npc_name_for_lang(&target.name, &active_lang);
 
@@ -2470,6 +3206,8 @@ impl AgentOrchestrator {
         prior_history: &[crate::action_graph::PriorGraphSegment],
         handoff_dialogue_summary: &str,
         incoming_metadata: &serde_json::Value,
+        incoming_expected_artifact: Option<&serde_json::Value>,
+        incoming_authority: Option<&crate::authority::AuthorityAssessment>,
     ) -> DomainResult<Option<crate::action_graph::ActionGraphPlan>> {
         if cascade_depth > crate::action_graph::DEFAULT_MAX_CASCADE_DEPTH {
             return Ok(None);
@@ -2488,7 +3226,7 @@ impl AgentOrchestrator {
             .kg
             .query_for_npc(commit_id, &npc.id, scene.game_time_hours)
             .await?;
-        let protagonist_name = self.protagonist_display_name();
+        let protagonist_name = self.protagonist_name_for_npc(&npc.id);
         let active_lang = self.language_tracker.effective().effective_code;
         let is_ru = active_lang.eq_ignore_ascii_case("ru");
         let lang_directive = self.language_tracker.prompt_directive();
@@ -2674,11 +3412,89 @@ impl AgentOrchestrator {
                 .to_string()
         };
 
+        if let Some(auth) = incoming_authority {
+            self.debug_cb
+                .emit(
+                    "authority:assessed",
+                    serde_json::json!({
+                        "root_plan_id": root_plan_id,
+                        "to_npc_id": npc.id,
+                        "to_npc_name": npc.name,
+                        "relation": auth.relation.as_str(),
+                        "can_bind_artifact_obligation": auth.can_bind_artifact_obligation,
+                        "reason": auth.reason,
+                    }),
+                )
+                .await;
+        }
+        let is_binding_authority = incoming_authority
+            .map(|a| a.can_bind_artifact_obligation)
+            .unwrap_or(false)
+            && crate::personas::npc_crafting_role(&npc.id, &npc.name).is_some();
+
+        let expected_artifact_block = if let Some(exp_art) = incoming_expected_artifact
+            .filter(|v| !v.is_null())
+        {
+            let exp_json = serde_json::to_string_pretty(exp_art).unwrap_or_default();
+            let catalog_snippet = if let Some(role) =
+                crate::personas::npc_crafting_role(&npc.id, &npc.name)
+            {
+                let view = crate::artifacts::ArtifactCatalog::default_catalog().for_role(role);
+                let cat_json = serde_json::to_string(&view).unwrap_or_default();
+                if is_ru {
+                    format!("\nТВОЙ ДОСТУПНЫЙ КАТАЛОГ КРАФТА (используй ТОЛЬКО эти `template_id`, `triggers` и `effects`):\n{cat_json}")
+                } else {
+                    format!("\nYOUR AVAILABLE CRAFTING CATALOG (use ONLY these `template_id`, `triggers`, and `effects`):\n{cat_json}")
+                }
+            } else {
+                String::new()
+            };
+            if is_binding_authority {
+                if is_ru {
+                    format!(
+                        "\nАВТОРИТЕТНОЕ РАСПОРЯЖЕНИЕ НАЧАЛЬСТВА (`expected_artifact`, статус: {} — ОБЯЗАТЕЛЬНО К ИСПОЛНЕНИЮ):\n\
+                         ```json\n{exp_json}\n```{catalog_snippet}\n\
+                         - Собеседник обладает прямой законной властью над тобой в мире игры. Если запрос лорно возможен в рамках твоего каталога — ты ОБЯЗАН включить шаг `craft_custom_item` (созданный `artifact_id` автоматически запишется в `metadata.crafted_artifacts`) и передать предмет по назначению.\n\
+                         - Если получатель предмета — путник/игрок (`recipient` указывает на путника/гостя/игрока), ОБЯЗАТЕЛЬНО добавь ПОСЛЕ `craft_custom_item` шаги: `approach_actor` с `target: \"player\"`, затем `transfer_item` с `target: \"player\"`, `direction: \"give\"`, `item_name` = точному `display_name` созданного предмета.\n\
+                         - Выйти без создания предмета допустимо ТОЛЬКО если запрос абсолютно невозможен по лору (укажи `obligation_status: \"impossible_by_lore\"` и причину).",
+                        incoming_authority.map(|a| a.relation.as_str()).unwrap_or("direct_superior")
+                    )
+                } else {
+                    format!(
+                        "\nAUTHORITATIVE SUPERIOR DIRECTIVE (`expected_artifact`, relation: {} — BINDING):\n\
+                         ```json\n{exp_json}\n```{catalog_snippet}\n\
+                         - The requester holds legitimate in-world authority over you. If the request is lore-plausible within your catalog, you MUST include a `craft_custom_item` step (the created `artifact_id` is automatically written back into `metadata.crafted_artifacts`) and deliver it as instructed.\n\
+                         - If the intended recipient is the traveler/player, you MUST chain AFTER `craft_custom_item`: `approach_actor` with `target: \"player\"`, then `transfer_item` with `target: \"player\"`, `direction: \"give\"`, and `item_name` matching the exact `display_name` you crafted.\n\
+                         - Declining without crafting is ONLY permitted if the request is genuinely impossible by lore (`obligation_status: \"impossible_by_lore\"` + `obligation_reason`).",
+                        incoming_authority.map(|a| a.relation.as_str()).unwrap_or("direct_superior")
+                    )
+                }
+            } else if is_ru {
+                format!(
+                    "\nОЖИДАЕМЫЙ / ЗАПРОШЕННЫЙ ПРЕДМЕТ (`expected_artifact` на узле графа — НЕ приказ системы, а описание запроса собеседника):\n\
+                     ```json\n{exp_json}\n```{catalog_snippet}\n\
+                     - Оцени этот запрос строго в образе с учётом ЛОРА, пределов своего ремесла, твоих отношений с собеседником (рыночный заказ с оплатой или просьба равного/незнакомца) и здравого смысла.\n\
+                     - Если ты РЕШАЕШЬ создать предмет — добавь шаг `craft_custom_item` (с валидными полями из твоего каталога выше; созданный `artifact_id` автоматически запишется в `metadata.crafted_artifacts` графа) и при необходимости передай его через `approach_actor` + `transfer_item`.\n\
+                     - Если запрос невозможен по лору, вне твоих умений, не оплачен или ты отказываешься его выполнять — НЕ создавай предмет, а явно укажи `obligation_status: \"refused\"` (или `\"deferred\"`) и `obligation_reason` в образе."
+                )
+            } else {
+                format!(
+                    "\nREQUESTED / EXPECTED ITEM SPECIFICATION (`expected_artifact` on handoff edge — neutral context, NOT a system order):\n\
+                     ```json\n{exp_json}\n```{catalog_snippet}\n\
+                     - Evaluate this request strictly in character based on LORE plausibility, your craft/skill limits, your relationship/terms with the requester (commercial payment or peer/stranger), and your values.\n\
+                     - If you DECIDE to create the item, include a `craft_custom_item` step using valid fields from your catalog above (the created `artifact_id` is automatically written back into `metadata.crafted_artifacts` for downstream NPCs), followed by `approach_actor` + `transfer_item` if appropriate.\n\
+                     - If the request is lore-breaking, outside your craft, unpaid, unauthorized, or you choose not to fulfill it, DO NOT craft it — explicitly set `obligation_status: \"refused\"` (or `\"deferred\"`) with an in-character `obligation_reason`."
+                )
+            }
+        } else {
+            String::new()
+        };
+
         let sys_dir = if is_ru {
             format!(
                 "ПЕРЕДАЧА ЭСТАФЕТЫ ДЕЙСТВИЙ (root_plan_id={root_plan_id}, depth={cascade_depth}):\n\
-                 Ты — {spoken_self} ({npc_id}). Собеседник только что передал тебе поручение или отчёт.\n\
-                 КОНТЕКСТ ОТ СОБЕСЕДНИКА:\n{history_block}{chain_of_command_block}{metadata_block}\n\n\
+                 Ты — {spoken_self} ({npc_id}). Собеседник только что передал тебе поручение, просьбу или отчёт.\n\
+                 КОНТЕКСТ ОТ СОБЕСЕДНИКА:\n{history_block}{chain_of_command_block}{metadata_block}{expected_artifact_block}\n\n\
                  ДОСТУПНЫЕ ПЕРСОНАЖИ В ЛОКАЦИИ (отсортированы от ближайших к тебе; копируй точный `entity_id`, НИКОГДА не выдумывай `0x00000000` и не выбирай себя `{npc_id}`):\n{available_npcs_block}\n\n\
                  ДОСТУПНЫЕ ПРЕДМЕТЫ В ЛОКАЦИИ (копируй точный hex `0x...` `ref_id`, НИКОГДА не выдумывай текстовые ID):\n{available_items_block}\n\n\
                  ПРАВИЛА ПЛАНА (`execute_action_pipeline`):\n\
@@ -2696,8 +3512,8 @@ impl AgentOrchestrator {
         } else {
             format!(
                 "MULTI-AGENT ACTION GRAPH HANDOFF (root_plan_id={root_plan_id}, depth={cascade_depth}):\n\
-                 You are {spoken_self} ({npc_id}). Your immediate neighbor just approached you and handed off a task/order/report to you.\n\
-                 IMMEDIATE PREDECESSOR CONTEXT (you only know what this person directly told you):\n{history_block}{chain_of_command_block}{metadata_block}\n\n\
+                 You are {spoken_self} ({npc_id}). Your immediate neighbor just approached you with a request, order, or report.\n\
+                 IMMEDIATE PREDECESSOR CONTEXT (you only know what this person directly told you):\n{history_block}{chain_of_command_block}{metadata_block}{expected_artifact_block}\n\n\
                  AVAILABLE NPCS IN THIS LOCATION (sorted nearest-first from you; copy exact `entity_id`, NEVER invent `0x00000000` or target yourself `{npc_id}`):\n{available_npcs_block}\n\n\
                  AVAILABLE ITEMS IN THIS LOCATION (copy exact hex `0x...` `ref_id`, NEVER invent placeholder slugs):\n{available_items_block}\n\n\
                  MANDATORY COMMUNICATION CONTRACT (PASM-ENFORCED):\n\
@@ -2738,6 +3554,7 @@ impl AgentOrchestrator {
 
         let mut turn_messages: Vec<LlmMessage> = Vec::new();
         let mut confirmed_null_handoff = is_completion_report;
+        let mut artifact_obligation_reminded = false;
         for attempt in 1..=4u8 {
             let resp = self
                 .llm
@@ -2814,7 +3631,26 @@ impl AgentOrchestrator {
                             &known_actors,
                             &known_items,
                         ) {
-                            Ok(()) => Ok(nr),
+                            Ok(()) => match crate::artifacts::validate_action_pipeline_craft_steps(
+                                &call.arguments,
+                                &npc.id,
+                                &npc.name,
+                            ) {
+                                Ok(()) => Ok(nr),
+                                Err(craft_err) => {
+                                    self.debug_cb
+                                        .emit(
+                                            "artifact:validation_rejected",
+                                            serde_json::json!({
+                                                "npc_id": npc.id,
+                                                "phase": "handoff",
+                                                "reason": craft_err,
+                                            }),
+                                        )
+                                        .await;
+                                    Err(craft_err)
+                                }
+                            },
                             Err(id_err) => {
                                 unknown_id_violation = true;
                                 Err(id_err)
@@ -2832,8 +3668,164 @@ impl AgentOrchestrator {
                             cascade_depth,
                         ) {
                             Ok(mut plan) => {
+                                // M66-2 & M68-2 (journal#1156, #1162, #1180): Privilege-Gated PASM Artifact Obligation Gate.
+                                // - When `is_binding_authority == true` (DirectSuperior / InstitutionalSuperior over a crafter),
+                                //   enforce a BINDING gate: exit without `craft_custom_item` is blocked unless explicitly
+                                //   marked `obligation_status: "impossible_by_lore"`.
+                                // - Otherwise (CommercialPeer / Peer / Subordinate), keep the non-binding soft gate where
+                                //   `obligation_status: "refused" | "deferred"` exits cleanly on attempt 1.
+                                let has_craft_step = plan.nodes.iter().any(|n| {
+                                    matches!(
+                                        n.action,
+                                        crate::action_graph::ActionKind::CraftCustomItem { .. }
+                                    )
+                                });
+                                let impossible_by_lore = plan
+                                    .obligation_status
+                                    .as_deref()
+                                    .map(|s| s == "impossible_by_lore")
+                                    .unwrap_or(false);
+                                let explicitly_declined = plan
+                                    .obligation_status
+                                    .as_deref()
+                                    .map(|s| matches!(s, "refused" | "deferred" | "impossible_by_lore"))
+                                    .unwrap_or(false);
+                                if let Some(exp_art) = incoming_expected_artifact
+                                    .filter(|v| !v.is_null())
+                                {
+                                    if is_binding_authority && !has_craft_step && !impossible_by_lore && attempt < 4 {
+                                        self.debug_cb
+                                            .emit(
+                                                "action_graph:artifact_obligation_binding_enforced",
+                                                serde_json::json!({
+                                                    "root_plan_id": root_plan_id,
+                                                    "npc_id": npc.id,
+                                                    "actor_name": npc.name,
+                                                    "relation": incoming_authority.map(|a| a.relation.as_str()),
+                                                    "expected_artifact": exp_art,
+                                                    "attempt": attempt,
+                                                }),
+                                            )
+                                            .await;
+                                        let catalog_val = crate::personas::npc_crafting_role(
+                                            &npc.id,
+                                            &npc.name,
+                                        )
+                                        .map(|role| {
+                                            serde_json::to_value(
+                                                crate::artifacts::ArtifactCatalog::default_catalog()
+                                                    .for_role(role),
+                                            )
+                                            .unwrap_or(serde_json::Value::Null)
+                                        });
+                                        turn_messages.push(LlmMessage::Assistant {
+                                            content: None,
+                                            tool_calls: vec![call.clone()],
+                                        });
+                                        turn_messages.push(LlmMessage::Tool {
+                                            tool_call_id: call.id.clone(),
+                                            name: call.name.clone(),
+                                            content: serde_json::json!({
+                                                "ok": false,
+                                                "binding_artifact_obligation": true,
+                                                "authority_relation": incoming_authority.map(|a| a.relation.as_str()),
+                                                "expected_artifact": exp_art,
+                                                "crafting_catalog": catalog_val,
+                                                "instruction": "BINDING PASM ARTIFACT OBLIGATION [SUPERIOR AUTHORITY]: Your direct/institutional superior issued a binding `expected_artifact` directive. You CANNOT exit this node with a casual refusal/deferral or without crafting. Call `execute_action_pipeline` NOW including a valid `craft_custom_item` step from `crafting_catalog` (plus `approach_actor` + `transfer_item` if delivering it). Only if the requested item is genuinely impossible by lore may you set `obligation_status: \"impossible_by_lore\"` with `obligation_reason`."
+                                            })
+                                            .to_string(),
+                                        });
+                                        continue;
+                                    }
+                                    if !is_binding_authority
+                                        && !has_craft_step
+                                        && !explicitly_declined
+                                        && !artifact_obligation_reminded
+                                        && attempt < 4
+                                    {
+                                        artifact_obligation_reminded = true;
+                                        self.debug_cb
+                                            .emit(
+                                                "action_graph:artifact_obligation_gate_triggered",
+                                                serde_json::json!({
+                                                    "root_plan_id": root_plan_id,
+                                                    "npc_id": npc.id,
+                                                    "actor_name": npc.name,
+                                                    "expected_artifact": exp_art,
+                                                    "attempt": attempt,
+                                                }),
+                                            )
+                                            .await;
+                                        let catalog_val = crate::personas::npc_crafting_role(
+                                            &npc.id,
+                                            &npc.name,
+                                        )
+                                        .map(|role| {
+                                            serde_json::to_value(
+                                                crate::artifacts::ArtifactCatalog::default_catalog()
+                                                    .for_role(role),
+                                            )
+                                            .unwrap_or(serde_json::Value::Null)
+                                        });
+                                        turn_messages.push(LlmMessage::Assistant {
+                                            content: None,
+                                            tool_calls: vec![call.clone()],
+                                        });
+                                        turn_messages.push(LlmMessage::Tool {
+                                            tool_call_id: call.id.clone(),
+                                            name: call.name.clone(),
+                                            content: serde_json::json!({
+                                                "ok": false,
+                                                "artifact_obligation_check": true,
+                                                "expected_artifact": exp_art,
+                                                "crafting_catalog": catalog_val,
+                                                "instruction": "PASM ARTIFACT EXPECTATION CHECK (neutral, non-coercive): The incoming handoff mentions an expected item/artifact (`expected_artifact` above), but your submitted plan neither creates it (`craft_custom_item`) nor explicitly declines/defers it. Evaluate strictly in character (lore plausibility, your craft limits, relationship/payment terms): (1) If you choose to create the item, call `execute_action_pipeline` again with a `craft_custom_item` step using valid fields from `crafting_catalog` (the created `artifact_id` will automatically be written into `metadata.crafted_artifacts`). (2) If you choose NOT to create it (e.g. lore-impossible, outside your craft, unpaid, or unauthorized), call `execute_action_pipeline` again with `obligation_status: \"refused\"` (or `\"deferred\"`) and a brief in-character `obligation_reason`."
+                                            })
+                                            .to_string(),
+                                        });
+                                        continue;
+                                    }
+                                    if has_craft_step {
+                                        self.debug_cb
+                                            .emit(
+                                                "action_graph:artifact_obligation_fulfilled",
+                                                serde_json::json!({
+                                                    "root_plan_id": root_plan_id,
+                                                    "plan_id": plan.plan_id,
+                                                    "npc_id": npc.id,
+                                                    "attempt": attempt,
+                                                }),
+                                            )
+                                            .await;
+                                    } else if explicitly_declined {
+                                        self.debug_cb
+                                            .emit(
+                                                "action_graph:artifact_obligation_declined",
+                                                serde_json::json!({
+                                                    "root_plan_id": root_plan_id,
+                                                    "plan_id": plan.plan_id,
+                                                    "npc_id": npc.id,
+                                                    "obligation_status": plan.obligation_status,
+                                                    "obligation_reason": plan.obligation_reason,
+                                                    "attempt": attempt,
+                                                }),
+                                            )
+                                            .await;
+                                    }
+                                }
+
+                                let is_self_contained_artifact_resolution = (has_craft_step
+                                    || explicitly_declined)
+                                    && !plan.nodes.iter().any(|n| {
+                                        matches!(
+                                            n.action,
+                                            crate::action_graph::ActionKind::TalkToNpc { .. }
+                                                | crate::action_graph::ActionKind::CallActorOver { .. }
+                                        )
+                                    });
                                 if plan.next_responsible.is_none()
                                     && !confirmed_null_handoff
+                                    && !is_self_contained_artifact_resolution
                                     && attempt < 4
                                 {
                                     confirmed_null_handoff = true;
@@ -3095,6 +4087,115 @@ impl AgentOrchestrator {
                 })
                 .to_string(),
             },
+            crate::behavior_protocols::TOOL_RECORD_PROTAGONIST_INTRODUCTION => {
+                let alias = call
+                    .arguments
+                    .get("alias")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let head_opt = self.kg.head().await.ok().flatten();
+                if let Some(rec) = self
+                    .process_protagonist_introduction(
+                        &npc.id,
+                        &npc.name,
+                        alias,
+                        &npc.current_location,
+                        0.0,
+                        head_opt.as_ref(),
+                        0.0,
+                        "mcp_tool",
+                    )
+                    .await
+                {
+                    serde_json::json!({
+                        "ok": true,
+                        "recorded_alias": rec.known_alias,
+                        "npc_id": npc.id,
+                        "conflicting_aliases": rec.conflicting_aliases,
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({
+                        "ok": false,
+                        "error": "invalid_or_empty_alias"
+                    })
+                    .to_string()
+                }
+            }
+            crate::behavior_protocols::TOOL_INSPECT_MY_INVENTORY => {
+                let items = self.live_perception.get_npc_inventory(&npc.id);
+                let summary = self
+                    .live_perception
+                    .format_npc_inventory_summary(&npc.id)
+                    .unwrap_or_else(|| "empty".to_string());
+                self.debug_cb
+                    .emit(
+                        "inventory:self_inspected",
+                        serde_json::json!({
+                            "npc_id": npc.id,
+                            "npc_name": npc.name,
+                            "items_count": items.len(),
+                            "summary": summary,
+                        }),
+                    )
+                    .await;
+                serde_json::json!({
+                    "ok": true,
+                    "npc_id": npc.id,
+                    "items_count": items.len(),
+                    "items": items,
+                    "summary": summary,
+                    "note": "If you already hold a crafted item requested by the speaker, deliver it via `execute_action_pipeline` (`approach_actor` -> `transfer_item`) instead of crafting a duplicate."
+                })
+                .to_string()
+            }
+            crate::behavior_protocols::TOOL_INSPECT_ITEM_CATALOG => {
+                let category_filter = call
+                    .arguments
+                    .get("category")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty());
+                let catalog = crate::artifacts::ArtifactCatalog::default_catalog();
+                if let Some(role) = crate::personas::npc_crafting_role(&npc.id, &npc.name) {
+                    let mut view = catalog.for_role(role);
+                    if let Some(ref cat) = category_filter {
+                        view.templates.retain(|t| {
+                            serde_json::to_string(&t.category)
+                                .unwrap_or_default()
+                                .trim_matches('"')
+                                .eq_ignore_ascii_case(cat)
+                        });
+                    }
+                    self.debug_cb
+                        .emit(
+                            "artifact:catalog_queried",
+                            serde_json::json!({
+                                "npc_id": npc.id,
+                                "npc_name": npc.name,
+                                "role": role.as_str(),
+                                "templates_count": view.templates.len(),
+                                "behaviors_count": view.behaviors.len(),
+                            }),
+                        )
+                        .await;
+                    serde_json::json!({
+                        "ok": true,
+                        "role": role.as_str(),
+                        "templates": view.templates,
+                        "behaviors": view.behaviors,
+                        "usage": "Use `craft_custom_item` inside `execute_action_pipeline` with an exact `template_id`, supported `triggers`, and authorized `effects` from above. Then add `approach_actor`('player') + `transfer_item` to hand the crafted item to the player."
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({
+                        "ok": false,
+                        "error": "Your character does not have a crafting profession and cannot craft custom artifacts."
+                    })
+                    .to_string()
+                }
+            }
             crate::behavior_protocols::TOOL_PLAN_ACTION => {
                 let intent = call
                     .arguments
@@ -3108,15 +4209,27 @@ impl AgentOrchestrator {
                 let nearest_actor_dist_m = fresh_actors
                     .first()
                     .map(|(_, d)| (*d * 10.0).round() / 10.0);
+                let caller_auth_snap = self.live_perception.get_authority_snapshot(&npc.id);
                 let actors: Vec<serde_json::Value> = fresh_actors
                     .into_iter()
                     .map(|(obs, dist_m)| {
                         let rounded = (dist_m * 10.0).round() / 10.0;
+                        let target_auth_snap = self.live_perception.get_authority_snapshot(&obs.npc_id);
+                        let assessment = crate::authority::resolve_social_authority(
+                            &npc.id,
+                            &obs.npc_id,
+                            caller_auth_snap.as_ref(),
+                            target_auth_snap.as_ref(),
+                            Some(&npc),
+                            None,
+                        );
                         serde_json::json!({
                             "entity_type": "npc",
                             "entity_id": obs.npc_id,
                             "name": obs.npc_name,
                             "distance_meters": rounded,
+                            "authority_relation": assessment.relation.as_str(),
+                            "can_bind_artifact_obligation": assessment.can_bind_artifact_obligation,
                         })
                     })
                     .collect();
@@ -3173,17 +4286,55 @@ impl AgentOrchestrator {
                         }),
                     )
                     .await;
-                serde_json::json!({
+                let crafting_catalog =
+                    if let Some(role) = crate::personas::npc_crafting_role(&npc.id, &npc.name) {
+                        let view = crate::artifacts::ArtifactCatalog::default_catalog().for_role(role);
+                        self.debug_cb
+                            .emit(
+                                "artifact:catalog_queried",
+                                serde_json::json!({
+                                    "npc_id": npc.id,
+                                    "npc_name": npc.name,
+                                    "role": role.as_str(),
+                                    "via": "plan_action",
+                                    "templates_count": view.templates.len(),
+                                    "behaviors_count": view.behaviors.len(),
+                                }),
+                            )
+                            .await;
+                        serde_json::to_value(view).ok()
+                    } else {
+                        None
+                    };
+                let (player_reachable, player_dist_m, player_reach_reason) = self
+                    .live_perception
+                    .is_player_physically_reachable(&npc.id);
+                let mut plan_obs = serde_json::json!({
                     "ok": true,
                     "intent": intent,
                     "your_own_id_do_not_target_self": npc.id,
+                    "player_reachable": player_reachable,
+                    "player_distance_meters": player_dist_m.map(|d| (d * 10.0).round() / 10.0),
+                    "player_reachability_reason": player_reach_reason,
                     "pasm_action_graph_manual": crate::behavior_protocols::ACTION_GRAPH_PASM_MANUAL,
                     "nearby_actors": actors,
                     "nearby_items": items,
                     "nearby_items_total_in_cell": total_items_in_scope,
                     "next_step": "Now call `execute_action_pipeline` following the exact schema and mandatory `next_responsible` contract above. `nearby_actors` and `nearby_items` are sorted NEAREST-FIRST from YOU (`distance_meters` = distance from YOUR position) — prefer the closest suitable guard/NPC instead of walking across the hall. IMPORTANT: Populate optional `metadata` ONLY with descriptive WORLD OBJECTS/ITEMS (`ref_id`, `name`, `description`, `purpose`) — NEVER put subjects/NPCs or routing fields (`target_cleaner`, `messenger`, `assignee`, `next_actor`) in `metadata`."
-                })
-                .to_string()
+                });
+                if let (Some(obj), Some(cat)) = (plan_obs.as_object_mut(), crafting_catalog) {
+                    obj.insert("crafting_catalog".into(), cat);
+                }
+                let my_inv = self.live_perception.get_npc_inventory(&npc.id);
+                if !my_inv.is_empty()
+                    && let Some(obj) = plan_obs.as_object_mut()
+                {
+                    obj.insert(
+                        "my_inventory".into(),
+                        serde_json::to_value(&my_inv).unwrap_or(serde_json::Value::Null),
+                    );
+                }
+                plan_obs.to_string()
             }
             crate::behavior_protocols::TOOL_SCAN_NEARBY_ACTORS => {
                 let radius = call
@@ -3694,7 +4845,7 @@ impl AgentOrchestrator {
             )
             .await;
 
-        let protagonist_name = self.protagonist_display_name();
+        let protagonist_name = self.protagonist_name_for_npc(&npc.id);
         let active_lang = self.language_tracker.effective().effective_code;
         let proactive_directives = if active_lang.eq_ignore_ascii_case("ru") {
             "Произнеси короткую естественную реплику в образе по своему напоминанию."
@@ -3983,6 +5134,13 @@ impl AgentOrchestrator {
             system_directives.push(' ');
             system_directives.push_str(tag);
         }
+        // M67-1 (journal#1169, INV-3): Inject live verified NPC inventory when synced from game
+        // (e.g. after player places requested crafting components into the NPC's inventory).
+        if let Some(inv_summary) = self.live_perception.format_npc_inventory_summary(&npc.id) {
+            system_directives.push_str(&format!(
+                " [MY VERIFIED INVENTORY (INV-3 — items currently in your possession): {inv_summary}]"
+            ));
+        }
 
         // 4. Generalized Multi-Step PASM Communication Iteration + Bounded Agentic Tool Loop
         //    ([Pre-Speech Query Tools] -> Speak -> [Post-Speech ActionDecision Tools])
@@ -4003,8 +5161,42 @@ impl AgentOrchestrator {
                 .await;
         }
 
-        let protagonist_name = self.protagonist_display_name();
+        // M71-2 + M73-2 (journal#1132, #1134, #1208, #1223, INV-1): Deterministic self-introduction
+        // capture (with hearing-radius eavesdropping & SettlementTier gating), BlastRadius rumored
+        // alias hydration (non-collapsed), and relationship-tiered social stance injection.
         let active_lang = self.language_tracker.effective().effective_code;
+        let is_ru = active_lang.eq_ignore_ascii_case("ru");
+        let protagonist_notoriety = knowledge
+            .reputation
+            .as_ref()
+            .map(|r| r.global.abs().max(r.local.abs()) / 100.0)
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+        if matches!(mode, InputMode::Speech)
+            && let Some(intro_alias) = crate::acquaintance::extract_self_introduction_alias(text)
+        {
+            let _ = self
+                .process_protagonist_introduction(
+                    &npc.id,
+                    &npc.name,
+                    &intro_alias,
+                    &scene.location_id,
+                    scene.game_time_hours,
+                    Some(commit_id),
+                    protagonist_notoriety,
+                    "speech_extractor",
+                )
+                .await;
+        }
+        self.hydrate_rumored_aliases_from_knowledge(&npc.id, &knowledge, scene.game_time_hours)
+            .await;
+        let stance_block = self
+            .acquaintance
+            .format_stance_prompt_block(&npc.id, npc.player_relationship, is_ru);
+        system_directives.push('\n');
+        system_directives.push_str(&stance_block);
+
+        let protagonist_name = self.protagonist_name_for_npc(&npc.id);
         let rendered_prompt = self.prompt_engine.compose_with_protagonist_and_lang(
             &npc,
             &knowledge,
@@ -4091,7 +5283,12 @@ impl AgentOrchestrator {
 
         for step in 1..=max_iteration_steps {
             let has_plan_action_obs = turn_messages.iter().any(|m| {
-                matches!(m, LlmMessage::Tool { name, .. } if name == crate::behavior_protocols::TOOL_PLAN_ACTION)
+                matches!(
+                    m,
+                    LlmMessage::Tool { name, .. }
+                        if name == crate::behavior_protocols::TOOL_PLAN_ACTION
+                            || name == crate::behavior_protocols::TOOL_INSPECT_ITEM_CATALOG
+                )
             });
             let effective_turn_budget = if has_plan_action_obs {
                 budget.max_context_chars.max(16_000)
@@ -4244,6 +5441,14 @@ impl AgentOrchestrator {
                                 }
                             })
                             .or_else(|| {
+                                crate::artifacts::validate_action_pipeline_craft_steps(
+                                    &call.arguments,
+                                    &npc.id,
+                                    &npc.name,
+                                )
+                                .err()
+                            })
+                            .or_else(|| {
                                 crate::action_graph::parse_action_graph_plan(
                                     &npc.id,
                                     &call.arguments,
@@ -4308,10 +5513,31 @@ impl AgentOrchestrator {
                             });
                             continue;
                         }
+                        let is_self_contained_player_delivery = call
+                            .arguments
+                            .get("steps")
+                            .and_then(|s| s.as_array())
+                            .map(|arr| {
+                                let has_craft_or_give = arr.iter().any(|st| {
+                                    matches!(
+                                        st.get("kind").and_then(|v| v.as_str()),
+                                        Some("craft_custom_item") | Some("transfer_item")
+                                    )
+                                });
+                                let has_npc_talk = arr.iter().any(|st| {
+                                    matches!(
+                                        st.get("kind").and_then(|v| v.as_str()),
+                                        Some("talk_to_npc") | Some("call_actor_over")
+                                    )
+                                });
+                                has_craft_or_give && !has_npc_talk
+                            })
+                            .unwrap_or(false);
                         if matches!(
                             call.arguments.get("next_responsible"),
                             None | Some(serde_json::Value::Null)
                         ) && !confirmed_null_handoff
+                            && !is_self_contained_player_delivery
                             && step < max_iteration_steps
                         {
                             confirmed_null_handoff = true;
@@ -4464,6 +5690,23 @@ impl AgentOrchestrator {
                                     }),
                                 )
                                 .await;
+                            if let GameCommand::OpenNpcInventory {
+                                ref request_id,
+                                ref npc_id,
+                                ref mode,
+                            } = cmd
+                            {
+                                self.debug_cb
+                                    .emit(
+                                        "inventory:open_requested",
+                                        serde_json::json!({
+                                            "request_id": request_id,
+                                            "npc_id": npc_id,
+                                            "mode": mode,
+                                        }),
+                                    )
+                                    .await;
+                            }
                             commands.push(cmd);
                         }
                         Err(err) => {
@@ -4481,6 +5724,18 @@ impl AgentOrchestrator {
                         content: None,
                         tool_calls: llm_resp.tool_calls.clone(),
                     });
+                    for call in &llm_resp.tool_calls {
+                        let already_has = contract_retry_msgs.iter().any(|m| {
+                            matches!(m, LlmMessage::Tool { tool_call_id, .. } if tool_call_id == &call.id)
+                        });
+                        if !already_has {
+                            contract_retry_msgs.push(LlmMessage::Tool {
+                                tool_call_id: call.id.clone(),
+                                name: call.name.clone(),
+                                content: serde_json::json!({ "ok": true }).to_string(),
+                            });
+                        }
+                    }
                     turn_messages.extend(contract_retry_msgs);
                     continue;
                 }
@@ -4506,7 +5761,9 @@ impl AgentOrchestrator {
                         // `plan_action` returns the full Action Graph PASM manual (`next_responsible` contract)
                         // plus all cell-scoped `nearby_actors` and `nearby_items` (~3.5–8 KB). Truncating it to
                         // 600 chars chops off the entire contract and entity list, causing `next_responsible: null`.
-                        let effective_max_chars = if call.name == "plan_action" {
+                        let effective_max_chars = if call.name == "plan_action"
+                            || call.name == crate::behavior_protocols::TOOL_INSPECT_ITEM_CATALOG
+                        {
                             budget.max_tool_observation_chars.max(12_000)
                         } else {
                             budget.max_tool_observation_chars
@@ -4664,6 +5921,14 @@ impl AgentOrchestrator {
                                         Some(e)
                                     }
                                 }
+                            })
+                            .or_else(|| {
+                                crate::artifacts::validate_action_pipeline_craft_steps(
+                                    &call.arguments,
+                                    &npc.id,
+                                    &npc.name,
+                                )
+                                .err()
                             });
                         if let Some(contract_err) = contract_err_opt {
                             if unknown_id_violation {
@@ -4703,10 +5968,31 @@ impl AgentOrchestrator {
                             });
                             continue;
                         }
+                        let is_self_contained_player_delivery = call
+                            .arguments
+                            .get("steps")
+                            .and_then(|s| s.as_array())
+                            .map(|arr| {
+                                let has_craft_or_give = arr.iter().any(|st| {
+                                    matches!(
+                                        st.get("kind").and_then(|v| v.as_str()),
+                                        Some("craft_custom_item") | Some("transfer_item")
+                                    )
+                                });
+                                let has_npc_talk = arr.iter().any(|st| {
+                                    matches!(
+                                        st.get("kind").and_then(|v| v.as_str()),
+                                        Some("talk_to_npc") | Some("call_actor_over")
+                                    )
+                                });
+                                has_craft_or_give && !has_npc_talk
+                            })
+                            .unwrap_or(false);
                         if matches!(
                             call.arguments.get("next_responsible"),
                             None | Some(serde_json::Value::Null)
                         ) && !confirmed_null_handoff
+                            && !is_self_contained_player_delivery
                             && step < max_iteration_steps
                         {
                             confirmed_null_handoff = true;
@@ -4772,6 +6058,23 @@ impl AgentOrchestrator {
                                     }),
                                 )
                                 .await;
+                            if let GameCommand::OpenNpcInventory {
+                                ref request_id,
+                                ref npc_id,
+                                ref mode,
+                            } = cmd
+                            {
+                                self.debug_cb
+                                    .emit(
+                                        "inventory:open_requested",
+                                        serde_json::json!({
+                                            "request_id": request_id,
+                                            "npc_id": npc_id,
+                                            "mode": mode,
+                                        }),
+                                    )
+                                    .await;
+                            }
                             commands.push(cmd);
                             called_side_effect = true;
                             executed_side_effect_tools += 1;
@@ -5183,7 +6486,7 @@ impl AgentOrchestrator {
             .get_fresh(npc_id)
             .and_then(|live_obs| format_anomaly_tag(&live_obs));
 
-        let protagonist_name = self.protagonist_display_name();
+        let protagonist_name = self.protagonist_name_for_npc(&npc.id);
         let active_lang = self.language_tracker.effective().effective_code;
         let rendered_prompt = self.prompt_engine.compose_with_protagonist_and_lang(
             &npc,
@@ -5537,11 +6840,25 @@ pub(crate) fn classify_dialogue_outcome(
         return (DialogueOutcomeTag::Denied, None);
     }
 
-    if lower.contains("да, это правда")
+    if lower.starts_with("да.")
+        || lower.starts_with("да,")
+        || lower.starts_with("да!")
+        || lower.contains("да, это правда")
         || lower.contains("подтверждаю")
         || lower.contains("верно")
+        || lower.contains("разрешаю")
+        || lower.contains("я разрешил")
+        || lower.contains("делай ")
+        || lower.contains("выдай ему")
+        || lower.contains("выдай ей")
+        || lower.contains("мой приказ")
+        || lower.starts_with("yes.")
+        || lower.starts_with("yes,")
+        || lower.starts_with("yes!")
         || lower.contains("yes, it's true")
         || lower.contains("i did")
+        || lower.contains("i authorized")
+        || lower.contains("go ahead")
         || lower.contains("confirmed")
     {
         return (DialogueOutcomeTag::Confirmed, None);

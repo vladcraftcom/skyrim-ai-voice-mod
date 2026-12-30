@@ -49,12 +49,19 @@ impl HandoffEntityType {
     }
 }
 
+/// Hard upper bound on serialized `HandoffTarget::expected_artifact` JSON bytes (M66-1, journal#1156, #1157).
+pub const MAX_EXPECTED_ARTIFACT_BYTES: usize = 2048;
+
 /// Mandatory typed handoff target identifying which entity owns the next segment
 /// of a shared multi-agent Action Graph (`journal#1048`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffTarget {
     pub entity_type: HandoffEntityType,
     pub entity_id: String,
+    /// Optional free-form JSON describing an expected item/artifact and its characteristics
+    /// for the next responsible party to evaluate in character (`journal#1156`, `#1157`, `#1162`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_artifact: Option<serde_json::Value>,
 }
 
 /// Compact summary of one previously executed segment in a multi-agent shared Action Graph,
@@ -299,6 +306,26 @@ pub enum ActionKind {
         #[serde(default)]
         direction: TransferDirection,
     },
+    /// Open this actor's native gift/container handover inventory UI so the player can
+    /// physically place items into the actor's inventory (M67-1, journal#1169).
+    OpenNpcInventory {
+        #[serde(default = "default_open_inventory_mode")]
+        mode: String,
+    },
+    /// Craft a custom AI artifact in the executing actor's inventory from the pre-registered
+    /// `ArtifactCatalog` (`inspect_item_catalog`, M65).
+    CraftCustomItem {
+        template_id: String,
+        display_name: String,
+        #[serde(default)]
+        lore_description: String,
+        #[serde(default)]
+        triggers: Vec<crate::artifacts::ArtifactTriggerKind>,
+        #[serde(default)]
+        effects: Vec<crate::artifacts::ArtifactEffectKind>,
+        #[serde(default)]
+        target_actor_id: Option<String>,
+    },
     /// Give or request currency with another actor (`player` or NPC).
     TransferCurrency {
         target: String,
@@ -317,6 +344,18 @@ pub enum ActionKind {
         #[serde(default = "default_wait_seconds")]
         seconds: u32,
     },
+    /// M72 (journal#1215, #960): Join the player as an active companion/follower
+    /// (optionally fighting alongside the player as a combat ally).
+    RecruitCompanion {
+        #[serde(default = "default_combat_ally")]
+        combat_ally: bool,
+    },
+    /// M72 (journal#1215, #960): Leave the player's party and return to normal home AI schedule.
+    DismissCompanion,
+}
+
+fn default_combat_ally() -> bool {
+    true
 }
 
 fn default_scan_radius() -> f32 {
@@ -349,6 +388,10 @@ fn default_flee_distance() -> f32 {
 
 fn default_wait_seconds() -> u32 {
     3
+}
+
+fn default_open_inventory_mode() -> String {
+    "gift".to_string()
 }
 
 /// Single node inside a directed acyclic `ActionGraphPlan`.
@@ -394,8 +437,137 @@ pub struct ActionGraphPlan {
     /// readable and writable by initiating and downstream NPCs across handoffs (`journal#1114`, `#1119`).
     #[serde(default)]
     pub metadata: serde_json::Value,
+    /// Optional explicit resolution when declining or deferring an incoming `expected_artifact`
+    /// (`"refused"` or `"deferred"`) while preserving full NPC agency (`journal#1141`, `#1156`, `#1162`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obligation_status: Option<String>,
+    /// Optional in-character reason accompanying `obligation_status` (`journal#1156`, `#1162`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obligation_reason: Option<String>,
     pub entry_node_id: String,
     pub nodes: Vec<ActionNode>,
+}
+
+/// Sanitizes an optional free-form JSON `expected_artifact` specification and enforces
+/// `MAX_EXPECTED_ARTIFACT_BYTES` gracefully (`journal#1156`, `#1157`).
+pub fn sanitize_expected_artifact(raw: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+    let val = raw?;
+    if val.is_null() {
+        return None;
+    }
+    if serde_json::to_string(val)
+        .map(|s| s.len() <= MAX_EXPECTED_ARTIFACT_BYTES)
+        .unwrap_or(false)
+    {
+        return Some(val.clone());
+    }
+    match val {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                out.insert(k.clone(), v.clone());
+                let candidate = serde_json::Value::Object(out.clone());
+                if serde_json::to_string(&candidate)
+                    .map(|s| s.len() > MAX_EXPECTED_ARTIFACT_BYTES)
+                    .unwrap_or(true)
+                {
+                    out.remove(k);
+                }
+            }
+            if out.is_empty() {
+                None
+            } else {
+                Some(serde_json::Value::Object(out))
+            }
+        }
+        serde_json::Value::String(s) => {
+            let truncated: String = s.chars().take(MAX_EXPECTED_ARTIFACT_BYTES / 2).collect();
+            Some(serde_json::Value::String(truncated))
+        }
+        _ => None,
+    }
+}
+
+/// Appends a newly crafted `ArtifactInstance` summary into `metadata["crafted_artifacts"]`
+/// so downstream NPCs in the shared Action Graph automatically receive the exact `artifact_id`,
+/// `display_name`, `template_id`, `lore_description`, `owner_actor_id`, and `linked_actor_id`
+/// (`M66-1`, `journal#1157`).
+pub fn append_crafted_artifact_to_metadata(
+    metadata: &mut serde_json::Value,
+    instance: &crate::artifacts::ArtifactInstance,
+) {
+    let entry = serde_json::json!({
+        "artifact_id": instance.artifact_id,
+        "display_name": instance.display_name,
+        "template_id": instance.template_id,
+        "lore_description": instance.lore_description,
+        "owner_actor_id": instance.owner_actor_id,
+        "linked_actor_id": instance.linked_actor_id,
+    });
+    match &mut *metadata {
+        serde_json::Value::Object(map) => {
+            let arr = map
+                .entry("crafted_artifacts".to_string())
+                .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+            if let serde_json::Value::Array(items) = arr {
+                if !items.iter().any(|existing| {
+                    existing
+                        .get("artifact_id")
+                        .and_then(|v| v.as_str())
+                        .map(|id| id.eq_ignore_ascii_case(&instance.artifact_id))
+                        .unwrap_or(false)
+                }) {
+                    items.push(entry);
+                }
+            } else {
+                *arr = serde_json::Value::Array(vec![entry]);
+            }
+        }
+        serde_json::Value::Null => {
+            *metadata = serde_json::json!({ "crafted_artifacts": [entry] });
+        }
+        other => {
+            let prev = other.take();
+            *other = serde_json::json!({
+                "items": prev,
+                "crafted_artifacts": [entry],
+            });
+        }
+    }
+    *metadata = sanitize_action_graph_metadata(Some(metadata));
+}
+
+/// Updates `owner_actor_id` for a previously recorded artifact inside `metadata["crafted_artifacts"]`
+/// after a successful `TransferItem` step (`M66-1`, `journal#1157`).
+pub fn update_crafted_artifact_owner_in_metadata(
+    metadata: &mut serde_json::Value,
+    artifact_id: &str,
+    new_owner: &str,
+) -> bool {
+    let Some(arr) = metadata
+        .as_object_mut()
+        .and_then(|m| m.get_mut("crafted_artifacts"))
+        .and_then(|v| v.as_array_mut())
+    else {
+        return false;
+    };
+    let mut updated = false;
+    for item in arr.iter_mut() {
+        if let Some(obj) = item.as_object_mut()
+            && obj
+                .get("artifact_id")
+                .and_then(|v| v.as_str())
+                .map(|id| id.eq_ignore_ascii_case(artifact_id))
+                .unwrap_or(false)
+        {
+            obj.insert(
+                "owner_actor_id".to_string(),
+                serde_json::Value::String(new_owner.to_string()),
+            );
+            updated = true;
+        }
+    }
+    updated
 }
 
 /// Sanitizes an optional free-form JSON `metadata` payload and enforces `MAX_ACTION_GRAPH_METADATA_BYTES`
@@ -684,6 +856,8 @@ pub fn lower_social_verification_to_plan(
         chain_complete: true,
         prior_graph_history: Vec::new(),
         metadata: serde_json::Value::Null,
+        obligation_status: None,
+        obligation_reason: None,
         entry_node_id: "approach_target".to_string(),
         nodes: vec![
             ActionNode {
@@ -1291,6 +1465,17 @@ pub fn parse_action_graph_plan(
     let next_responsible = validate_action_pipeline_handoff_contract(args).ok().flatten();
     let chain_complete = next_responsible.is_none();
     let metadata = sanitize_action_graph_metadata(args.get("metadata"));
+    let obligation_status = args
+        .get("obligation_status")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "refused" | "deferred" | "impossible_by_lore"));
+    let obligation_reason = args
+        .get("obligation_reason")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
 
     let plan_id = format!("plan_{}", &Uuid::new_v4().simple().to_string()[..10]);
     let plan = ActionGraphPlan {
@@ -1303,6 +1488,8 @@ pub fn parse_action_graph_plan(
         chain_complete,
         prior_graph_history: Vec::new(),
         metadata,
+        obligation_status,
+        obligation_reason,
         entry_node_id,
         nodes,
     };
@@ -1534,9 +1721,14 @@ pub fn validate_action_pipeline_handoff_contract(
                     first = interacted_npc_ids[0]
                 ));
             }
+            let expected_artifact = sanitize_expected_artifact(
+                obj.get("expected_artifact")
+                    .or_else(|| obj.get("artifact_obligation")),
+            );
             return Ok(Some(HandoffTarget {
                 entity_type,
                 entity_id: eid.to_string(),
+                expected_artifact,
             }));
     }
 
@@ -1573,6 +1765,9 @@ fn validate_metadata_ref_ids_recursive(
     match val {
         serde_json::Value::Object(map) => {
             for (k, v) in map {
+                if k == "crafted_artifacts" {
+                    continue;
+                }
                 if (k == "ref_id" || k == "item_ref_id")
                     && let Some(raw) = v.as_str()
                 {
@@ -1989,6 +2184,24 @@ impl ActionGraphRunner {
                 count: *count,
                 direction: *direction,
             },
+            ActionKind::OpenNpcInventory { mode } => ActionKind::OpenNpcInventory {
+                mode: subst(mode),
+            },
+            ActionKind::CraftCustomItem {
+                template_id,
+                display_name,
+                lore_description,
+                triggers,
+                effects,
+                target_actor_id,
+            } => ActionKind::CraftCustomItem {
+                template_id: subst(template_id),
+                display_name: subst(display_name),
+                lore_description: subst(lore_description),
+                triggers: triggers.clone(),
+                effects: effects.clone(),
+                target_actor_id: target_actor_id.as_deref().map(&subst),
+            },
             ActionKind::TransferCurrency {
                 target,
                 amount,
@@ -2008,6 +2221,10 @@ impl ActionGraphRunner {
                 on_false: on_false.clone(),
             },
             ActionKind::WaitSeconds { seconds } => ActionKind::WaitSeconds { seconds: *seconds },
+            ActionKind::RecruitCompanion { combat_ally } => ActionKind::RecruitCompanion {
+                combat_ally: *combat_ally,
+            },
+            ActionKind::DismissCompanion => ActionKind::DismissCompanion,
         }
     }
 
@@ -2252,9 +2469,13 @@ fn action_kind_label(action: &ActionKind) -> &'static str {
         ActionKind::PickupItem { .. } => "pickup_item",
         ActionKind::DropItem { .. } => "drop_item",
         ActionKind::TransferItem { .. } => "transfer_item",
+        ActionKind::OpenNpcInventory { .. } => "open_npc_inventory",
+        ActionKind::CraftCustomItem { .. } => "craft_custom_item",
         ActionKind::TransferCurrency { .. } => "transfer_currency",
         ActionKind::BranchCondition { .. } => "branch_condition",
         ActionKind::WaitSeconds { .. } => "wait_seconds",
+        ActionKind::RecruitCompanion { .. } => "recruit_companion",
+        ActionKind::DismissCompanion => "dismiss_companion",
     }
 }
 
@@ -2323,6 +2544,8 @@ mod tests {
             chain_complete: true,
             prior_graph_history: Vec::new(),
             metadata: serde_json::Value::Null,
+            obligation_status: None,
+            obligation_reason: None,
             entry_node_id: "a".into(),
             nodes: vec![
                 ActionNode {
@@ -2358,6 +2581,8 @@ mod tests {
             chain_complete: true,
             prior_graph_history: Vec::new(),
             metadata: serde_json::Value::Null,
+            obligation_status: None,
+            obligation_reason: None,
             entry_node_id: "n0".into(),
             nodes: (0..over_limit)
                 .map(|i| ActionNode {
@@ -2491,6 +2716,12 @@ mod tests {
                     count,
                     direction,
                 } => format!("xfer_item:{direction:?}:{target}:{count}x{item_name}"),
+                ActionKind::OpenNpcInventory { mode } => format!("open_inv:{mode}"),
+                ActionKind::CraftCustomItem {
+                    template_id,
+                    display_name,
+                    ..
+                } => format!("craft_item:{template_id}:{display_name}"),
                 ActionKind::TransferCurrency {
                     target,
                     amount,
@@ -2498,6 +2729,10 @@ mod tests {
                 } => format!("xfer_gold:{direction:?}:{target}:{amount}"),
                 ActionKind::BranchCondition { .. } => "branch_condition".to_string(),
                 ActionKind::WaitSeconds { seconds } => format!("wait:{seconds}s"),
+                ActionKind::RecruitCompanion { combat_ally } => {
+                    format!("recruit_companion:ally={combat_ally}")
+                }
+                ActionKind::DismissCompanion => "dismiss_companion".to_string(),
             };
             self.executed_targets.lock().unwrap().push(target_label);
             self.steps
@@ -3046,6 +3281,8 @@ mod tests {
             chain_complete: true,
             prior_graph_history: Vec::new(),
             metadata: serde_json::Value::Null,
+            obligation_status: None,
+            obligation_reason: None,
             entry_node_id: "c1".into(),
             nodes: vec![
                 ActionNode {
@@ -3353,5 +3590,106 @@ mod tests {
         assert_eq!(parsed2.nodes[2].on_ok.as_deref(), Some("pickup_trash"));
         assert_eq!(parsed2.nodes[3].on_ok.as_deref(), Some("step_5"));
         assert_eq!(parsed2.nodes[4].on_ok, None);
+    }
+
+    #[test]
+    fn m66_1_expected_artifact_parsing_and_crafted_metadata_writeback() {
+        let args = json!({
+            "goal": "Ask court wizard to consider crafting a remote communication staff",
+            "steps": [
+                { "id": "s1", "kind": "approach_actor", "target": "0x00013BBB" },
+                { "id": "s2", "kind": "talk_to_npc", "target": "0x00013BBB", "topic": "staff", "question": "Craft a communication staff for our guest." }
+            ],
+            "next_responsible": {
+                "entity_type": "npc",
+                "entity_id": "0x00013BBB",
+                "expected_artifact": {
+                    "purpose": "remote communication link",
+                    "recipient": "player",
+                    "non_hostile": true
+                }
+            }
+        });
+        let plan = parse_action_graph_plan("0x0001A677", &args, 0).expect("valid plan");
+        let nr = plan.next_responsible.expect("next_responsible parsed");
+        assert_eq!(nr.entity_id, "0x00013BBB");
+        let ea = nr.expected_artifact.expect("expected_artifact parsed");
+        assert_eq!(ea["purpose"], "remote communication link");
+        assert_eq!(ea["non_hostile"], true);
+
+        // Alias `artifact_obligation` also parses cleanly
+        let alias_args = json!({
+            "goal": "Commission blacksmith blade",
+            "steps": [
+                { "id": "s1", "kind": "talk_to_npc", "target": "0x0001A683", "topic": "blade", "question": "Can you forge a fine steel blade?" }
+            ],
+            "next_responsible": {
+                "entity_type": "npc",
+                "entity_id": "0x0001A683",
+                "artifact_obligation": { "item": "fine steel sword", "budget_gold": 500 }
+            }
+        });
+        let alias_plan = parse_action_graph_plan("0x0001A677", &alias_args, 0).expect("alias parses");
+        assert_eq!(
+            alias_plan.next_responsible.unwrap().expected_artifact.unwrap()["budget_gold"],
+            500
+        );
+
+        // Explicit refusal/deferral fields parse cleanly
+        let declined_args = json!({
+            "goal": "Decline absurd weapon request",
+            "obligation_status": "refused",
+            "obligation_reason": "Impossible by lore and outside my craft.",
+            "next_responsible": null,
+            "steps": [
+                { "id": "s1", "kind": "speak_ambient", "line": "I cannot forge such nonsense." }
+            ]
+        });
+        let declined_plan = parse_action_graph_plan("0x00013BBB", &declined_args, 1).expect("declined parses");
+        assert_eq!(declined_plan.obligation_status.as_deref(), Some("refused"));
+        assert_eq!(
+            declined_plan.obligation_reason.as_deref(),
+            Some("Impossible by lore and outside my craft.")
+        );
+
+        // Auto-writeback into metadata.crafted_artifacts + owner update + known-ID validation exemption
+        let mut meta = json!({ "note": "throne hall request" });
+        let inst = crate::artifacts::ArtifactInstance {
+            artifact_id: "art_deadbeef".into(),
+            template_id: "staff_arcane_link".into(),
+            display_name: "Staff of Whispering Winds".into(),
+            lore_description: "Allows remote conversation with a bound target.".into(),
+            creator_actor_id: "0x00013BBB".into(),
+            owner_actor_id: "0x00013BBB".into(),
+            linked_actor_id: Some("0x0001A677".into()),
+            triggers: vec![crate::artifacts::ArtifactTriggerKind::OnHoldCastMic],
+            effects: vec![],
+            non_hostile: true,
+            charges_remaining: Some(10),
+            created_at_ms: 1000,
+        };
+        append_crafted_artifact_to_metadata(&mut meta, &inst);
+        assert_eq!(meta["crafted_artifacts"][0]["artifact_id"], "art_deadbeef");
+        assert_eq!(meta["crafted_artifacts"][0]["owner_actor_id"], "0x00013BBB");
+
+        assert!(update_crafted_artifact_owner_in_metadata(&mut meta, "art_deadbeef", "player"));
+        assert_eq!(meta["crafted_artifacts"][0]["owner_actor_id"], "player");
+
+        // validate_action_pipeline_known_ids must allow crafted_artifacts metadata
+        let check_args = json!({
+            "goal": "Deliver crafted artifact",
+            "next_responsible": null,
+            "metadata": meta,
+            "steps": [
+                { "id": "s1", "kind": "speak_ambient", "line": "Here it is." }
+            ]
+        });
+        assert!(validate_action_pipeline_known_ids(&check_args, &["0x00013BBB".into()], &["0xFF000111".into()]).is_ok());
+
+        // Oversized expected_artifact is bounded gracefully
+        let huge = json!({ "a": "x".repeat(MAX_EXPECTED_ARTIFACT_BYTES + 400), "keep": "ok" });
+        let sanitized = sanitize_expected_artifact(Some(&huge)).expect("keeps fitting keys");
+        assert_eq!(sanitized["keep"], "ok");
+        assert!(sanitized.get("a").is_none());
     }
 }

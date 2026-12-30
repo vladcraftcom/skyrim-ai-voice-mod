@@ -167,6 +167,11 @@ pub fn dashboard_router(runtime: Arc<SidecarRuntime>) -> Router {
         .route("/api/awareness/{npc_id}", get(awareness_one_handler))
         .route("/api/behaviors/active", get(behaviors_active_handler))
         .route("/api/action-pipelines", get(action_pipelines_handler))
+        .route("/api/artifacts", get(artifacts_list_handler))
+        .route(
+            "/api/artifacts/{artifact_id}/utterance",
+            post(artifact_utterance_handler),
+        )
         .route("/api/dev/spawn-item", post(dev_spawn_item_handler))
         .route("/api/dev/status", get(dev_status_handler))
         .route("/api/llm/status", get(llm_status_handler))
@@ -1461,6 +1466,8 @@ pub struct DevStatusResponse {
     pub connected_ws_clients: usize,
     pub head_commit_id: Option<String>,
     pub recent_acks: Vec<CommandAckRecord>,
+    pub open_ui_menus: Vec<String>,
+    pub active_companions: Vec<String>,
     pub npc_llm: adapter_transport_ws::LlmEndpointInfo,
     pub live_llm: adapter_transport_ws::LlmEndpointInfo,
     pub director_llm: adapter_transport_ws::LlmEndpointInfo,
@@ -1476,6 +1483,8 @@ async fn dev_status_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoR
             connected_ws_clients: rt.connected_ws_clients(),
             head_commit_id: head,
             recent_acks: rt.recent_command_acks(),
+            open_ui_menus: rt.open_ui_menus(),
+            active_companions: rt.active_companions(),
             npc_llm,
             live_llm,
             director_llm,
@@ -2377,7 +2386,54 @@ async fn transcribe_ptt_wav(
 /// M38-1 (journal#700, #702): Receives raw 16kHz 16-bit mono WAV from PC Push-to-Talk
 /// (Hold V or DualSense Mic/Mute button), transcribes via OpenAI STT, and routes directly
 /// to the active 1-on-1 NPC dialogue (or Public Crowd Channel) on `LlmLane::Live`.
+#[derive(Debug, Deserialize, Default)]
+struct VoiceAudioQuery {
+    #[serde(default)]
+    artifact_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ArtifactUtteranceRequest {
+    text: String,
+    #[serde(default = "default_speech_mode_str")]
+    mode: String,
+}
+
+fn default_speech_mode_str() -> String {
+    "speech".to_string()
+}
+
+async fn artifacts_list_handler(State(rt): State<Arc<SidecarRuntime>>) -> impl IntoResponse {
+    let items = rt.list_artifacts(100);
+    Json(serde_json::json!({
+        "ok": true,
+        "count": items.len(),
+        "artifacts": items,
+    }))
+}
+
+async fn artifact_utterance_handler(
+    State(rt): State<Arc<SidecarRuntime>>,
+    axum::extract::Path(artifact_id): axum::extract::Path<String>,
+    Json(req): Json<ArtifactUtteranceRequest>,
+) -> impl IntoResponse {
+    let _ = &req.mode;
+    let mode = InputMode::Speech;
+    match rt
+        .handle_remote_artifact_utterance(&artifact_id, &req.text, mode)
+        .await
+    {
+        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 async fn dialogue_voice_audio_handler(
+    axum::extract::Query(query): axum::extract::Query<VoiceAudioQuery>,
     State(rt): State<Arc<SidecarRuntime>>,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
@@ -2450,6 +2506,22 @@ async fn dialogue_voice_audio_handler(
             })),
         )
             .into_response();
+    }
+
+    // M65-2 (journal#1146): If PTT was triggered via an equipped RemoteNpcLink AI Artifact
+    // (e.g., Communication Staff hold-cast), route directly to the artifact's `linked_actor_id`!
+    if let Some(aid) = query.artifact_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return match rt
+            .handle_remote_artifact_utterance(aid, &transcript, InputMode::Speech)
+            .await
+        {
+            Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
+            Err(e) => (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+            )
+                .into_response(),
+        };
     }
 
     if let Some(sess) = active_session {

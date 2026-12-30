@@ -73,6 +73,8 @@ private:
     void ExecuteNpcAudioStreamEnd(const std::string& json);
     void ExecuteDropItem(const std::string& json);
     void ExecuteTransferItem(const std::string& json);
+    void ExecuteOpenNpcInventory(const std::string& json);
+    void ExecuteCloseMenu(const std::string& json);
     void ExecuteSetNpcAiLease(const std::string& json);
     void ExecuteWatchActors(const std::string& json);
     void ExecuteDirectorCam(const std::string& json);

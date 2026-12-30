@@ -140,6 +140,30 @@ impl SqliteKnowledgeGraph {
 
             CREATE INDEX IF NOT EXISTS idx_action_pipelines_status
                 ON action_pipelines(status_kind, updated_at_ms DESC);
+
+            CREATE TABLE IF NOT EXISTS ai_artifacts (
+                artifact_id TEXT PRIMARY KEY,
+                template_id TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                lore_description TEXT NOT NULL,
+                creator_actor_id TEXT NOT NULL,
+                owner_actor_id TEXT NOT NULL,
+                linked_actor_id TEXT,
+                triggers_json TEXT NOT NULL,
+                effects_json TEXT NOT NULL,
+                non_hostile INTEGER NOT NULL DEFAULT 1,
+                charges_remaining INTEGER,
+                created_at_ms INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_ai_artifacts_owner
+                ON ai_artifacts(owner_actor_id, created_at_ms DESC);
+
+            CREATE TABLE IF NOT EXISTS npc_acquaintances (
+                npc_id TEXT PRIMARY KEY,
+                record_json TEXT NOT NULL,
+                updated_game_time REAL NOT NULL
+            );
             "#,
         )
         .map_err(|e| DomainError::GraphError(e.to_string()))?;
@@ -1255,6 +1279,313 @@ fn action_plan_status_kind(status: &domain::ActionPlanStatus) -> &'static str {
         domain::ActionPlanStatus::Completed => "completed",
         domain::ActionPlanStatus::Paused => "paused",
         domain::ActionPlanStatus::Aborted { .. } => "aborted",
+    }
+}
+
+impl domain::ArtifactStorePort for SqliteKnowledgeGraph {
+    fn save_artifact(&self, artifact: &domain::ArtifactInstance) -> DomainResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let triggers_json = serde_json::to_string(&artifact.triggers)
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let effects_json = serde_json::to_string(&artifact.effects)
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        conn.execute(
+            r#"
+            INSERT INTO ai_artifacts (
+                artifact_id, template_id, display_name, lore_description,
+                creator_actor_id, owner_actor_id, linked_actor_id,
+                triggers_json, effects_json, non_hostile, charges_remaining, created_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            ON CONFLICT(artifact_id) DO UPDATE SET
+                template_id = excluded.template_id,
+                display_name = excluded.display_name,
+                lore_description = excluded.lore_description,
+                creator_actor_id = excluded.creator_actor_id,
+                owner_actor_id = excluded.owner_actor_id,
+                linked_actor_id = excluded.linked_actor_id,
+                triggers_json = excluded.triggers_json,
+                effects_json = excluded.effects_json,
+                non_hostile = excluded.non_hostile,
+                charges_remaining = excluded.charges_remaining
+            "#,
+            params![
+                artifact.artifact_id,
+                artifact.template_id,
+                artifact.display_name,
+                artifact.lore_description,
+                artifact.creator_actor_id,
+                artifact.owner_actor_id,
+                artifact.linked_actor_id,
+                triggers_json,
+                effects_json,
+                if artifact.non_hostile { 1i64 } else { 0i64 },
+                artifact.charges_remaining.map(|c| c as i64),
+                artifact.created_at_ms
+            ],
+        )
+        .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        Ok(())
+    }
+
+    fn get_artifact(&self, artifact_id: &str) -> DomainResult<Option<domain::ArtifactInstance>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT artifact_id, template_id, display_name, lore_description,
+                        creator_actor_id, owner_actor_id, linked_actor_id,
+                        triggers_json, effects_json, non_hostile, charges_remaining, created_at_ms
+                 FROM ai_artifacts WHERE artifact_id = ?1",
+            )
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let row = stmt
+            .query_row(params![artifact_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, Option<i64>>(10)?,
+                    r.get::<_, i64>(11)?,
+                ))
+            })
+            .optional()
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let Some((
+            id,
+            template_id,
+            display_name,
+            lore_description,
+            creator_actor_id,
+            owner_actor_id,
+            linked_actor_id,
+            triggers_json,
+            effects_json,
+            non_hostile,
+            charges_remaining,
+            created_at_ms,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        Ok(Some(domain::ArtifactInstance {
+            artifact_id: id,
+            template_id,
+            display_name,
+            lore_description,
+            creator_actor_id,
+            owner_actor_id,
+            linked_actor_id,
+            triggers: serde_json::from_str(&triggers_json)
+                .map_err(|e| DomainError::GraphError(e.to_string()))?,
+            effects: serde_json::from_str(&effects_json)
+                .map_err(|e| DomainError::GraphError(e.to_string()))?,
+            non_hostile: non_hostile != 0,
+            charges_remaining: charges_remaining.map(|c| c.max(0) as u32),
+            created_at_ms,
+        }))
+    }
+
+    fn list_artifacts(&self, limit: usize) -> DomainResult<Vec<domain::ArtifactInstance>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT artifact_id, template_id, display_name, lore_description,
+                        creator_actor_id, owner_actor_id, linked_actor_id,
+                        triggers_json, effects_json, non_hostile, charges_remaining, created_at_ms
+                 FROM ai_artifacts ORDER BY created_at_ms DESC LIMIT ?1",
+            )
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![limit.max(1) as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, Option<i64>>(10)?,
+                    r.get::<_, i64>(11)?,
+                ))
+            })
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let mut out = Vec::new();
+        for item in rows {
+            let (
+                id,
+                template_id,
+                display_name,
+                lore_description,
+                creator_actor_id,
+                owner_actor_id,
+                linked_actor_id,
+                triggers_json,
+                effects_json,
+                non_hostile,
+                charges_remaining,
+                created_at_ms,
+            ) = item.map_err(|e| DomainError::GraphError(e.to_string()))?;
+            out.push(domain::ArtifactInstance {
+                artifact_id: id,
+                template_id,
+                display_name,
+                lore_description,
+                creator_actor_id,
+                owner_actor_id,
+                linked_actor_id,
+                triggers: serde_json::from_str(&triggers_json)
+                    .map_err(|e| DomainError::GraphError(e.to_string()))?,
+                effects: serde_json::from_str(&effects_json)
+                    .map_err(|e| DomainError::GraphError(e.to_string()))?,
+                non_hostile: non_hostile != 0,
+                charges_remaining: charges_remaining.map(|c| c.max(0) as u32),
+                created_at_ms,
+            });
+        }
+        Ok(out)
+    }
+
+    fn list_artifacts_by_owner(
+        &self,
+        owner_actor_id: &str,
+    ) -> DomainResult<Vec<domain::ArtifactInstance>> {
+        let all = self.list_artifacts(200)?;
+        let owner_norm = owner_actor_id.trim().to_lowercase();
+        Ok(all
+            .into_iter()
+            .filter(|a| a.owner_actor_id.trim().to_lowercase() == owner_norm)
+            .collect())
+    }
+
+    fn update_artifact_owner(
+        &self,
+        artifact_id: &str,
+        new_owner_actor_id: &str,
+    ) -> DomainResult<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let changed = conn
+            .execute(
+                "UPDATE ai_artifacts SET owner_actor_id = ?1 WHERE artifact_id = ?2",
+                params![new_owner_actor_id, artifact_id],
+            )
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        Ok(changed > 0)
+    }
+
+    fn bind_artifact_target(&self, artifact_id: &str, target_actor_id: &str) -> DomainResult<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let changed = conn
+            .execute(
+                "UPDATE ai_artifacts SET linked_actor_id = ?1 WHERE artifact_id = ?2",
+                params![target_actor_id, artifact_id],
+            )
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        Ok(changed > 0)
+    }
+
+    fn decrement_artifact_charges(&self, artifact_id: &str) -> DomainResult<Option<u32>> {
+        let Some(existing) = self.get_artifact(artifact_id)? else {
+            return Ok(None);
+        };
+        let Some(rem) = existing.charges_remaining else {
+            return Ok(None);
+        };
+        let next = rem.saturating_sub(1);
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        conn.execute(
+            "UPDATE ai_artifacts SET charges_remaining = ?1 WHERE artifact_id = ?2",
+            params![next as i64, artifact_id],
+        )
+        .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        Ok(Some(next))
+    }
+}
+
+impl domain::AcquaintanceStorePort for SqliteKnowledgeGraph {
+    fn upsert_npc_acquaintance(
+        &self,
+        record: &domain::NpcAcquaintanceRecord,
+    ) -> DomainResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let npc_key = record.npc_id.trim().to_ascii_lowercase();
+        let record_json = serde_json::to_string(record)
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        conn.execute(
+            r#"
+            INSERT INTO npc_acquaintances (npc_id, record_json, updated_game_time)
+            VALUES (?1, ?2, ?3)
+            ON CONFLICT(npc_id) DO UPDATE SET
+                record_json = excluded.record_json,
+                updated_game_time = excluded.updated_game_time
+            "#,
+            params![npc_key, record_json, record.updated_game_time],
+        )
+        .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        Ok(())
+    }
+
+    fn load_all_npc_acquaintances(&self) -> DomainResult<Vec<domain::NpcAcquaintanceRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT record_json FROM npc_acquaintances ORDER BY updated_game_time ASC",
+            )
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let raw = row.map_err(|e| DomainError::GraphError(e.to_string()))?;
+            if let Ok(rec) = serde_json::from_str::<domain::NpcAcquaintanceRecord>(&raw) {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    fn clear_npc_acquaintances(&self) -> DomainResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        conn.execute("DELETE FROM npc_acquaintances", [])
+            .map_err(|e| DomainError::GraphError(e.to_string()))?;
+        Ok(())
     }
 }
 
@@ -2618,5 +2949,465 @@ mod tests {
         assert_eq!(pruned, 1);
         assert!(kg.list_resumable_pipelines().unwrap().is_empty());
         assert_eq!(kg.list_action_pipelines(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn m65_1_artifact_store_crud_and_binding() {
+        use domain::{
+            ArtifactEffectKind, ArtifactInstance, ArtifactStorePort, ArtifactTriggerKind,
+        };
+        let kg = SqliteKnowledgeGraph::in_memory().expect("open in-memory kg");
+        let art = ArtifactInstance {
+            artifact_id: "art_balgruuf_staff_01".into(),
+            template_id: "staff_arcane_link".into(),
+            display_name: "Посох Зова Балгруфа".into(),
+            lore_description: "Создан Фаренгаром для связи с Ярлом.".into(),
+            creator_actor_id: "0x0001A683".into(),
+            owner_actor_id: "0x0001A683".into(),
+            linked_actor_id: None,
+            triggers: vec![
+                ArtifactTriggerKind::OnCastMarkTarget,
+                ArtifactTriggerKind::OnHoldCastMic,
+            ],
+            effects: vec![ArtifactEffectKind::RemoteNpcLink {
+                target_actor_id: None,
+                audio_style: "ethereal".into(),
+                charges: Some(5),
+            }],
+            non_hostile: true,
+            charges_remaining: Some(5),
+            created_at_ms: 1_700_000_000_000,
+        };
+        kg.save_artifact(&art).expect("save artifact");
+
+        // Owner is initially Farengar
+        assert_eq!(kg.list_artifacts_by_owner("0x0001A683").unwrap().len(), 1);
+        assert!(kg.list_artifacts_by_owner("player").unwrap().is_empty());
+
+        // Transfer to player
+        assert!(kg
+            .update_artifact_owner("art_balgruuf_staff_01", "player")
+            .unwrap());
+        assert_eq!(kg.list_artifacts_by_owner("player").unwrap().len(), 1);
+
+        // Bind target actor (Jarl Balgruuf)
+        assert!(kg
+            .bind_artifact_target("art_balgruuf_staff_01", "0x0001A677")
+            .unwrap());
+        let loaded = kg
+            .get_artifact("art_balgruuf_staff_01")
+            .unwrap()
+            .expect("artifact exists");
+        assert_eq!(loaded.owner_actor_id, "player");
+        assert_eq!(loaded.linked_actor_id.as_deref(), Some("0x0001A677"));
+        assert!(loaded.supports_mark_target());
+        assert!(loaded.supports_hold_mic());
+        assert!(loaded.has_remote_npc_link());
+
+        // Decrement charges
+        assert_eq!(
+            kg.decrement_artifact_charges("art_balgruuf_staff_01")
+                .unwrap(),
+            Some(4)
+        );
+    }
+
+    #[tokio::test]
+    async fn m73_2_tiered_alias_eavesdrop_blastradius_and_sqlite_persistence() {
+        use domain::{
+            AcquaintanceStore, AcquaintanceStorePort, AgentOrchestrator, AliasSource,
+            DailyHopPropagator, DebugCallbackPort, KnowledgeGraphPort, LLMPort,
+            LlmRequest, LlmResponse, NpcLiveAwareness, PerceptionChannel, PropagationRadius,
+            SceneContext, TTSPort, ToolCall, ToolDefinition, TtsResult, VoiceProfile,
+            WorldActionMCPPort, WorldEvent,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingCb(Mutex<Vec<(String, serde_json::Value)>>);
+        #[async_trait::async_trait]
+        impl DebugCallbackPort for RecordingCb {
+            async fn emit(&self, label: &str, payload: serde_json::Value) {
+                self.0.lock().unwrap().push((label.to_string(), payload));
+            }
+        }
+        struct DummyLlm;
+        #[async_trait::async_trait]
+        impl LLMPort for DummyLlm {
+            async fn generate(&self, _req: LlmRequest) -> DomainResult<LlmResponse> {
+                Ok(LlmResponse {
+                    reply_text: "ok".into(),
+                    tool_calls: vec![],
+                    relationship_delta: None,
+                    new_trait: None,
+                    usage: None,
+                })
+            }
+        }
+        struct DummyTts;
+        #[async_trait::async_trait]
+        impl TTSPort for DummyTts {
+            fn resolve_voice_profile(&self, _npc: &domain::NpcProfile) -> VoiceProfile {
+                VoiceProfile {
+                    voice_id: "test".into(),
+                    race: "Nord".into(),
+                    gender: "Male".into(),
+                    pitch: 1.0,
+                    clone_reference_path: None,
+                }
+            }
+            async fn synthesize(
+                &self,
+                _text: &str,
+                profile: &VoiceProfile,
+            ) -> DomainResult<TtsResult> {
+                Ok(TtsResult {
+                    audio_path: None,
+                    duration_ms: 0,
+                    voice_profile: profile.clone(),
+                })
+            }
+        }
+        struct DummyMcp;
+        #[async_trait::async_trait]
+        impl WorldActionMCPPort for DummyMcp {
+            fn eligible_tools(
+                &self,
+                _npc: &domain::NpcProfile,
+                _scene: &SceneContext,
+            ) -> Vec<ToolDefinition> {
+                vec![]
+            }
+            async fn validate_and_translate(
+                &self,
+                _npc: &domain::NpcProfile,
+                _scene: &SceneContext,
+                _call: &ToolCall,
+            ) -> DomainResult<domain::GameCommand> {
+                Err(DomainError::GraphError("unused".into()))
+            }
+        }
+
+        let mut wp = skyrim_world();
+        for (loc_id, loc_name, tier) in [
+            ("whiterun", "Whiterun", domain::SettlementTier::MajorCity),
+            ("riverwood", "Riverwood", domain::SettlementTier::RemoteVillage),
+            ("riften", "Riften", domain::SettlementTier::MajorCity),
+        ] {
+            if !wp.locations.iter().any(|l| l.id == loc_id) {
+                wp.locations.push(domain::Location {
+                    id: loc_id.into(),
+                    name: loc_name.into(),
+                    tier,
+                });
+            }
+        }
+        // Ensure Whiterun -- Riverwood -- Riften road chain exists for 1-hop DailyCron test
+        wp.roads.push(domain::RoadEdge {
+            from: "whiterun".into(),
+            to: "riverwood".into(),
+            travel_hours: 4.0,
+        });
+        wp.roads.push(domain::RoadEdge {
+            from: "riverwood".into(),
+            to: "riften".into(),
+            travel_hours: 8.0,
+        });
+        let alvor_id = if let Some(n) = wp
+            .npcs
+            .iter()
+            .find(|n| n.current_location.eq_ignore_ascii_case("riverwood"))
+        {
+            n.id.clone()
+        } else {
+            let mut alvor = wp.npcs[0].clone();
+            alvor.id = "0x00013482".into();
+            alvor.name = "Alvor".into();
+            alvor.current_location = "riverwood".into();
+            wp.npcs.push(alvor);
+            "0x00013482".into()
+        };
+        if !wp.npcs.iter().any(|n| n.id == "0x0001A677") {
+            let mut balgruuf = wp.npcs[0].clone();
+            balgruuf.id = "0x0001A677".into();
+            balgruuf.name = "Balgruuf".into();
+            balgruuf.current_location = "whiterun".into();
+            wp.npcs.push(balgruuf);
+        }
+        if !wp.npcs.iter().any(|n| n.id == "0x0001A67F") {
+            let mut ireleth = wp.npcs[0].clone();
+            ireleth.id = "0x0001A67F".into();
+            ireleth.name = "Irileth".into();
+            ireleth.current_location = "whiterun".into();
+            wp.npcs.push(ireleth);
+        }
+        let world_pack = Arc::new(wp);
+
+        let cb = Arc::new(RecordingCb(Mutex::new(Vec::new())));
+        let kg = Arc::new(
+            SqliteKnowledgeGraph::in_memory()
+                .unwrap()
+                .with_world_pack(world_pack.clone()),
+        );
+        let root = kg.init_from_world_pack(&world_pack, 0.0).await.unwrap();
+
+        let orch = AgentOrchestrator::new(
+            world_pack.clone(),
+            kg.clone(),
+            Arc::new(DailyHopPropagator),
+            Arc::new(DummyLlm),
+            Arc::new(DummyTts),
+            Arc::new(DummyMcp),
+        )
+        .with_debug_callback(cb.clone());
+        orch.set_acquaintance_persistence(kg.clone());
+
+        // Seed 3D live positions: Balgruuf at (0,0,0), Irileth at 4m (inside 10m hearing radius),
+        // Far Guard at 18m (outside 10m hearing radius).
+        let now_ms = domain::LivePerceptionStore::now_wall_ms();
+        let make_obs = |id: &str, name: &str, x: f32| NpcLiveAwareness {
+            npc_id: id.into(),
+            base_form_id: None,
+            voice_type: None,
+            npc_name: name.into(),
+            location_id: "whiterun".into(),
+            is_interior: true,
+            can_see_player: true,
+            can_hear_player: x <= 10.0,
+            detection_level: 100,
+            distance_to_player_meters: x,
+            world_pos_meters: Some([x, 0.0, 0.0]),
+            player_is_sneaking: false,
+            player_weapon_drawn: false,
+            player_in_combat: false,
+            npc_in_combat: false,
+            npc_weapon_drawn: false,
+            npc_health_pct: 1.0,
+            npc_activity: None,
+            seen_entities: vec![],
+            heard_signals: vec![],
+            nearby_living_npcs: vec![],
+            nearby_dead_npcs: vec![],
+            nearby_items: vec![],
+            updated_game_time: 1.0,
+            updated_wall_ms: now_ms,
+        };
+        orch.live_perception().upsert_snapshot(vec![
+            make_obs("0x0001A677", "Balgruuf", 0.0),
+            make_obs("0x0001A67F", "Irileth", 4.0),
+            make_obs("0x00099999", "Far Guard", 18.0),
+        ]);
+
+        // 1. Introduce as "Эрик" to Balgruuf in Whiterun (MajorCity, notoriety=0.0):
+        //    - Balgruuf learns "Эрик" directly (acquainted=true)
+        //    - Irileth (4m) overhears "Эрик" (Overheard, acquainted=false / Stranger!)
+        //    - Far Guard (18m) learns NOTHING (INV-1)
+        orch.process_protagonist_introduction(
+            "0x0001A677",
+            "Balgruuf",
+            "Эрик",
+            "whiterun",
+            1.0,
+            Some(&root),
+            0.0,
+            "speech_extractor",
+        )
+        .await
+        .expect("balgruuf intro");
+
+        let store = orch.acquaintance_store();
+        assert_eq!(store.known_alias_for_npc("0x0001A677").as_deref(), Some("Эрик"));
+        let ireleth_rec = store.get_for_npc("0x0001A67F").expect("ireleth overheard");
+        assert!(!ireleth_rec.acquainted);
+        assert_eq!(ireleth_rec.source, AliasSource::Overheard);
+        assert_eq!(ireleth_rec.known_alias.as_deref(), Some("Эрик"));
+        assert_eq!(ireleth_rec.overheard_from_npc.as_deref(), Some("Balgruuf"));
+        assert!(store.get_for_npc("0x00099999").is_none());
+
+        // Verify Irileth's private KG subgraph received an explicit `overheard_conversation`
+        // PersonalFact with `HeardNearby` provenance and `personally_acquainted == false`,
+        // while Balgruuf & Far Guard did NOT get Irileth's private overheard node.
+        let after_intro_head = kg.head().await.unwrap().expect("head after intro");
+        let ireleth_kg = kg
+            .query_for_npc(&after_intro_head, &"0x0001A67F".to_string(), 1.5)
+            .await
+            .unwrap();
+        let overheard_node = ireleth_kg
+            .nodes
+            .iter()
+            .find(|n| {
+                n.metadata
+                    .get("epistemic_source")
+                    .and_then(|v| v.as_str())
+                    == Some("overheard_conversation")
+            })
+            .expect("Irileth's KG must contain overheard_conversation PersonalFact");
+        assert_eq!(
+            overheard_node
+                .metadata
+                .get("personally_acquainted")
+                .and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert_eq!(
+            overheard_node
+                .metadata
+                .get("overheard_alias")
+                .and_then(|v| v.as_str()),
+            Some("Эрик")
+        );
+        assert!(overheard_node.summary.contains("Balgruuf"));
+        assert!(overheard_node.summary.contains("Эрик"));
+        let overheard_grant = ireleth_kg
+            .grants
+            .iter()
+            .find(|g| g.node_id == overheard_node.id)
+            .expect("grant for overheard node");
+        assert_eq!(
+            overheard_grant.provenance,
+            Some(domain::EpistemicProvenance::HeardNearby {
+                muffled_by_wall: false
+            })
+        );
+        let balgruuf_kg = kg
+            .query_for_npc(&after_intro_head, &"0x0001A677".to_string(), 1.5)
+            .await
+            .unwrap();
+        let direct_intro_node = balgruuf_kg
+            .nodes
+            .iter()
+            .find(|n| {
+                n.metadata
+                    .get("epistemic_source")
+                    .and_then(|v| v.as_str())
+                    == Some("direct_introduction")
+            })
+            .expect("Balgruuf's KG must contain direct_introduction PersonalFact");
+        assert_eq!(
+            direct_intro_node
+                .metadata
+                .get("personally_acquainted")
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert!(
+            !balgruuf_kg
+                .nodes
+                .iter()
+                .any(|n| n.id == overheard_node.id),
+            "Irileth's private overheard node must NOT leak into Balgruuf's KG"
+        );
+        assert!(
+            !ireleth_kg
+                .nodes
+                .iter()
+                .any(|n| n.id == direct_intro_node.id),
+            "Balgruuf's direct_introduction node must NOT leak into Irileth's KG"
+        );
+
+        // 2. Personal contradiction: re-introduce to Balgruuf as "Ворон"
+        let conflict_rec = orch
+            .process_protagonist_introduction(
+                "0x0001A677",
+                "Balgruuf",
+                "Ворон",
+                "whiterun",
+                2.0,
+                Some(&root),
+                0.0,
+                "speech_extractor",
+            )
+            .await
+            .expect("second intro");
+        assert_eq!(conflict_rec.conflicting_aliases, vec!["Эрик".to_string()]);
+
+        // 3. Deed-driven BlastRadius from Whiterun ("Эрик") and Riften ("Ворон") reaching Riverwood
+        //    (1 hop from each = 1 in-game day via DailyHopPropagator).
+        let ev1 = WorldEvent {
+            id: "ev_whiterun_deed".into(),
+            event_kind: "heroic_deed".into(),
+            actor_id: "player".into(),
+            location_id: "whiterun".into(),
+            game_time: 10.0,
+            summary: domain::stamp_local_alias_in_summary(
+                "The player slew a bandit leader outside Whiterun",
+                Some("Эрик"),
+                true,
+            ),
+            significance: 0.8,
+            perception_radius_meters: 40.0,
+            perception_channel: PerceptionChannel::Sight,
+            propagation_radius: PropagationRadius::MaxHops(1),
+            reputation_delta: 10.0,
+            witnesses: vec!["0x0001A677".into()],
+            involved_factions: vec![],
+        };
+        let ev2 = WorldEvent {
+            id: "ev_riften_deed".into(),
+            event_kind: "crime_theft".into(),
+            actor_id: "player".into(),
+            location_id: "riften".into(),
+            game_time: 10.0,
+            summary: domain::stamp_local_alias_in_summary(
+                "The player robbed the Riften market",
+                Some("Ворон"),
+                true,
+            ),
+            significance: 0.8,
+            perception_radius_meters: 40.0,
+            perception_channel: PerceptionChannel::Sight,
+            propagation_radius: PropagationRadius::MaxHops(1),
+            reputation_delta: -10.0,
+            witnesses: vec!["0x0001A677".into()],
+            involved_factions: vec![],
+        };
+        let c1 = orch.record_world_event(&root, ev1).await.unwrap();
+        let head = orch.record_world_event(&c1, ev2).await.unwrap();
+
+        // Advance to Day 2 (48.0h -> 1 hop reached from both Whiterun & Riften to Riverwood)
+        let alvor_knowledge = kg
+            .query_for_npc(&head, &alvor_id, 48.0)
+            .await
+            .unwrap();
+        orch.hydrate_rumored_aliases_from_knowledge(&alvor_id, &alvor_knowledge, 48.0)
+            .await;
+
+        let alvor_rec = store.get_for_npc(&alvor_id).expect("alvor heard rumors");
+        assert!(!alvor_rec.acquainted);
+        assert_eq!(alvor_rec.known_alias, None);
+        assert_eq!(alvor_rec.heard_rumor_aliases.len(), 2);
+        let aliases: Vec<&str> = alvor_rec
+            .heard_rumor_aliases
+            .iter()
+            .map(|r| r.alias.as_str())
+            .collect();
+        assert!(aliases.contains(&"Эрик"));
+        assert!(aliases.contains(&"Ворон"));
+
+        // 4. SQLite round-trip persistence into a brand-new AcquaintanceStore
+        let loaded = kg.load_all_npc_acquaintances().unwrap();
+        let fresh_store = AcquaintanceStore::new();
+        fresh_store.hydrate_records(loaded);
+        assert_eq!(
+            fresh_store
+                .get_for_npc("0x0001A677")
+                .unwrap()
+                .conflicting_aliases,
+            vec!["Эрик".to_string()]
+        );
+        assert_eq!(
+            fresh_store
+                .get_for_npc(&alvor_id)
+                .unwrap()
+                .heard_rumor_aliases
+                .len(),
+            2
+        );
+
+        // 5. Verify all 4 planned debug callbacks fired
+        let labels: Vec<String> = cb.0.lock().unwrap().iter().map(|(l, _)| l.clone()).collect();
+        assert!(labels.contains(&"acquaintance:eavesdropped".to_string()));
+        assert!(labels.contains(&"acquaintance:alias_conflict".to_string()));
+        assert!(labels.contains(&"acquaintance:rumor_alias_heard".to_string()));
+        assert!(labels.contains(&"acquaintance:persisted".to_string()));
     }
 }

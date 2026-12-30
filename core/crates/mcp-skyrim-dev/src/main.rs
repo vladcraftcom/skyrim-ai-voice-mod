@@ -175,6 +175,17 @@ fn tool_definitions() -> Value {
                 }
             },
             {
+                "name": "close_game_menu",
+                "description": "Natively close an open Skyrim SE UI menu (e.g. GiftMenu, ContainerMenu, TweenMenu, InventoryMenu, MessageBoxMenu, or 'all_overlays') via SKSE UIMessageQueue::AddMessage(kHide) without synthetic keyboard input (M70).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "menu_name": { "type": "string", "description": "Skyrim menu name or 'all_overlays' (default)." },
+                        "timeout_ms": { "type": "integer", "description": "Ack wait timeout in ms (default 5000)." }
+                    }
+                }
+            },
+            {
                 "name": "skyrim_exec_command",
                 "description": "Push any GameCommand JSON to the connected Skyrim SKSE plugin via sidecar /api/dev/command.",
                 "inputSchema": {
@@ -559,6 +570,43 @@ async fn call_tool(name: &str, args: &Value, http: &reqwest::Client) -> Value {
                     "payload": {
                         "request_id": request_id,
                         "save_name": save_name
+                    }
+                },
+                "wait_request_id": request_id,
+                "timeout_ms": timeout_ms
+            });
+            match http
+                .post(format!("{}/api/dev/command", sidecar_base_url()))
+                .json(&body)
+                .timeout(std::time::Duration::from_millis(timeout_ms + 3000))
+                .send()
+                .await
+            {
+                Ok(resp) => resp
+                    .json::<Value>()
+                    .await
+                    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })),
+                Err(e) => json!({ "ok": false, "error": format!("sidecar POST failed: {e}") }),
+            }
+        }
+        "close_game_menu" => {
+            let menu_name = args
+                .get("menu_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("all_overlays");
+            let timeout_ms = args
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5000);
+            let request_id = format!("req_close_menu_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let body = json!({
+                "command": {
+                    "type": "close_menu",
+                    "payload": {
+                        "request_id": request_id,
+                        "menu_name": menu_name
                     }
                 },
                 "wait_request_id": request_id,

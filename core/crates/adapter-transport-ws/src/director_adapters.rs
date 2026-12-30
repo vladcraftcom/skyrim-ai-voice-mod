@@ -561,6 +561,10 @@ impl SkyrimGameStreamAdapter {
                     value_bonus: *value_bonus,
                     target_actor_id: target_actor_id.clone(),
                     near_actor_id: "player".into(),
+                    no_random_enchantment: false,
+                    supports_mark_target: false,
+                    supports_hold_mic: false,
+                    linked_actor_id: None,
                 };
                 self.push_cmd(cmd, game_time_hours).await;
                 1
@@ -920,6 +924,7 @@ impl SkyrimGameStreamAdapter {
                     enable: *enable,
                     destination_location_id: destination_location_id.clone(),
                     activate_to_follow: *activate_to_follow,
+                    combat_ally: false,
                 };
                 self.push_cmd(cmd, game_time_hours).await;
                 1

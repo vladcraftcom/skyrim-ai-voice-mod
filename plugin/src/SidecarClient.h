@@ -28,6 +28,10 @@ public:
     void SendQuestStageChanged(const std::string& questId, uint32_t stage, const std::string& locationId, double gameTimeHours, const std::string& summary, const std::vector<std::string>& witnesses, const std::string& questName = "", const std::string& questType = "", bool isCompleted = false);
     void SendBookOpened(const std::string& formId, const std::string& title, bool isCustomCourierNote, double gameTimeHours);
     void SendPerceptionSnapshotJson(const std::string& locationId, bool isInterior, double gameTimeHours, const std::string& observationsJsonArray);
+    /// M68-3 (journal#1179, #1180): Pushes live active factions & BGSRelationship authority links.
+    void SendAuthoritySnapshotsJson(const std::string& snapshotsJsonArray);
+    /// M70-2 (journal#1197, #1199): Reports native UI menu open/close events (`GiftMenu`, `TweenMenu`, etc.).
+    void SendUiMenuStateChanged(const std::string& menuName, bool isOpen);
     void SendCommandAck(const std::string& requestId, const std::string& command, bool success, const std::string& detail, const std::string& dataJson = "{}");
     /// M60-2 (journal#1068, #1071): Pushes a native SKSE watched-actor callback (`GameEvent::WatchedActorCallback`).
     void SendWatchedActorCallback(
@@ -63,6 +67,21 @@ public:
         const std::string& choiceId,
         const std::string& questHookId,
         double gameTimeHours);
+    /// M65-3 (journal#1146, #1149): Reports that the player attuned/marked a target NPC with an AI artifact (e.g. Communication Staff).
+    void SendArtifactBoundTarget(
+        const std::string& artifactId,
+        const std::string& targetActorId,
+        const std::string& targetActorName);
+    struct NpcInventoryItemPayload {
+        std::string formId;
+        std::string name;
+        uint32_t count = 1;
+    };
+    /// M67-2 (journal#1169, INV-3): Reports an NPC's live inventory snapshot after player handover menu closes.
+    void SendNpcInventoryUpdated(
+        const std::string& npcId,
+        const std::string& npcName,
+        const std::vector<NpcInventoryItemPayload>& items);
 
 private:
     SidecarClient() = default;

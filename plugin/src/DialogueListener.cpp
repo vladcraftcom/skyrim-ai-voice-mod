@@ -1,4 +1,5 @@
 #include "DialogueListener.h"
+#include "ArtifactRuntimeTracker.h"
 #include "AudioDeviceManager.h"
 #include "SidecarClient.h"
 #include "WitnessResolver.h"
@@ -51,6 +52,18 @@ RE::BSEventNotifyControl DialogueListener::ProcessEvent(
 ) {
     if (!event || event->menuName.empty()) {
         return RE::BSEventNotifyControl::kContinue;
+    }
+
+    // M70-2 (journal#1197, #1199): Emit native UI menu open/close state to Rust sidecar so
+    // dev/test agents can see and close blocking overlays without synthetic keyboard input.
+    {
+        const std::string_view mname(event->menuName.c_str(), event->menuName.size());
+        if (mname == "GiftMenu" || mname == "ContainerMenu" || mname == "BarterMenu" ||
+            mname == "TweenMenu" || mname == "InventoryMenu" || mname == "MagicMenu" ||
+            mname == "MapMenu" || mname == "StatsMenu" || mname == "MessageBoxMenu" ||
+            mname == "Main Menu") {
+            SidecarClient::GetSingleton()->SendUiMenuStateChanged(std::string(mname), event->opening);
+        }
     }
     
     // Проверяем открытие DialogueMenu
@@ -131,6 +144,12 @@ void DialogueListener::StartMicHotkeyWatcher() {
     AudioDeviceManager::GetSingleton()->StartDualSenseMicMonitor();
     std::thread([this]() {
         bool wasHeld = false;
+        std::string pttStaffArtifactId;
+        bool wasStaffBtnDown = false;
+        bool staffMicActive = false;
+        std::string activeStaffArtifactId;
+        std::string activeStaffName;
+        auto staffPressStart = std::chrono::steady_clock::now();
         auto lastHudRefresh = std::chrono::steady_clock::now();
 
         auto showHud = [](const std::string& msg) {
@@ -164,14 +183,30 @@ void DialogueListener::StartMicHotkeyWatcher() {
             const bool pttHeld = (keyVDown || dualSenseMicDown) && !isBlockingMenuOpen();
 
             if (pttHeld && !wasHeld) {
-                // Push-to-Talk PRESSED: start WinMM 16kHz mono capture + 50% translucent crosshair mic icon
+                // Push-to-Talk PRESSED: start WinMM 16kHz mono capture + 50% translucent crosshair mic icon.
+                // If an interactive RemoteNpcLink AI Staff is currently equipped in either hand, route Hold-V /
+                // DualSense Mic directly through that staff's `artifact_id` for reliable remote voice on Linux & PC!
+                pttStaffArtifactId.clear();
+                auto* tracker = ArtifactRuntimeTracker::GetSingleton();
+                auto* player = RE::PlayerCharacter::GetSingleton();
+                const bool weaponDrawn = player && player->AsActorState() && player->AsActorState()->IsWeaponDrawn();
+                if (weaponDrawn && tracker->HasInteractiveArtifacts()) {
+                    bool inLeft = false;
+                    auto equipped = tracker->FindEquippedOnPlayer(player, inLeft);
+                    if (equipped.has_value() && equipped->supportsHoldMic) {
+                        pttStaffArtifactId = equipped->artifactId;
+                        showHud("[" + equipped->customName + "] Связь активна...");
+                    }
+                }
                 if (audio->StartPttCapture()) {
                     micArmed_.store(true);
                     audio->SetMicHudOverlayVisible(true);
                     lastHudRefresh = std::chrono::steady_clock::now();
                     WriteDebugFile("DialogueListener: PTT START (" +
-                                   std::string(dualSenseMicDown ? "DualSense Mic" : "Key V") + ")");
+                                   std::string(dualSenseMicDown ? "DualSense Mic" : "Key V") +
+                                   (pttStaffArtifactId.empty() ? "" : " | Staff=" + pttStaffArtifactId) + ")");
                 } else {
+                    pttStaffArtifactId.clear();
                     WriteDebugFile("DialogueListener: PTT failed to open Windows microphone");
                     showHud("[AI Mic Error] Не удалось открыть микрофон");
                 }
@@ -182,14 +217,18 @@ void DialogueListener::StartMicHotkeyWatcher() {
                 micArmed_.store(false);
                 audio->SetMicHudOverlayVisible(false);
                 auto wav = audio->StopPttCaptureAndBuildWav();
+                std::string aid = pttStaffArtifactId;
+                pttStaffArtifactId.clear();
 
                 // Ignore accidental < 150ms taps (16000 * 2 * 0.15 = 4800 bytes PCM)
                 if (wav.size() > 44 + 4800) {
-                    std::thread([wav = std::move(wav), showHud]() {
+                    std::thread([wav = std::move(wav), aid, showHud]() {
                         std::string resp;
-                        bool ok = AudioDeviceManager::GetSingleton()->PostPttWavToSidecar(wav, &resp);
+                        bool ok = AudioDeviceManager::GetSingleton()->PostPttWavToSidecar(wav, &resp, aid);
                         if (!ok) {
-                            showHud("[AI Mic] Ошибка отправки голоса в sidecar");
+                            showHud(aid.empty()
+                                ? "[AI Mic] Ошибка отправки голоса в sidecar"
+                                : "[AI Staff] Ошибка удалённой связи");
                         }
                     }).detach();
                 } else {
@@ -198,6 +237,83 @@ void DialogueListener::StartMicHotkeyWatcher() {
             }
 
             wasHeld = pttHeld;
+
+            // M65-3 (journal#1146, #1149): Equipped AI Communication Staff tap-to-mark & hold-to-talk!
+            auto* tracker = ArtifactRuntimeTracker::GetSingleton();
+            if (tracker->HasInteractiveArtifacts() && !isBlockingMenuOpen()) {
+                bool inLeftHand = false;
+                auto equippedArt = tracker->FindEquippedOnPlayer(RE::PlayerCharacter::GetSingleton(), inLeftHand);
+                if (equippedArt.has_value()) {
+                    const int vk = inLeftHand ? VK_RBUTTON : VK_LBUTTON;
+                    const bool btnDown = (GetAsyncKeyState(vk) & 0x8000) != 0;
+
+                    if (btnDown && !wasStaffBtnDown) {
+                        staffPressStart = std::chrono::steady_clock::now();
+                        activeStaffArtifactId = equippedArt->artifactId;
+                        activeStaffName = equippedArt->customName;
+                        staffMicActive = false;
+                    } else if (btnDown && wasStaffBtnDown) {
+                        auto heldMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - staffPressStart).count();
+                        if (heldMs >= 350 && !staffMicActive && equippedArt->supportsHoldMic && !pttHeld) {
+                            if (audio->StartPttCapture()) {
+                                staffMicActive = true;
+                                micArmed_.store(true);
+                                audio->SetMicHudOverlayVisible(true);
+                                showHud("[" + activeStaffName + "] Связь активна...");
+                                WriteDebugFile("DialogueListener: Staff remote-mic START (" + activeStaffArtifactId + ")");
+                            }
+                        }
+                    } else if (!btnDown && wasStaffBtnDown) {
+                        if (staffMicActive) {
+                            staffMicActive = false;
+                            micArmed_.store(false);
+                            audio->SetMicHudOverlayVisible(false);
+                            auto wav = audio->StopPttCaptureAndBuildWav();
+                            if (wav.size() > 44 + 4800) {
+                                std::string aid = activeStaffArtifactId;
+                                std::thread([wav = std::move(wav), aid, showHud]() {
+                                    std::string resp;
+                                    bool ok = AudioDeviceManager::GetSingleton()->PostPttWavToSidecar(wav, &resp, aid);
+                                    if (!ok) {
+                                        showHud("[AI Staff] Ошибка удалённой связи");
+                                    }
+                                }).detach();
+                            }
+                        } else if (equippedArt->supportsMarkTarget) {
+                            // Short tap (<350ms): mark NPC under crosshair (zero damage/aggro)
+                            std::string aid = activeStaffArtifactId;
+                            std::string sname = activeStaffName;
+                            if (auto* tasks = SKSE::GetTaskInterface()) {
+                                tasks->AddTask([aid, sname]() {
+                                    RE::Actor* targetActor = nullptr;
+                                    if (auto* pick = RE::CrosshairPickData::GetSingleton()) {
+                                        if (auto refPtr = pick->target.get()) {
+                                            targetActor = refPtr->As<RE::Actor>();
+                                        }
+                                    }
+                                    auto* player = RE::PlayerCharacter::GetSingleton();
+                                    if (!targetActor || targetActor == player || targetActor->IsDead()) {
+                                        RE::SendHUDMessage::ShowHUDMessage(("[" + sname + "] Наведите посох на персонажа").c_str());
+                                        return;
+                                    }
+                                    std::string targetHex = WitnessResolver::FormatFormId(targetActor->GetFormID());
+                                    const char* rawName = targetActor->GetName();
+                                    std::string targetName = (rawName && rawName[0] != '\0') ? rawName : targetHex;
+                                    ArtifactRuntimeTracker::GetSingleton()->UpdateLinkedActor(aid, targetHex);
+                                    SidecarClient::GetSingleton()->SendArtifactBoundTarget(aid, targetHex, targetName);
+                                    RE::SendHUDMessage::ShowHUDMessage(("[" + sname + "] Настроен на: " + targetName).c_str());
+                                });
+                            }
+                        }
+                    }
+                    wasStaffBtnDown = btnDown;
+                } else {
+                    wasStaffBtnDown = false;
+                }
+            } else {
+                wasStaffBtnDown = false;
+            }
         }
     }).detach();
 }

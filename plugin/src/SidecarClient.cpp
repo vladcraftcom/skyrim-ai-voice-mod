@@ -273,6 +273,23 @@ void SidecarClient::SendPerceptionSnapshotJson(const std::string& locationId, bo
     EnqueueJson(oss.str());
 }
 
+void SidecarClient::SendAuthoritySnapshotsJson(const std::string& snapshotsJsonArray) {
+    std::ostringstream oss;
+    oss << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":0.0,\"body\":{"
+        << "\"type\":\"authority_snapshots_updated\",\"payload\":{"
+        << "\"snapshots\":" << snapshotsJsonArray << "}}}";
+    EnqueueJson(oss.str());
+}
+
+void SidecarClient::SendUiMenuStateChanged(const std::string& menuName, bool isOpen) {
+    std::ostringstream oss;
+    oss << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":0.0,\"body\":{"
+        << "\"type\":\"ui_menu_state_changed\",\"payload\":{"
+        << "\"menu_name\":\"" << EscapeJson(menuName) << "\","
+        << "\"is_open\":" << (isOpen ? "true" : "false") << "}}}";
+    EnqueueJson(oss.str());
+}
+
 void SidecarClient::SendCommandAck(const std::string& requestId, const std::string& command, bool success, const std::string& detail, const std::string& dataJson) {
     std::ostringstream oss;
     oss << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":0.0,\"body\":{"
@@ -349,6 +366,41 @@ void SidecarClient::SendBranchingChoiceSelected(
         oss << "\"quest_hook_id\":\"" << EscapeJson(questHookId) << "\",";
     }
     oss << "\"game_time_hours\":" << gameTimeHours << "}}}";
+    EnqueueJson(oss.str());
+}
+
+void SidecarClient::SendArtifactBoundTarget(
+    const std::string& artifactId,
+    const std::string& targetActorId,
+    const std::string& targetActorName
+) {
+    std::ostringstream oss;
+    oss << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":0.0,\"body\":{"
+        << "\"type\":\"artifact_bound_target\",\"payload\":{"
+        << "\"artifact_id\":\"" << EscapeJson(artifactId) << "\","
+        << "\"target_actor_id\":\"" << EscapeJson(targetActorId) << "\","
+        << "\"target_actor_name\":\"" << EscapeJson(targetActorName) << "\"}}}";
+    EnqueueJson(oss.str());
+}
+
+void SidecarClient::SendNpcInventoryUpdated(
+    const std::string& npcId,
+    const std::string& npcName,
+    const std::vector<NpcInventoryItemPayload>& items
+) {
+    std::ostringstream oss;
+    oss << "{\"id\":\"" << GenerateSimpleId() << "\",\"ts_game\":0.0,\"body\":{"
+        << "\"type\":\"npc_inventory_updated\",\"payload\":{"
+        << "\"npc_id\":\"" << EscapeJson(npcId) << "\","
+        << "\"npc_name\":\"" << EscapeJson(npcName) << "\","
+        << "\"items\":[";
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) oss << ",";
+        oss << "{\"form_id\":\"" << EscapeJson(items[i].formId) << "\","
+            << "\"name\":\"" << EscapeJson(items[i].name) << "\","
+            << "\"count\":" << items[i].count << "}";
+    }
+    oss << "]}}}";
     EnqueueJson(oss.str());
 }
 
