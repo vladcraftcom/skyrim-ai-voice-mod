@@ -310,3 +310,80 @@ Use this when you want ultra-fast Cloud TTS / Realtime voice converted into an e
    - Register the model monotonically (`v1`, `v2`, ... preserving full rollback history!) into `data/rvc_models/manifest.json` with `source_repo: "local-bsa-trained"`, `f0_up_key: 0`, `index_rate: 0.75`, and auto-regenerate `data/rvc_models/CATALOG.md`.
    - Use `tools/rvc_trainer/batch_train.py --queue <name> --epochs 150 --fp16` for resumable overnight batch training across dozens of actors (automatically skips already-trained voices unless `--force`).
 
+---
+
+## 9. Internal Interfaces (Port Traits), Core Data Structures & Hard Constraints
+
+### 9.1 Hexagonal Port Traits (All Interfaces Between Domain & Adapters)
+
+Every cross-layer boundary is a Rust `trait` (`core/crates/domain/src/ports.rs` + domain submodules):
+
+| Trait (Interface) | Module | Key Methods | Adapter Implementations |
+|---|---|---|---|
+| **`KnowledgeGraphPort`** | `domain::ports` | `init_from_world_pack`, `append_commit`, `head`, `checkout`, `list_commits`, `query_full`, `query_for_npc` (ACL + blast-radius + 4-layer reputation), `list_world_events`, `list_pending_aftermath`, `list_quests`, `list_triggered_escalations`, `get_npc`, `is_player_dead`, `get_relationship`, `list_relationships_for_npc` | `adapter-kg-sqlite` (`SqliteKnowledgeGraph`), `InMemoryKg` (tests) |
+| **`PropagationPolicyPort`** | `domain::ports` | `propagation_mode`, `compute_new_grants`, `evaluate_for_npc` -> `(Vec<AclGrant>, ReputationSnapshot)`, `compute_blast_radius_edges` | `world-sim` (`DailyHopPropagator`, `GraphDistancePropagator`) |
+| **`SimulationPolicyPort`** | `domain::ports` | `simulate_tick(world_pack, player_location, current_game_time, seed)` -> `Option<SimulatedOutcome>` | `world-sim` (Offline Life Simulation / A-Life 3.0) |
+| **`LLMPort`** | `domain::ports` | `generate(LlmRequest) -> LlmResponse`, `active_model`, `set_model`, `take_last_native_audio` | `adapter-llm` (OpenAI-compatible, Ollama, Mock) |
+| **`StreamingVoicePort`** | `domain::ports` | `stream_audio_turn(LlmRequest, wav_or_pcm, on_chunk) -> StreamingVoiceTurnOutcome`, `active_model` | `adapter-llm` (`openai-realtime-stream`) |
+| **`ASRPort`** | `domain::ports` | `transcribe(audio_pcm, sample_rate) -> AsrResult` | `adapter-asr` (Whisper / OpenAI STT) |
+| **`TTSPort`** | `domain::ports` | `resolve_voice_profile(NpcProfile) -> VoiceProfile`, `synthesize(text, profile) -> TtsResult` | `adapter-tts` (`OmniVoiceTtsAdapter`, `XttsLocalCloneTtsAdapter`, `CompositeTtsAdapter`, `LightweightCpuVoiceTtsAdapter`, `AndroidTtsBridge`) |
+| **`VoiceConverterPort`** | `domain::ports` | `is_enabled`, `endpoint_url`, `convert_pcm_chunk`, `convert_wav` | `adapter-tts` (`NoopVoiceConverter` default-off; `RvcStreamingVoiceConverter` optional) |
+| **`LipSyncPort`** | `domain::ports` | `generate_lipsync(text, duration_ms) -> LipSyncData` | `adapter-tts` |
+| **`VisionPort`** | `domain::ports` | `capture_scene_description(SceneContext) -> Option<String>` | Optional scene vision adapter |
+| **`WorldActionMCPPort`** | `domain::ports` | `eligible_tools(npc, scene) -> Vec<ToolDefinition>`, `validate_and_translate(npc, scene, call) -> GameCommand` | `adapter-mcp-world` |
+| **`TransportPort`** | `domain::ports` | `send_command(GameCommand)` | `adapter-transport-ws` |
+| **`GameAdapterPort`** | `domain::ports` | `game_id`, `world_pack`, `dispatch_command`, `next_event` | `adapter-transport-ws` (live WS), `adapter-sim-headless` |
+| **`ActionExecutionPort`** | `domain::action_graph` | Executes individual `ActionKind` steps against live game (`CommandAck` closed-loop) | `adapter-transport-ws` |
+| **`ActionPipelineStorePort`** | `domain::action_graph` | Persists & reloads `PersistedActionPipeline` checkpoints (`$last_outcome`, `blackboard`, `metadata`) | `adapter-kg-sqlite` (`action_pipelines` table) |
+| **`AcquaintanceStorePort`** | `domain::acquaintance` | Persists per-NPC `NpcAcquaintanceRecord` (aliases, `Overheard`/`DirectIntroduction`/`Rumor`, `conflicting_aliases`) | `adapter-kg-sqlite` (`npc_acquaintances` table) |
+| **`ArtifactStorePort`** | `domain::artifacts` | Persists `ArtifactInstance` registry & attunement state (`RemoteNpcLink` bindings) | `adapter-kg-sqlite` (`ai_artifacts` table) |
+| **`MemoryExtractorPort`** | `domain::memory` | `Propose → Validate → Commit` extraction (`LlmMemoryExtractor`, `RuleBasedMemoryExtractor`, `MemoryGatekeeper`) | `domain::memory` + `adapter-llm` |
+| **`SessionAuditPort`** | `domain::audit` | Immutable per-session audit log (`AuditingKgWrapper`, `AuditingLlmWrapper`) | `adapter-kg-sqlite` (`audit_log` table) |
+| **`DebugCallbackPort`** | `domain::ports` | `emit(label, payload)` — `NoopDebugCallback` in production, HTTP callback when `MULTITOOL_DEBUG_MODE=1` | `sidecar` |
+
+### 9.2 Core Internal Data Structures
+
+- **LLM & PASM Turn Contract (`domain::ports`):**
+  - `ToolKind`: `Query` (read-only pre-speech, returns `role: "tool"` observation and loops back) vs `Action` (side-effecting world action, no regex parsing).
+  - `ToolDefinition { name, description, parameters_schema, kind }` & `ToolCall { id, name, arguments }`.
+  - `LlmMessage`: tagged enum `System { content }` | `User { content }` | `Assistant { content, tool_calls }` | `Tool { tool_call_id, name, content }`.
+  - `LlmRequest { npc, knowledge: SubgraphView, scene: SceneContext, user_message, system_directives, available_tools, vision_context, history_messages, turn_messages, state_augmentation, rendered_system_prompt, conversation_id }`.
+  - `LlmResponse { reply_text, tool_calls, relationship_delta, new_trait, usage }`.
+- **Epistemic Acquaintance (`domain::acquaintance`):**
+  - `AliasSource`: `DirectIntroduction` | `Overheard` | `Rumor`.
+  - `SocialStanceTier`: `Hostile` | `Wary` | `Stranger` | `Acquaintance` | `Trusted` | `Confidant`.
+  - `RumoredAlias { alias, source_location, deed_summary, heard_at_hours }`.
+  - `NpcAcquaintanceRecord { npc_id, known_alias, alias_source, has_direct_interaction, heard_rumor_aliases, conflicting_aliases, stance_tier }`.
+- **Action Graph (`domain::action_graph`):**
+  - `ActionGraphPlan { plan_id, root_actor_id, nodes: Vec<ActionNode>, entry_node_id, next_responsible: Option<HandoffTarget>, metadata: serde_json::Value, expected_artifact: Option<String> }`.
+  - `ActionNode { id, kind: ActionKind, on_success, on_failure, condition: Option<ConditionExpr> }`.
+  - `PersistedActionPipeline { plan_id, status: ActionPlanStatus, active_node_id, blackboard, metadata, executed_count, cascade_depth, prior_segments: Vec<PriorGraphSegment> }`.
+- **Two-Layer Social Authority (`domain::authority`):**
+  - `ActorAuthorityLink` (interpersonal rank/role link) + `ActorFactionEntry` (governing/ruling vs vendor flag) → `NpcAuthoritySnapshot` → `resolve_social_authority(...) -> AuthorityAssessment { relation: AuthorityRelation, binding_obligation: bool, rationale }`.
+- **Artifacts (`domain::artifacts`):**
+  - `ArtifactCatalog` → `ItemVisualTemplate` (`ItemTemplateCategory`, `ItemQualityTier`, `CraftingRole`) + `ArtifactBehaviorDescriptor { trigger: ArtifactTriggerKind, effect: ArtifactEffectKind }`.
+  - `ArtifactInstance { artifact_id, template_id, custom_name, owner_id, attuned_target_id, behavior }`.
+- **Live Ephemeral Perception & Anti-Slop Ledger (`domain::perception`, `domain::orchestrator`):**
+  - `NpcLiveAwareness { npc_id, world_pos_meters: [f32; 3], seen_entities: Vec<SeenEntity>, nearby_items: Vec<NearbyGroundItem>, heard_signals: Vec<HeardSignal>, my_inventory: Vec<NpcInventoryItem>, authority: Option<NpcAuthoritySnapshot> }` (RAM-only, TTL `DEFAULT_PERCEPTION_TTL_MS`, NEVER persisted to KG DAG).
+  - `AmbientTopicLedger`: thread-safe per-location spoken-event dedup (`claim_spoken_event`, `AMBIENT_EVENT_DEDUP_MS = 900_000`), bounded 8-line banter ring buffer (`record_banter_line`, `recent_banter_lines`), and rotating 5-angle counter (`next_banter_angle_index`).
+
+### 9.3 Architectural Principles, Invariants & Hard Constraints
+
+| ID / Constant | Scope | Exact Rule / Constraint |
+|---|---|---|
+| **`P-1`** | Workspace | Strict Hexagonal Architecture: `domain` depends ONLY on Port traits. Zero engine FormIDs/UE5 types in `domain`. |
+| **`P-3`** | KG / WorldSim | Read-time blast-radius evaluation: visibility & 4-layer `ReputationSnapshot` are evaluated at query time for `(npc_id, current_game_time)`. |
+| **`P-5`** | Perception | Live sensory perception (`LivePerceptionStore`) is strictly ephemeral RAM with TTL — NEVER written into the persistent KG DAG. |
+| **`INV-1`** | Epistemic | Zero-Witness Silence & Zero Save-Name Leak: unwitnessed events emit zero KG edges; save-file player name is NEVER injected into NPC prompts. |
+| **`INV-2`** | Reputation | Multi-layered delayed reputation (personal / faction / regional / global) spreads along settlement roads over in-game time — no instant global flips. |
+| **`INV-3`** | Execution | Closed-loop Action-Observed Truth: world/inventory mutations are only committed after `CommandAck` / `NpcInventoryUpdated` from the game adapter (no regex text parsing). |
+| **`INV-4`** | Mortality | Dead NPCs (and dead player on active branch until save reload) are hard-gated out of dialogue, handoffs, banter, and living rumor sources. |
+| **`Agency` (`journal#1141`)** | PASM | Never coerce NPC compliance via hard graph expectations; PASM only rejects objective mechanical/contract errors (unknown IDs, unauthorized role, ping-pong, invalid template). |
+| **`M76` (`journal#1246`)** | Director | Zero hardcoded antagonist/responder lookup tables; drive dynamic `director_llm` quest/responder generation from semantic signals (`is_bait`, `signal_tags`). |
+| **`HEARING_RADIUS_METERS`** | Acquaintance | `10.0m` 3D acoustic eavesdropping radius (`Overheard` + stays `Stranger`). |
+| **`AMBIENT_EVENT_DEDUP_MS`** | Banter/Worldview | `900_000 ms` (15 min) per-location spoken-event lock; max 1 NPC speaks aloud per event per hub; 8-line per-location banter anti-repetition buffer. |
+| **Physical Reachability (M70)** | Action Graph | `ApproachActor`: same interior cell OR `<= 30m` exterior; `TransferItem`: `<= 5m` proximity (`target_unreachable`). |
+| **Payload & Depth Guardrails** | Action Graph | Bounded `DEFAULT_MAX_ACTION_GRAPH_NODES`, `DEFAULT_MAX_CASCADE_DEPTH`, `MAX_ACTION_GRAPH_METADATA_BYTES`, `MAX_EXPECTED_ARTIFACT_BYTES`, `is_handoff_ping_pong`, `MAX_TURN_RELATIONSHIP_DELTA`, and pure-ID `next_responsible` vs object-only `metadata` (`journal#1125`). |
+| **Pre-Synthesis (`journal#1062`)** | Voice | Multi-turn NPC-to-NPC dialogue MUST pre-synthesize ALL turns to WAV before starting 3D audio playback (zero mid-dialogue gaps). |
+
+
