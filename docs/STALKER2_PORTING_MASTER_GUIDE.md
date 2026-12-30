@@ -221,6 +221,7 @@ Any new game adapter (such as **S.T.A.L.K.E.R. 2 UE5**) ONLY needs to implement 
    - [companion-follower-spec.md](companion-follower-spec.md) — Universal Any-NPC Companion System
    - [consequence-engine-reuse.md](consequence-engine-reuse.md) — WorldSim & Consequence Engine (with Zone example)
    - [docker-voice-nodes.md](docker-voice-nodes.md) — OmniVoice / RVC / XTTS voice stack
+   - [VOICE_SELF_TRAINING_GUIDE.md](VOICE_SELF_TRAINING_GUIDE.md) — Full game-archive voice extraction, M48 clean-dialogue filter, OmniVoice `.pt` zero-shot & RVC v2 self-training playbook
 
 ---
 
